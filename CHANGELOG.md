@@ -7,7 +7,7 @@ contains fixes. Releases also carry a name from Greek mythology; tags and the da
 
 Published releases, with their downloads, are on [GitHub Releases](https://github.com/Sanedish/corium/releases).
 
-## [0.6.0] · Kairos (unreleased)
+## [0.6.0] · Kairos - 2026-12-03
 
 Kairos brings demand-driven video and audio delivery, per-request transcoding, metadata scrubbing and GPU-assisted
 media processing; origin time-to-first-byte and request search in the dashboard; themes and a privacy mode; durable
@@ -295,7 +295,7 @@ After updating: restart Strata (and its Transform/Media helpers), refresh dashbo
 
 - **Bot defense**: Added optional Anubis bot challenging; This system will likely be replaced by an in-house system in the future.
 
-[0.6.0]: https://github.com/Sanedish/corium/compare/v0.5.1...main
+[0.6.0]: https://github.com/Sanedish/corium/compare/v0.5.1...v0.6.0
 [0.5.1]: https://github.com/Sanedish/corium/releases/tag/v0.5.1
 [0.5.0]: https://github.com/Sanedish/corium/releases/tag/v0.5.0
 [0.4.1]: https://github.com/Sanedish/corium/releases/tag/v0.4.1
