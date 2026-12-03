@@ -70,7 +70,7 @@ def caddy_etag(mtime_ns, size):
     """The strong validator Caddy 2.11's file_server derives from a file (verified against the live server)."""
     if int(mtime_ns) // 10 ** 9 in (0, 1):
         return ""
-    return '"%s%s"' % (_b36(mtime_ns), _b36(size))
+    return '"%s-%s"' % (_b36(mtime_ns), _b36(size))
 
 
 def _created(st):
@@ -348,6 +348,11 @@ class Cache:
 
     def _drop_file(self, r, busy):
         """Remove one variant's file and tombstone its row: freed bytes, or None if the file is in use."""
+        if (r.get("spec") or "").startswith("stream:"):
+            current = self.store.variant(r["key"])
+            if current and (current.get("last_used") or 0) >= time.time() - 20:
+                busy.add(r["key"])
+                return None
         p = self._path(r.get("file") or "")
         size = 0
         if p:

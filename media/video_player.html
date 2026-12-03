@@ -1,0 +1,204 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; media-src 'self' blob:">
+  <title>Video player</title>
+  <style>
+    :root { color-scheme: dark; font: 1rem system-ui, sans-serif; background: #111216; color: #f7f7fa; }
+    main { max-width: 72rem; margin: 7vh auto; padding: 0 1rem; }
+    video { display: block; width: 100%; max-height: 72vh; aspect-ratio: 16 / 9; background: #08090b; border-radius: .5rem; }
+    section { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: .8rem; margin-top: 1rem; }
+    p { margin: 0; color: #d0d3de; }
+    button { font: inherit; border: 1px solid #686e80; color: inherit; background: #252833; padding: .55rem .8rem; border-radius: .35rem; cursor: pointer; }
+  </style>
+</head>
+<body>
+  <main>
+    <video id="player" controls playsinline preload="metadata" aria-label="Video"></video>
+    <section>
+      <p id="status" role="status">Preparing video…</p>
+      <button type="button" id="original">Play original</button>
+    </section>
+  </main>
+  <script>
+    'use strict';
+    const player = document.querySelector('#player');
+    const status = document.querySelector('#status');
+    const originalButton = document.querySelector('#original');
+    const base = new URL(location.href);
+    for (const key of ['video', 'rendition', 'part', 'demand', 'viewer', 'signal', 'ms', 'waited', '_v']) base.searchParams.delete(key);
+    const original = new URL(base);
+    original.searchParams.set('_v', 'orig');
+    let timeline, source, buffer, objectUrl, work, loaded = false, originalMode = false, sought = false;
+    const viewer = [...crypto.getRandomValues(new Uint8Array(16))].map(n => n.toString(16).padStart(2, '0')).join('');
+    const startup = performance.now();
+    let waitingSince = 0, hasPlayed = false;
+    let bufferedParts = new Set();
+
+    function url(action, parameters = {}) {
+      const target = new URL(base);
+      target.searchParams.set('video', action);
+      target.searchParams.set('viewer', viewer);
+      for (const [key, value] of Object.entries(parameters)) target.searchParams.set(key, value);
+      return target;
+    }
+
+    function notify(action, parameters) {
+      fetch(url(action, parameters), { cache: 'no-store', keepalive: true }).catch(() => {});
+    }
+
+    function wait(ms, signal) {
+      return new Promise((resolve, reject) => {
+        signal.throwIfAborted();
+        const cancel = () => { clearTimeout(timer); reject(signal.reason); };
+        const timer = setTimeout(() => { signal.removeEventListener('abort', cancel); resolve(); }, ms);
+        signal.addEventListener('abort', cancel, { once: true });
+      });
+    }
+
+    async function request(target, signal) {
+      for (let tries = 0; tries < 120; tries++) {
+        const response = await fetch(target, { signal, cache: 'no-store' });
+        if (response.status === 200) return response;
+        if (![202, 429].includes(response.status)) {
+          throw new Error(response.status === 409 ? 'The video changed. Reload the page to continue.' : 'Compressed playback is unavailable.');
+        }
+        target.searchParams.set('waited', '1');
+        await wait(1000 * Math.min(3, Number(response.headers.get('Retry-After')) || 1), signal);
+      }
+      throw new Error('The video is taking too long to prepare.');
+    }
+
+    function useOriginal() {
+      if (originalMode) return;
+      const position = player.currentTime;
+      const resume = !player.paused;
+      originalMode = true;
+      work?.abort();
+      notify('stop');
+      player.src = original;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+      originalButton.hidden = true;
+      status.textContent = '';
+      player.addEventListener('loadedmetadata', () => {
+        if (position > 0 && position < player.duration) player.currentTime = position;
+        if (resume) player.play().catch(() => {});
+      }, { once: true });
+    }
+    originalButton.addEventListener('click', useOriginal);
+
+    function update(operation) {
+      return new Promise((resolve, reject) => {
+        const done = () => { buffer.removeEventListener('error', error); resolve(); };
+        const error = () => { buffer.removeEventListener('updateend', done); reject(new Error('The video part could not be decoded.')); };
+        buffer.addEventListener('updateend', done, { once: true });
+        buffer.addEventListener('error', error, { once: true });
+        try { operation(); } catch (e) {
+          buffer.removeEventListener('updateend', done);
+          buffer.removeEventListener('error', error);
+          reject(e);
+        }
+      });
+    }
+
+    async function fill() {
+      if (originalMode || !buffer || work || (player.paused && loaded && !sought)) return;
+      const seconds = timeline.partSeconds;
+      const current = Math.min(timeline.parts - 1, Math.floor(player.currentTime / seconds));
+      const end = Math.min(timeline.parts - 1, current + (loaded && !sought ? 1 : 0));
+      let index = current;
+      while (index <= end && bufferedParts.has(index)) index++;
+      if (index > end) return;
+      const controller = new AbortController();
+      work = controller;
+      const network = navigator.connection;
+      const conservative = network?.saveData || ['slow-2g', '2g'].includes(network?.effectiveType);
+      const demand = sought ? 'seek' : loaded ? conservative ? 'steady' : 'next' : 'start';
+      sought = false;
+      try {
+        const response = await request(url('part', {rendition: timeline.rendition, part: index, demand}), controller.signal);
+        const bytes = await response.arrayBuffer();
+        controller.signal.throwIfAborted();
+        const trim = Math.max(0, (current - 3) * seconds);
+        const future = (current + 3) * seconds;
+        if (buffer.buffered.length && buffer.buffered.start(0) < trim) await update(() => buffer.remove(0, trim));
+        if (buffer.buffered.length && buffer.buffered.end(buffer.buffered.length - 1) > future) {
+          await update(() => buffer.remove(future, timeline.duration + 1));
+        }
+        bufferedParts = new Set([...bufferedParts].filter(part => part >= current - 3 && part < current + 3));
+        controller.signal.throwIfAborted();
+        buffer.appendWindowEnd = Infinity;
+        buffer.appendWindowStart = index * seconds;
+        buffer.appendWindowEnd = Math.min((index + 1) * seconds, timeline.duration) + .001;
+        buffer.timestampOffset = index * seconds;
+        await update(() => buffer.appendBuffer(bytes));
+        bufferedParts.add(index);
+        if (index === timeline.parts - 1 && source.readyState === 'open') source.endOfStream();
+        loaded = true;
+        status.textContent = '';
+      } catch (error) {
+        if (!controller.signal.aborted) status.textContent = error.message;
+      } finally {
+        if (work === controller) work = null;
+        if (sought || !controller.signal.aborted && bufferedParts.has(index)) queueMicrotask(fill);
+      }
+    }
+
+    for (const event of ['play', 'timeupdate', 'seeked']) player.addEventListener(event, fill);
+    player.addEventListener('seeking', () => {
+      if (originalMode) return;
+      const index = Math.floor(player.currentTime / timeline.partSeconds);
+      if (!bufferedParts.has(index)) {
+        sought = true;
+        work?.abort();
+        fill();
+      }
+    });
+    player.addEventListener('waiting', () => {
+      if (loaded && !originalMode) status.textContent = 'Buffering…';
+      if (hasPlayed && !originalMode && !waitingSince) waitingSince = performance.now();
+    });
+    player.addEventListener('playing', () => {
+      status.textContent = '';
+      if (waitingSince && !originalMode) notify('signal', {signal: 'buffering', ms: Math.round(performance.now() - waitingSince)});
+      waitingSince = 0;
+      hasPlayed = true;
+    });
+    player.addEventListener('pause', () => {
+      if (loaded && !sought && !originalMode) work?.abort();
+      waitingSince = 0;
+    });
+    addEventListener('pagehide', () => { work?.abort(); notify('stop'); if (objectUrl) URL.revokeObjectURL(objectUrl); });
+
+    async function start() {
+      const controller = new AbortController();
+      work = controller;
+      try {
+        timeline = await (await request(url('timeline'), controller.signal)).json();
+        if (timeline.direct || !window.MediaSource || !MediaSource.isTypeSupported(timeline.mime)) return useOriginal();
+        source = new MediaSource();
+        objectUrl = URL.createObjectURL(source);
+        player.src = objectUrl;
+        source.addEventListener('sourceopen', () => {
+          if (originalMode) return;
+          try {
+            buffer = source.addSourceBuffer(timeline.mime);
+            source.duration = timeline.duration;
+            player.requestVideoFrameCallback?.(() => {
+              if (!originalMode) notify('signal', {signal: 'first_frame', ms: Math.round(performance.now() - startup)});
+            });
+            fill();
+          } catch (error) { status.textContent = error.message; }
+        }, { once: true });
+      } catch (error) {
+        if (!controller.signal.aborted) status.textContent = error.message;
+      } finally {
+        if (work === controller) work = null;
+      }
+    }
+    start();
+  </script>
+</body>
+</html>

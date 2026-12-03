@@ -886,7 +886,7 @@ def embed_html(info, page_url, card_url, host, custom_image=False):
         ("property", "og:title", info["title"]), ("property", "og:description", info.get("description", "")),
         ("property", "og:url", page_url), ("property", "og:image", card_url),
         ("property", "og:image:secure_url", card_url),
-    ] + ([] if custom_image else [("property", "og:image:type", "image/jpeg"),
+    ] + ([] if custom_image else [("property", "og:image:type", A.card_type(card_url)),
                                    ("property", "og:image:width", A.W), ("property", "og:image:height", A.H)]) + [
         ("property", "og:image:alt", info["title"]),
         ("name", "twitter:card", "summary_large_image"), ("name", "twitter:title", info["title"]),

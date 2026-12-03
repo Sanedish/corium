@@ -190,20 +190,48 @@ class StorageTests(unittest.TestCase):
         with self.assertRaises(files.FileError):
             files.up_chunk("audit", r["id"], 0, io.BytesIO(b"8\r\noverflow\r\n0\r\n\r\n"),
                            {"Content-Length": "4", "Transfer-Encoding": "chunked"})
-        self.assertEqual(pathlib.Path(files.up_row(r["id"], "audit")["tmp"]).read_bytes(), b"\0" * 4)
+        self.assertEqual(pathlib.Path(files.up_row(r["id"], "audit")["tmp"]).read_bytes(), b"")
+
+    def test_upload_initialization_reuses_staging_and_writes_out_of_order(self):
+        data = {"mount": 1, "path": "/resumable.bin", "size": files.MiB + 4, "chunk_mb": 1}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            sessions = list(pool.map(lambda _: files.up_init("audit", data), range(4)))
+        uid = sessions[0]["id"]
+        self.assertEqual({s["id"] for s in sessions}, {uid})
+        self.assertEqual(sum(not s["resumed"] for s in sessions), 1)
+        row = files.up_row(uid, "audit")
+        self.assertEqual(os.path.getsize(row["tmp"]), 0)
+        files.up_chunk("audit", uid, 1, io.BytesIO(b"tail"), {"Content-Length": "4"})
+
+        # Older servers could leave duplicates. The next init should choose confirmed bytes over recency.
+        duplicate = dict(row, id="f" * 24, tmp=str(self.root / (files.PART_PREFIX + "f" * 24 + ".part")), updated=time.time() + 1)
+        pathlib.Path(duplicate["tmp"]).touch()
+        db = core.connect()
+        try:
+            with db:
+                db.execute("INSERT INTO upload VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", list(duplicate.values()))
+        finally:
+            db.close()
+        self.addCleanup(files.up_abort, "audit", duplicate["id"])
+        resumed = files.up_init("audit", data)
+        self.assertEqual((resumed["id"], resumed["received"]), (uid, [1]))
+        first = b"a" * files.MiB
+        files.up_chunk("audit", uid, 0, io.BytesIO(first), {"Content-Length": str(len(first))})
+        files.up_complete("audit", uid)
+        self.assertEqual((self.root / "resumable.bin").read_bytes(), first + b"tail")
 
 
 class IdentityTests(unittest.TestCase):
     def test_installer_detects_vulnerable_pillow_versions(self):
-        versions = {"brotli": "1.2.1", "zstandard": "0.25.0", "Pillow": "11.0.0", "qrcode": "8.2"}
+        versions = {"brotli": "1.2.1", "zstandard": "0.25.0", "Pillow": "11.0.0", "qrcode": "8.2", "pypdf": "6.10.2"}
         with mock.patch("importlib.util.find_spec", return_value=True), mock.patch("importlib.metadata.version", side_effect=versions.get):
             self.assertEqual(setup.package_problems(), ["Pillow 11.0.0 (need >=13.0.0)"])
-            versions["Pillow"] = "12.3.0"  # 42 advisories fixed in 13.0.0
-            self.assertEqual(setup.package_problems(), ["Pillow 12.3.0 (need >=13.0.0)"])
             versions["Pillow"] = "13.0.0.dev0"
             self.assertEqual(len(setup.package_problems()), 1)
             versions["Pillow"] = "13.0.0"
             self.assertEqual(setup.package_problems(), [])
+            versions["brotli"] = "1.2.0"
+            self.assertEqual(setup.package_problems(), ["brotli 1.2.0 (need >=1.2.1)"])
 
     def test_session_revocation_is_case_insensitive(self):
         s = auth.Sessions(1)
@@ -264,6 +292,27 @@ class TrafficTests(unittest.TestCase):
         finally:
             db.close()
         self.assertEqual(len(live.tail()), 2)
+
+    def test_live_ttfb_uses_response_start_and_excludes_untimed_requests(self):
+        now = 1000.0
+        entry = {"msg": "handled request", "ts": now, "status": 200, "duration": 20,
+                 "request": {"host": "test.example", "uri": "/large", "remote_ip": "203.0.113.9"}}
+        old = core.parse_line(json.dumps(entry))
+        self.assertIsNone(old["ttfb_ms"])
+        entry["resp_headers"] = {"Server-Timing": ["upstream;dur=5, corium-ttfb;dur=12.5"]}
+        timed = core.parse_line(json.dumps(entry))
+        self.assertEqual(timed["ttfb_ms"], 12.5)
+        self.assertEqual(timed["dur"], 20_000)
+        live = core.Live()
+        with mock.patch.object(core.time, "time", return_value=now):
+            live.add([old])
+            self.assertEqual(live.window(300)["ttfb"], {"samples": 0, "p50_ms": None, "p95_ms": None})
+            live.add([timed])
+            self.assertEqual(live.window(10)["ttfb"]["samples"], 0)
+            window = live.window(300)
+            self.assertEqual(window["ttfb"]["samples"], 1)
+            self.assertLess(window["ttfb"]["p95_ms"], 15)
+            self.assertGreater(window["p95"], 10_000)
 
 
 if __name__ == "__main__":

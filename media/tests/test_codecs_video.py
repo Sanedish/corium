@@ -216,7 +216,7 @@ class TestAvailable(Base):
         p = video.plan(self.info(), gpu, a)
         self.assertEqual(p["video_args"][:10], ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr",
                                                  "-cq", "27", "-b:v", "0"])
-        self.assertEqual(video.spec("webm", CONF), "auto:webm:v1")
+        self.assertEqual(video.spec("webm", CONF), "auto:webm:v2")
         self.assertNotEqual(video.spec("mp4", gpu), video.spec("mp4", MP4))
         self.fake(encoders=ENC_AV1)
         video.reset_cache()
@@ -396,7 +396,7 @@ class TestGpu(Base):
         self.assertEqual(video.spec("mp4", self.conf(encoder="auto", gpu="nvenc:1")),
                          video.spec("mp4", self.conf(encoder="auto")))
         self.assertNotEqual(video.spec("mp4", self.conf(encoder="qsv")), video.spec("mp4", self.conf(encoder="auto")))
-        self.assertEqual(video.spec("webm", CONF), "auto:webm:v1")
+        self.assertEqual(video.spec("webm", CONF), "auto:webm:v2")
         self.assertTrue(gpu.is_device_id("nvenc:0") and gpu.is_device_id("vaapi:renderD128"))
         self.assertFalse(gpu.is_device_id("nvenc:0;rm") or gpu.is_device_id("cuda:0") or gpu.is_device_id(3))
 
@@ -539,6 +539,37 @@ class TestGpuDecode(Base):
         a = video.available(webm)
         self.assertEqual((a["decode_devices"], a["decode_ffmpeg"]), ([], None))
         self.assertIsNone(video.plan(self.info(rotation=0), webm, a)["hw_decode"])
+        # explicit encoder="nvenc" also gets GPU decode for WebM when GPU lacks hardware AV1
+        self.fake(encoders=ENC_NVENC, builds={OLD_FFMPEG: ENC_NVENC}, hw_err=hw_err, gpus=[("T1000", "597")])
+        webm_nv = self.conf(format="webm", encoder="nvenc")
+        a_nv = video.available(webm_nv)
+        self.assertEqual([d["id"] for d in a_nv["decode_devices"]], ["nvenc:0"])
+
+    def test_hardware_webm_and_gpu_format_preference(self):
+        import imaging
+        # T1000: H.264 NVENC works, no av1_nvenc -> effective_format switches webm->mp4 and prefer_webp_images is True
+        self.fake(encoders=ENC_NVENC, gpus=[("NVIDIA T1000 8GB", "597.16")])
+        t1000_conf = self.conf(format="webm", encoder="nvenc")
+        self.assertEqual(video.effective_format(t1000_conf), "mp4")
+        self.assertTrue(video.prefer_webp_images(t1000_conf))
+        img_info = {"format": "PNG", "w": 640, "h": 480, "frames": 1, "lossless": True, "mp": 0.3, "bytes": 50000}
+        self.assertEqual(imaging.choose(img_info, "avif", t1000_conf).fmt, "webp")
+        self.assertTrue(imaging.auto_spec("avif", None, t1000_conf).startswith("auto:webp:"))
+        # CPU encoder keeps WebM and AVIF
+        cpu_conf = self.conf(format="webm", encoder="cpu")
+        self.assertEqual(video.effective_format(cpu_conf), "webm")
+        self.assertFalse(video.prefer_webp_images(cpu_conf))
+        self.assertEqual(imaging.choose(img_info, "avif", cpu_conf).fmt, "avif")
+        # RTX 4060 with working av1_nvenc keeps WebM (encoded on av1_nvenc) and AVIF
+        enc_av1 = ENC_NVENC + " V....D av1_nvenc            NVIDIA NVENC av1 encoder (codec av1)\n"
+        self.fake(encoders=enc_av1, gpus=[("NVIDIA GeForce RTX 4060", "597.16")])
+        rtx_conf = self.conf(format="webm", encoder="nvenc")
+        a_rtx = video.available(rtx_conf)
+        self.assertEqual(a_rtx["codec"], "av1_nvenc")
+        self.assertEqual(video.effective_format(rtx_conf), "webm")
+        self.assertFalse(video.prefer_webp_images(rtx_conf))
+        p_rtx = video.plan(self.info(rotation=0), rtx_conf, a_rtx)
+        self.assertEqual((p_rtx["format"], p_rtx["codec"], p_rtx["device"]), ("webm", "av1_nvenc", "nvenc:0"))
 
     def test_decode_arguments_per_backend(self):
         nv = {"id": "nvenc:0", "backend": "nvenc", "index": 0}
@@ -632,6 +663,20 @@ class TestPlan(Base):
         self.assertEqual(p["audio_args"], ["-c:a", "libopus", "-b:a", "128k"])
         self.assertEqual((p["timeout"], p["cpu_pct"], p["threads"], p["video_index"]), (1808, 50, 2, 0))
         self.assertEqual(p["mem_mb"], 2048)
+
+    def test_high_bitrate_efficient_sources_get_playback_profile(self):
+        for codec, conf, avail in (("hevc", MP4, AVAIL_MP4), ("av1", CONF, AVAIL_AV1),
+                                   ("vp9", CONF, AVAIL_VP9)):
+            with self.subTest(codec=codec):
+                info = self.info(vcodec=codec, w=3840, h=2160, fps="120/1", duration="51.35",
+                                 size="515101987")
+                info["bit_rate"] = 0  # Container bitrate can be missing.
+                p = video.plan(info, conf, avail)
+                self.assertEqual(p["gop"], 120)
+                args = p["video_args"]
+                self.assertEqual(args[args.index("-maxrate") + 1], "8000k")
+                self.assertTrue(args[args.index("-vf") + 1].startswith("fps=60,scale="))
+                self.assertNotIn("copy", p["audio_args"])
 
     def test_vp9_plan(self):
         p = video.plan(self.info(fps="25/1", w=3840, h=2160), CONF, AVAIL_VP9)

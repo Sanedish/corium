@@ -2,6 +2,7 @@
 Then a second fresh instance whose owner picks an authenticator app instead of e-mail, signs in with it, and
 trusts a browser.
 Starts its own server on 127.0.0.1:8190 in a temp folder; run_all.py runs it before the other suites."""
+import hashlib
 import json
 import os
 import re
@@ -19,6 +20,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import run_all as ra  # noqa: E402
 
 BASE = ra.BASE
+PUBLIC_URL = "https://manage.example.test"
+PUBLIC_HEADERS = {"Host": "manage.example.test", "Origin": PUBLIC_URL, "X-Forwarded-Proto": "https",
+                  "X-Forwarded-For": "203.0.113.9"}
+API_KEY = "test-only-dashboard-api-key"
 ok = True
 
 
@@ -48,7 +53,7 @@ def check(name, cond, detail=""):
 
 
 def config(home):
-    """strata.json with the secrets of data/.env put back, as Corium reads it - and strata.json itself must hold none."""
+    """strata.json with the secrets of data/.env put back, as Strata reads it - and strata.json itself must hold none."""
     sys.path.insert(0, ra.CODE)
     import instance  # here, after the test home exists: it resolves STRATA_HOME when first imported
     with open(os.path.join(home, "strata.json"), encoding="utf-8") as f:
@@ -62,6 +67,12 @@ def fresh():
     """A new instance with no owner and no mail sender, and its server."""
     root = tempfile.mkdtemp(prefix="strata-scratchpad-setup-")
     home, _ = ra.make_home(root, owner=False)
+    path = os.path.join(home, "strata.json")
+    with open(path, encoding="utf-8") as f:
+        raw = json.load(f)
+    raw["auth"] = {"api_keys": [{"name": "setup-test", "hash": hashlib.sha256(API_KEY.encode()).hexdigest()}]}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(raw, f)
     proc = subprocess.Popen([sys.executable, os.path.join(ra.CODE, "strata.py"), "--home", home], cwd=ra.CODE,
                             env=dict(os.environ, STRATA_HOME=home), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     if not ra.wait_up(proc):
@@ -100,6 +111,7 @@ try:
     st, _, body, _ = call("/setup")
     check("/setup offers the app and e-mail", st == 200 and 'value="app" checked' in body and 'name="resend_key"' in body
           and 'name="totp_code"' in body, st)
+    check("/setup offers an optional public dashboard URL", 'name="public_dashboard_url" type="url" value=""' in body)
     key1 = re.search(r"<code>([A-Z2-7 ]+)</code>", body)
     st, _, body2, _ = call("/setup")
     check("the key stays the same on reload", key1 and key1.group(1) in body2, key1)
@@ -111,6 +123,9 @@ try:
     check("API answers 503 until there is an owner", st == 503, st)
 
     for field, value, err in (("user", "x", "user"), ("password", "short", "password"), ("password2", "different!!!!", "repeat"),
+                              ("public_dashboard_url", "http://manage.example.test", "dashboard_url"),
+                              ("public_dashboard_url", PUBLIC_URL + "/path", "dashboard_url"),
+                              ("public_dashboard_url", "https://name@manage.example.test", "dashboard_url"),
                               ("factor", "", "factor"), ("email", "nope", "email"), ("resend_key", "", "mail")):
         st, loc, _, _ = call("/setup", dict(good, **{field: value}))
         check("rejects bad %s" % field, st == 303 and loc == "/setup?e=" + err, (st, loc))
@@ -140,6 +155,8 @@ try:
     check("a second POST changes nothing", loc == "/login" and cfg["auth"]["user"] == "owner", (loc, cfg["auth"]["user"]))
     # signing in would e-mail a code through Resend: check the stored hash instead
     check("stored password hash verifies", auth.verify_password(good["password"], cfg["auth"]["password_hash"]))
+    st, loc, _, _ = call("/login", good, headers=PUBLIC_HEADERS)
+    check("without an explicit URL remote owner sign-in is denied", st == 303 and loc == "/login?e=local", (st, loc))
 finally:
     stop(root, proc)
 
@@ -152,11 +169,12 @@ try:
     check("the app key is shown with a QR code", len(key) == 32 and '<div class="qr"><svg' in body, (key, body[:200]))
     now = int(time.time() // 30)
     form = {"user": "solo", "password": "a long enough passphrase", "password2": "a long enough passphrase",
-            "factor": "app", "totp_code": auth._totp(key, now)}
+            "factor": "app", "totp_code": auth._totp(key, now), "public_dashboard_url": PUBLIC_URL + "/"}
     st, loc, body, _ = call("/setup", form)
     codes = re.findall(r"<li>([0-9a-f]{6}-[0-9a-f]{6})</li>", body)
     check("creates the owner and shows ten recovery codes", st == 200 and len(codes) == 10, (st, loc, body[:300]))
     cfg = config(home)
+    check("the public dashboard URL is saved without the trailing slash", cfg["public_dashboard_url"] == PUBLIC_URL)
     check("strata.json has the app key and no mail", cfg["auth"].get("totp_secret") == key and len(cfg["auth"]["recovery"]) == 10
           and not cfg.get("alerts", {}).get("resend_api_key"), cfg.get("alerts"))
 
@@ -226,6 +244,37 @@ try:
           and not auth.trust_ok(k, t, "other", "hash|app key") and not auth.trust_ok(k, t, "solo", "hash|new app key")
           and not auth.trust_ok("other key", t, "solo", "hash|app key"))
     check("and expire", not auth.trust_ok(k, auth.trust_token(k, "solo", "b", days=-1), "solo", "b"))
+
+    login = {"user": "solo", "password": "another long passphrase"}
+    st, loc, _, cookies = call("/login", login, headers=PUBLIC_HEADERS)
+    pending = cookie(cookies, "dev_strata_2fa")
+    check("public HTTPS sign-in requires the second factor and sets a Secure pending cookie",
+          st == 303 and loc == "/login/2fa" and pending and any("; Secure" in c for c in cookies), (st, loc))
+    jar = dict(PUBLIC_HEADERS, Cookie="dev_strata_2fa=" + (pending or ""))
+    st, _, _, _ = call("/api/me", headers=jar)
+    check("the pending public sign-in grants no dashboard access", st == 401, st)
+    st, loc, _, cookies = call("/login/2fa", {"code": codes[3]}, headers=jar)
+    session = cookie(cookies, "dev_strata_session")
+    check("the second factor completes public sign-in with a Secure session cookie",
+          st == 303 and loc == "/" and session and any(c.startswith("dev_strata_session=") and "; Secure" in c
+                                                      for c in cookies), (st, loc))
+    jar = dict(PUBLIC_HEADERS, Cookie="dev_strata_session=" + (session or ""))
+    st, _, body, _ = call("/api/me", headers=jar)
+    check("the owner can use the dashboard at the configured HTTPS origin",
+          st == 200 and json.loads(body).get("role") == "root", st)
+    for description, overrides in (
+        ("a different hostname", {"Host": "other.example.test"}),
+        ("a different port", {"Host": "manage.example.test:8443"}),
+        ("HTTP", {"X-Forwarded-Proto": "http"}),
+    ):
+        st, _, _, _ = call("/api/me", headers=dict(jar, **overrides))
+        check("the remote admin session is denied on " + description, st == 403, st)
+
+    bearer = {"Authorization": "Bearer " + API_KEY}
+    st, _, _, _ = call("/api/settings/signups", headers=bearer)
+    check("API keys still work on the local endpoint", st == 200, st)
+    st, _, _, _ = call("/api/settings/signups", headers=dict(PUBLIC_HEADERS, **bearer))
+    check("API keys are denied on the public endpoint", st == 403, st)
 finally:
     stop(root, proc)
 sys.exit(0 if ok else 1)

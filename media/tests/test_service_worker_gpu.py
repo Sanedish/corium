@@ -205,11 +205,16 @@ class TestGpuSlots(GpuBase):
             self.conf["video"]["gpu_jobs"] = 1
             self.assertEqual(w.ensure_video_slots(), 4)                      # never shrinks: surplus slots idle
             w.stop()
-        self.conf["video"]["format"] = "webm"                                # WebM: CPU only, no GPU slots
+        self.conf["video"].update(format="webm", encoder="cpu")              # CPU-only: no GPU slots
         with self.gpus(Encoder()):
             w2 = self.started()
             self.assertEqual(w2._video_slots(), [])
             w2.stop()
+        self.conf["video"].update(format="webm", encoder="nvenc")            # GPU active without HW AV1 -> MP4 GPU slots
+        with self.gpus(Encoder()):
+            w2b = self.started()
+            self.assertEqual(len(w2b._video_slots()), 2)
+            w2b.stop()
         self.conf["video"].update(format="mp4", encoder="nvenc")
         with self.gpus(Encoder()):                                           # --lanes scan,encode: no video lane
             w3 = self.started(lanes=("scan", "encode"))
@@ -516,6 +521,17 @@ class TestLeaseTokens(GpuBase):
             time.sleep(0.3)
         self.assertEqual(states, [("queued", "stopped")] * 2)
         self.assertEqual([self.job(j)["state"] for j in ids], ["queued", "queued"])
+
+    def test_gpu_lane_has_higher_cpu_pause_ceiling(self):
+        w = self.make_worker()
+        enc_lane = w.lanes["encode"]
+        gpu_lane = worker._Lane("video-0", ("video",), "w-video-0", "gpu")
+        self.mon.cpu, self.mon.mem = 75.0, 4096.0
+        self.assertEqual(w.pause_reason(), "cpu")
+        self.assertEqual(w.pause_reason(enc_lane), "cpu")
+        self.assertIsNone(w.pause_reason(gpu_lane))
+        self.mon.cpu = 92.0
+        self.assertEqual(w.pause_reason(gpu_lane), "cpu")
 
 
 if __name__ == "__main__":

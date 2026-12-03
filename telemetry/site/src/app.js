@@ -48,9 +48,9 @@ let STATS = null, LIVE = null, hover = null;
 
 const validDate = (ts) => isNum(ts) && !Number.isNaN(new Date(ts * 1000).getTime());
 const fmt = {
-  n: (v) => (isNum(v) ? Math.round(v).toLocaleString('en-US') : '—'),
+  n: (v) => (isNum(v) ? Math.round(v).toLocaleString('en-US') : '–'),
   compact(v) {
-    if (!isNum(v)) return '—';
+    if (!isNum(v)) return '–';
     if (v < 1000) return String(Math.round(v));
     const u = ['', 'k', 'M', 'B'];
     let i = 0;
@@ -58,16 +58,16 @@ const fmt = {
     return (v >= 100 ? v.toFixed(0) : v.toFixed(1)) + ' ' + u[i];
   },
   bytes(b) {
-    if (!isNum(b)) return '—';
+    if (!isNum(b)) return '–';
     const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
     let i = 0;
     while (b >= 1024 && i < u.length - 1) { b /= 1024; i++; }
     return (i ? b.toFixed(b >= 100 ? 0 : 1) : Math.round(b)) + ' ' + u[i];
   },
-  ms: (v) => (!isNum(v) ? '—' : v >= 1000 ? (v / 1000).toFixed(1) + ' s' : v < 10 ? v.toFixed(1) + ' ms' : Math.round(v) + ' ms'),
-  pct: (v, d) => (!isNum(v) ? '—' : v.toFixed(d ?? (v >= 99.95 || v === 0 ? 0 : v >= 10 ? 1 : 2)) + ' %'),
-  dt: (ts) => (validDate(ts) ? new Date(ts * 1000).toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—'),
-  time: (ts) => (validDate(ts) ? new Date(ts * 1000).toLocaleTimeString('en-GB') : '—'),
+  ms: (v) => (!isNum(v) ? '–' : v >= 1000 ? (v / 1000).toFixed(1) + ' s' : v < 10 ? v.toFixed(1) + ' ms' : Math.round(v) + ' ms'),
+  pct: (v, d) => (!isNum(v) ? '–' : v.toFixed(d ?? (v >= 99.95 || v === 0 ? 0 : v >= 10 ? 1 : 2)) + ' %'),
+  dt: (ts) => (validDate(ts) ? new Date(ts * 1000).toLocaleString('en-GB', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '–'),
+  time: (ts) => (validDate(ts) ? new Date(ts * 1000).toLocaleTimeString('en-GB') : '–'),
 };
 const share = (a, b) => (b ? (a / b) * 100 : 0);
 const regionNames = (() => { try { return new Intl.DisplayNames(['en'], { type: 'region' }); } catch { return null; } })();
@@ -161,7 +161,7 @@ function renderKpis() {
     kpi('Data served', unit(fmt.bytes(t.bytes)), edge ? `${fmt.bytes(edge.bytes)} incl. Cloudflare cache (24 h)` : 'from the origin'),
     kpi('Visitors', unit(fmt.compact(t.visitors)), `${fmt.pct(share(humans, num(t.reqs)), 0)} of requests from people & apps`),
     kpi('Median response', unit(fmt.ms(t.p50)), `p95 ${fmt.ms(t.p95)} · p99 ${fmt.ms(t.p99)}`, segs(Math.min(100, num(t.p95) / 5), 18, num(t.p95) > 250)),
-    kpi('Uptime', upPct == null ? '—' : unit(fmt.pct(upPct)), cu.minutes ? `measured over ${fmt.n(cu.minutes)} minutes` : 'measuring', segs(upPct || 0, 18, upPct != null && upPct < 99)),
+    kpi('Uptime', upPct == null ? '–' : unit(fmt.pct(upPct)), cu.minutes ? `measured over ${fmt.n(cu.minutes)} minutes` : 'measuring', segs(upPct || 0, 18, upPct != null && upPct < 99)),
     kpi('Saved by Brotli', unit(fmt.bytes(t.saved)), `${fmt.pct(share(num(t.encoded), num(t.reqs)), 0)} of responses compressed · ${fmt.pct(errPct, 1)} errors`, null,
       isNum(t.clean) ? 'Error rate excludes probes, requests from blocked addresses and clients flagged as scanners or fake crawlers.' : null));
 }
@@ -297,7 +297,7 @@ function renderGrid() {
     asking, health, rhythm, codes,
     card('served', 'What gets served', 'by data volume', barList(S.categories, (r) => CAT[r.k] || r.k, (r) => r.b, (r) => fmt.bytes(r.b))),
     card('coll', 'Collections', 'top-level folders · by requests', barList(S.collections, (r) => r.k === '(root)' ? 'Top level' : r.k === 'other' ? 'Other / private' : r.k, (r) => r.c, (r) => fmt.compact(r.c))),
-    card('ext', 'File types', 'by requests', barList(S.extensions, (r) => r.k === '—' ? '(no extension)' : '.' + r.k, (r) => r.c, (r) => fmt.compact(r.c))),
+    card('ext', 'File types', 'by requests', barList(S.extensions, (r) => r.k === '–' ? '(no extension)' : '.' + r.k, (r) => r.c, (r) => fmt.compact(r.c))),
     latency, compress,
     card('probes', 'Blocked probes', `${fmt.n(t.probes)} requests · ${fmt.n(S.scanners)} scanners`,
       threats.length ? barList(threats, (r) => r.k, (r) => r.c, (r) => fmt.pct(share(num(r.c), threatTot), 0), { hot: () => true }) : h('div', { class: 'empty' }, 'No probing in this range.')),

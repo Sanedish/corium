@@ -1,6 +1,7 @@
 """Usage statistics (usage.py, docs/USAGE-STATISTICS.md): off by default, owner only, nothing identifying in the
 report, the deletion key stays out of strata.json, DO_NOT_TRACK wins. Throwaway home; nothing is sent anywhere
 (the only collector used is a stub on 127.0.0.1)."""
+import io
 import json
 import os
 import pathlib
@@ -9,6 +10,7 @@ import tempfile
 import threading
 import time
 import unittest
+import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from unittest import mock
 
@@ -19,6 +21,7 @@ for v in ("DO_NOT_TRACK", "CORIUM_NO_USAGE"):
 CODE = pathlib.Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(CODE), str(CODE / "vendor")]
 import accounts  # noqa: E402
+import backup  # noqa: E402
 import core  # noqa: E402
 import strata  # noqa: E402
 import usage  # noqa: E402
@@ -34,7 +37,7 @@ def seed():
     db = core.connect()
     with db:
         db.execute("INSERT INTO mount(id, name, kind, path, prefix, hosts, enabled) VALUES(1, 'secret-project', "
-                   "'files', 'C:/private/secret-project', '/', 'files.example.org', 1)")
+                   "'files', 'C:/private/secret-project', '/', ?, 1)", (json.dumps(["files.example.org"]),))
         for i, (name, cat, size) in enumerate([("holiday.jpg", "image", 2_345_678), ("song.mp3", "audio", 7_000_000),
                                                 ("notes.txt", "text", 1234)]):
             db.execute("INSERT INTO fidx(mount, path, parent, name, ext, cat, size, mtime, depth) VALUES(1,?,?,?,?,?,?,?,1)",
@@ -138,6 +141,87 @@ class UsageTests(unittest.TestCase):
         usage.disable(delete=True)
         self.assertEqual(core.CFG["usage"]["id"], "")
 
+    def test_delete_waits_for_inflight_report(self):
+        usage.enable()
+        started = threading.Event()
+        release = threading.Event()
+        events = []
+
+        def collector(url, payload):
+            if url.endswith("/report"):
+                started.set()
+                release.wait(timeout=5)
+            events.append(url.rsplit("/", 1)[-1])
+            return {"ok": True}
+
+        with mock.patch.object(usage, "_post", side_effect=collector):
+            send = threading.Thread(target=usage.send, kwargs={"force": True})
+            delete = threading.Thread(target=usage.disable, kwargs={"delete": True})
+            send.start()
+            try:
+                self.assertTrue(started.wait(timeout=5))
+                delete.start()
+                delete.join(timeout=0.1)
+                self.assertTrue(delete.is_alive())
+            finally:
+                release.set()
+                send.join(timeout=5)
+            delete.join(timeout=5)
+        self.assertEqual(events, ["report", "delete"])
+        self.assertFalse(usage.active())
+
+    def test_failed_delivery_retries_after_an_hour(self):
+        usage.enable()
+        try:
+            now = time.time()
+            with mock.patch.object(usage.time, "time", return_value=now), \
+                    mock.patch.object(usage, "_post", return_value={"ok": False, "error": "offline"}):
+                self.assertFalse(usage.send(force=True)["ok"])
+                self.assertIsNone(usage.send())
+            with mock.patch.object(usage.time, "time", return_value=now + 3600):
+                self.assertTrue(usage.send()["ok"])
+        finally:
+            usage.disable(delete=True)
+
+    def test_last_submitted_survives_a_failed_attempt_and_clears_on_delete(self):
+        usage.enable()
+        try:
+            report = usage.build()
+            failed_report = dict(report, corium={**report["corium"], "days_installed": 730})
+            with mock.patch.object(usage, "build", side_effect=[report, failed_report]), \
+                    mock.patch.object(usage, "_post", side_effect=[{"ok": True}, {"ok": False, "error": "offline"}]):
+                self.assertTrue(usage.send(force=True)["ok"])
+                submitted = usage.status()["last_submitted"]
+                self.assertEqual(submitted["report"], report)
+                self.assertFalse(usage.send(force=True)["ok"])
+            state = usage.status()
+            self.assertEqual(state["last_submitted"], submitted)
+            self.assertEqual(state["last_report"], failed_report)
+            self.assertFalse(state["last"]["ok"])
+            usage.disable()
+            self.assertEqual(usage.status()["last_submitted"], submitted)
+        finally:
+            usage.disable(delete=True)
+        self.assertIsNone(usage.status()["last_submitted"])
+
+    def test_existing_successful_submission_is_visible_after_upgrade(self):
+        usage.enable()
+        try:
+            report = usage.build()
+            ts = time.time()
+            db = core.connect()
+            try:
+                with db:
+                    core.set_meta(db, "usage_last", {"ts": ts, "ok": True, "report": report})
+            finally:
+                db.close()
+            self.assertEqual(usage.status()["last_submitted"], {"ts": ts, "report": report})
+            with mock.patch.object(usage, "_post", return_value={"ok": False, "error": "offline"}):
+                self.assertFalse(usage.send(force=True)["ok"])
+            self.assertEqual(usage.status()["last_submitted"], {"ts": ts, "report": report})
+        finally:
+            usage.disable(delete=True)
+
     def test_do_not_track_wins(self):
         usage.enable()
         with mock.patch.dict(os.environ, {"DO_NOT_TRACK": "1"}):
@@ -146,6 +230,27 @@ class UsageTests(unittest.TestCase):
         with mock.patch.dict(os.environ, {"CORIUM_NO_USAGE": "true"}):
             self.assertFalse(usage.active())
         usage.disable()
+
+    def test_backup_does_not_transfer_consent_or_credentials(self):
+        usage.enable()
+        try:
+            archive = io.BytesIO()
+            backup.write(archive)
+            with zipfile.ZipFile(archive) as saved:
+                cfg = json.loads(saved.read("strata.json"))
+                self.assertNotIn("usage", cfg)
+                db = saved.read("strata.db")
+            old = pathlib.Path(HOME.name) / "old-backup.zip"
+            with zipfile.ZipFile(old, "w") as saved:
+                cfg["usage"] = {"enabled": True, "id": "f" * 32, "key": "f" * 43}
+                saved.writestr("strata.json", json.dumps(cfg))
+                saved.writestr("strata.db", db)
+            usage.disable()
+            before = dict(usage.conf())
+            backup.restore(old)
+            self.assertEqual(usage.conf(), before)
+        finally:
+            usage.disable(delete=True)
 
     def test_endpoint_https_or_loopback_only(self):
         for url, ok in (("http://collector.example/v1/report", False), ("https://collector.example/v1/report", True),
@@ -158,6 +263,7 @@ class UsageTests(unittest.TestCase):
         for p in ("/api/usage", "/api/usage/preview"):
             self.assertEqual(strata.route_cap(p, "POST", {}, {}), "system.usage")
             self.assertEqual(strata.route_cap(p, "GET", {}, {}), "system.usage")
+            self.assertFalse(strata.Handler.authorize(None, "api:test", p, "GET"))
 
 
 if __name__ == "__main__":

@@ -7,9 +7,6 @@
 Object.assign(S, { srvTab: store.get('srvTab', 'drives'), blFilter: 'active', blQ: '', alFilter: 'open' });
 Object.assign(D, { serv: null, cf: null, alerts: null, histView: null, testRes: null, twofa: null });
 const CC_RE = /^[A-Z]{2}$/;
-// the default error pages' folders (static/errors/), as rules.ERROR_SLUGS
-const ERROR_SLUGS = { 404: 'not-found', 403: 'forbidden', 500: 'server-error', 502: 'bad-gateway', 503: 'service-unavailable',
-  504: 'gateway-timeout', maintenance: 'maintenance' };
 const EXPIRY = [['', 'never'], ['3600', '1 hour'], ['86400', '24 hours'], ['604800', '7 days'], ['2592000', '30 days'], ['custom', 'custom…']];
 const ACTION_HELP = {
   allow: 'Always serve what matches. Use it for an exception to a broader hide, forbid or protect rule of the same scope.',
@@ -53,7 +50,20 @@ async function mutate(url, body, okMsg, preview) {
     await loadServ();
     refreshControl();
     return r;
-  } catch (e) { note(e.message); throw e; }
+  } catch (e) {
+    if (e.data?.self_ban && !body?.confirm_self && await confirmSelfBan(e.data.self_ban)) return mutate(url, Object.assign({}, body, { confirm_self: true }), okMsg);
+    note(e.data?.self_ban ? 'Not blocked' : e.message); throw e;
+  }
+}
+/* The server answers 409 + self_ban when a block would cover an address this account uses (strata.py self_ban_guard):
+   say which and why, and only go ahead on an explicit "Block anyway" (Cancel has the focus). */
+function confirmSelfBan(hits) {
+  const one = hits.length === 1;
+  const list = hits.map((h) => `<li><code>${esc(h.value)}</code> <span class="dim">· ${esc(h.why)}</span></li>`).join('');
+  return ask({ kicker: 'Blocklist', danger: true, ok: 'Block anyway',
+    title: one ? 'Block your own address?' : `Block ${hits.length} of your own addresses?`,
+    html: `<ul class="small" style="margin:6px 0 10px;padding-left:18px">${list}</ul>
+      <p>You would be shut out of this site, its CDN and the public dashboard from ${one ? 'that address' : 'those addresses'} until the entry is removed. To undo it, remove the entry from another device or network.</p>` });
 }
 async function reviewDiff(url, body) {
   let diff;
@@ -79,24 +89,6 @@ function readExpiry(prefix) {
   return v ? Date.now() / 1000 + +v : null;
 }
 
-/* ---- sheets (forms in their own DOM node) */
-
-let sheetTrigger = null;
-function openSheet(kicker, title, body, buttons, wide) {
-  closeSheet();
-  sheetTrigger = document.activeElement;
-  const el = document.createElement('div');
-  el.id = 'sheet';
-  el.className = 'palbg';
-  el.innerHTML = `<div class="dlg sheet ${wide ? 'wide' : ''}" role="dialog" aria-modal="true" aria-label="${esc(title)}"><div class="body"><div class="cap">${esc(kicker)}</div><h4>${esc(title)}</h4>${body}</div>
-    <div class="acts">${buttons}<div class="grow"></div><button class="btn btn-secondary" data-act="sheetClose">Cancel</button></div></div>`;
-  document.body.appendChild(el);
-  const first = el.querySelector('input, select, textarea');
-  if (first) first.focus();
-}
-function closeSheet() { const el = $('#sheet'); if (el) { el.remove(); if (sheetTrigger?.isConnected) sheetTrigger.focus(); sheetTrigger = null; } }
-ACT.sheetClose = closeSheet;
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('#sheet') && !S.dialog) { e.stopImmediatePropagation(); closeSheet(); } }, true);
 document.addEventListener('change', (e) => {
   const id = e.target.id || '';
   if (/_exp$/.test(id)) { const at = $('#' + id + 'at'); if (at) at.style.display = e.target.value === 'custom' ? 'inline-block' : 'none'; }
@@ -126,7 +118,7 @@ document.addEventListener('input', (e) => {
 
 function vServing() {
   const V = D.serv;
-  if (!V) return loading('Loading serving config…');
+  if (!V) return loading('Reading Caddy serving configuration – Running low on RedBull....', { source: 'serving rules & Caddyfile', detail: 'Fetching custom headers, route rules, access rules and generated Caddy config – Please wait.' });
   const tabs = [['drives', 'Drives'], ['rules', 'Access rules'], ['site', 'Site'], ['config', 'Caddy config & history'], ['test', 'Test a URL']];
   const sv = V.serving || {};
   let body;
@@ -136,24 +128,33 @@ function vServing() {
   else if (S.srvTab === 'test') body = testTab();
   else body = drivesTab(V);
   return `<div class="col-fill">
-    <div class="tbar">${tabs.map(([k, l]) => `<button class="pill ${S.srvTab === k ? 'on' : ''}" data-act="srvTab" data-arg="${k}">${l}</button>`).join('')}
-      <div class="grow"></div><span class="small dim">live config ${esc(sv.sha || '—')} · ${esc(sv.reason || '')} · ${esc(fmt.ago(sv.ts))}</span></div>
+    <div class="tbar">${tabs.map(([k, l]) => `<button class="pill ${S.srvTab === k ? 'On' : ''}" data-act="srvTab" data-arg="${k}">${l}</button>`).join('')}
+      <div class="grow"></div><span class="small dim">live config ${esc(sv.sha || '–')} · ${esc(sv.reason || '')} · ${esc(fmt.ago(sv.ts))}</span></div>
     <div class="ctab" data-scroll="srv-${S.srvTab}">${body}</div></div>`;
 }
 function drivesTab(V) {
-  const rows = V.mounts.map((m) => ({
+  const csvRows = V.mounts.map((m) => ({
     cells: [cell(m.name, 'h800'), cell(m.kind === 'proxy' ? 'service' : m.kind, 'dim'), cell(m.path, m.error ? 'hot' : '', m.error || m.path), cell(m.kind === 'page' ? '/ only' : m.prefix, 'dim'),
-      cell(m.hosts.join(', '), 'dim'), cell(m.kind === 'proxy' ? '—' : m.cache + (m.edge_cache ? ' · Cloudflare: ' + m.edge_cache : ''), 'dim'),
-      m.kind === 'proxy' ? gateCell(m.gate) : cell([m.precompress ? 'br' : '', m.transforms ? 'modifiers' : '', m.browse ? 'listing' : ''].filter(Boolean).join(', ') || '—', 'dim'),
+      cell(m.hosts.join(', '), 'dim'), cell(m.kind === 'proxy' ? '–' : m.cache + (m.edge_cache ? ' · Cloudflare: ' + m.edge_cache : ''), 'dim'),
+      m.kind === 'proxy' ? gateCell(m.gate) : cell([m.precompress ? 'br' : '', m.transforms ? 'modifiers' : '', m.browse ? 'listing' : ''].filter(Boolean).join(', ') || '–', 'dim'),
       cell(m.disk ? fmt.bytes(m.disk.free) + ' free' : m.kind === 'proxy' ? '' : 'offline', m.disk || m.kind === 'proxy' ? 'r dim' : 'r hot'),
-      cell(m.index ? fmt.bytes(m.index.bytes) + ' · ' + fmt.n(m.index.files) : '—', 'r dim'),
-      m.maint?.on ? cell('maint', 'hot', 'Maintenance ' + m.maint.code + (m.maint.eta ? ', back ' + fmt.dt(m.maint.eta) : '')) : cell(m.enabled ? 'on' : 'off', m.enabled ? '' : 'hot'),
-      hcell(`<button class="pill" data-act="driveEdit" data-arg="${m.id}">Edit</button> <button class="pill ${m.maint?.on ? 'on' : ''}" data-act="driveMaint" data-arg="${m.id}">Maintenance</button> <button class="pill danger" data-act="driveDelete" data-arg="${m.id}">Remove</button>`)],
+      cell(m.index ? fmt.bytes(m.index.bytes) + ' · ' + fmt.n(m.index.files) : '–', 'r dim'),
+      m.maint?.on ? cell('maint', 'hot', 'Maintenance ' + m.maint.code + (m.maint.eta ? ', back ' + fmt.dt(m.maint.eta) : '')) : cell(m.enabled ? 'On' : 'Off', m.enabled ? '' : 'hot'),
+      hcell(`<button class="pill" data-act="driveEdit" data-arg="${m.id}">Edit</button> <button class="pill ${m.maint?.on ? 'On' : ''}" data-act="driveMaint" data-arg="${m.id}">Maintenance</button> <button class="pill danger" data-act="driveDelete" data-arg="${m.id}">Remove</button>`)],
   }));
+  const rows = csvRows.map(({ cells: [name, type, location, prefix, hosts, cache, features, disk, indexed, state, actions] }) => ({
+    cells: [hcell(`<span class="drive-name"><b class="ell">${esc(name.t)}</b><span class="acc dim">${esc(type.t)}</span></span>`, '', name.t),
+      ...[location, prefix, hosts, cache, features].map((c) => ({ ...c, title: c.title ?? c.t })),
+      hcell(`<span class="drive-storage"><span class="${disk.c.includes('hot') ? 'hot' : 'dim'}">${esc(disk.t || '–')}</span><span class="dim">${esc(indexed.t)}</span></span>`, '',
+        `Disk: ${disk.t || '–'}\nIndexed: ${indexed.t}`), state, { ...actions, c: 'drive-actions' }],
+  }));
+  const labels = [{ t: 'Name', w: 105, flex: true }, { t: 'Folder / upstream', w: 103, flex: true }, { t: 'URL prefix', w: 55 },
+    { t: 'Hostnames', w: 80, flex: true }, { t: 'Cache-Control', w: 78, flex: true }, { t: 'Features', w: 65, flex: true },
+    { t: 'Disk / indexed', w: 80 }, { t: 'On', w: 32 }, { t: 'Actions', w: 210, a: 'r', pin: true }];
+  const csv = { labels: ['Name', 'Type', 'Folder / upstream', 'URL prefix', 'Hostnames', 'Cache-Control', 'Features', 'Disk', 'Indexed', 'On', ''].map((t) => ({ t })), rows: csvRows };
   return `<div class="tbar"><span class="small dim">A drive is a folder (local disk, NAS share…) or a proxied service that Caddy serves on some hostnames. Files drives get precompression, link modifiers and appear in Files / Analyze.</span>
       <div class="grow"></div><button class="pill on" data-act="driveEdit" data-arg="">Add drive</button></div>` +
-    table('srv-drives', [{ t: 'Name', w: 150 }, { t: 'Type', w: 60 }, { t: 'Folder / upstream', w: 240 }, { t: 'URL prefix', w: 80 }, { t: 'Hostnames', w: 220 },
-      { t: 'Cache-Control', w: 200 }, { t: 'Features', w: 140 }, { t: 'Disk', w: 100, a: 'r' }, { t: 'Indexed', w: 120, a: 'r' }, { t: 'On', w: 50 }, { t: '', w: 250 }], rows);
+    table('srv-drives', labels, rows, { csv, fit: true });
 }
 // maintenance mode: the drive's hosts / prefix answer a 5xx with the maintenance page and these texts
 function openMaintEditor(m) {
@@ -191,10 +192,11 @@ function rulesTab(V) {
       : r.action === 'redirect' ? p.code + ' → ' + p.to : r.action === 'player' && p.placeholders ? 'backgrounds: ' + p.placeholders
       : r.action === 'challenge' ? (p.downloads ? 'every request' : 'browsers and gallery pages') : p.reason ? '“' + p.reason + '”' : '';
     return {
+      attrs: `data-menu="accessRule" data-arg="${r.id}"`,
       cells: [hcell(`<button class="link" data-act="ruleMove" data-arg="${r.id}|-1" ${i ? '' : 'disabled'}>▲</button> <button class="link" data-act="ruleMove" data-arg="${r.id}|1" ${i < V.rules.length - 1 ? '' : 'disabled'}>▼</button>`),
         cell(r.name, 'h800'), cell(mName(r.mount), 'dim'), cell(r.patterns.join('  '), '', r.patterns.join('\n')), hcell(`<span class="acc ${r.action === 'allow' ? 'dim' : 'hot'}">${esc(r.action)}</span>`),
-        cell(detail || '', 'dim', detail), cell(fmt.n(r.hits), 'r'), cell(r.last_hit ? fmt.ago(r.last_hit) : '—', 'dim'), cell(r.expires ? (r.active ? 'until ' + fmt.dt(r.expires) : 'expired') : '', r.active ? 'dim' : 'hot'),
-        hcell(`<button class="pill ${r.enabled ? 'on' : ''}" data-act="ruleToggle" data-arg="${r.id}">${r.enabled ? 'on' : 'off'}</button>`),
+        cell(detail || '', 'dim', detail), cell(fmt.n(r.hits), 'r'), cell(r.last_hit ? fmt.ago(r.last_hit) : '–', 'dim'), cell(r.expires ? (r.active ? 'until ' + fmt.dt(r.expires) : 'expired') : '', r.active ? 'dim' : 'hot'),
+        hcell(`<button class="pill ${r.enabled ? 'On' : ''}" data-act="ruleToggle" data-arg="${r.id}">${r.enabled ? 'On' : 'Off'}</button>`),
         hcell(`<button class="pill" data-act="ruleEdit" data-arg="${r.id}">Edit</button> ${r.builtin ? '' : `<button class="pill danger" data-act="ruleDelete" data-arg="${r.id}">Delete</button>`}`)],
     };
   });
@@ -203,13 +205,26 @@ function rulesTab(V) {
     table('srv-rules', [{ t: '', w: 50 }, { t: 'Name', w: 200 }, { t: 'Scope', w: 110 }, { t: 'Patterns', w: 230 }, { t: 'Action', w: 80 }, { t: 'Details', w: 200 },
       { t: 'Hits', w: 60, a: 'r' }, { t: 'Last', w: 80 }, { t: 'Expires', w: 120 }, { t: '', w: 50 }, { t: '', w: 140 }], rows, { empty: 'No rules yet.' });
 }
+MENUS.accessRule = (id) => {
+  const rules = D.serv?.rules || [];
+  const index = rules.findIndex((r) => r.id === +id);
+  const r = rules[index];
+  if (!r || !meCan('serving.rules')) return null;
+  return { kicker: 'Access rule', title: r.name, items: [
+    item('Edit', '', () => ACT.ruleEdit(id), { icon: 'pencil' }),
+    item(r.enabled ? 'Disable' : 'Enable', '', () => ACT.ruleToggle(id)),
+    index > 0 ? item('Move up', '', () => ACT.ruleMove(id + '|-1')) : null,
+    index < rules.length - 1 ? item('Move down', '', () => ACT.ruleMove(id + '|1')) : null,
+    r.builtin ? null : item('Delete', '', () => ACT.ruleDelete(id), { sep: true, danger: true, icon: 'trash' }),
+  ].filter(Boolean) };
+};
 function siteTab(V) {
   const s = V.site;
   return `<div class="settings cols-2"><section class="panel">
-    <div class="ph"><h5>${icon('circle-alert')}Error pages</h5></div>
+    <div class="ph"><h5>${icon('circle-alert')}Error pages</h5><a class="pill" href="/design-editor.html?kind=error">Page builder</a></div>
     <div class="set-row"><div><div class="h800">Drive</div><div class="small dim">Where your error pages are stored. More paths after a space are fallbacks.</div></div>
       <div class="set-ctl"><select id="s_emount" class="input">${mountOpts(s.error_mount)}</select></div></div>
-    <div class="set-row"><div><div class="h800">Assets folder</div><div class="small dim">Served on every host: the pages, their texts, styles and images. Edit installs the default pages here.</div></div>
+    <div class="set-row"><div><div class="h800">Assets folder</div><div class="small dim">Served on every host. Pages are plain files; Corium passes them the reason in a response header.</div></div>
       <div class="set-ctl"><input id="s_eassets" class="input" value="${esc(s.error_assets || '')}" placeholder="/_errors" style="width:180px"></div></div>
     ${[['s_epage', '404 Not found', 'Missing and hidden files.', s.error_page, '404'], ['s_epage403', '403 Forbidden', 'Blocked requests and files in the trash.', s.error_page_403, '403'],
       ['s_epage500', '500 Server error', 'A drive or Corium failed. Empty: plain text.', s.error_page_500, '500'],
@@ -218,7 +233,7 @@ function siteTab(V) {
       ['s_epage504', '504 Timeout', 'A service answers too slowly. Empty: the 502 page.', s.error_page_504, '504'],
       ['s_epagemaint', 'Maintenance', 'Drives in maintenance mode. Empty: the 5xx page.', s.error_page_maintenance, 'maintenance']].map(([id, label, sub, val, code]) => `
     <div class="set-row"><div><div class="h800">${label}</div><div class="small dim">${sub}</div></div>
-      <div class="set-ctl srow"><input id="${id}" class="input" value="${esc(val || '')}" placeholder="/_errors/${ERROR_SLUGS[code]}/index.html" style="width:180px"><button class="pill" data-act="errorPageEdit" data-arg="${id}" data-code="${code}">${icon('pencil', 'sm')} Edit</button><button class="pill" data-act="errorPagePreview" data-arg="${id}" title="Open in a new tab">${icon('external-link', 'sm')} Preview</button></div></div>`).join('')}
+      <div class="set-ctl srow"><input id="${id}" class="input" value="${esc(val || '')}" placeholder="/errors/${code}.html" style="width:180px"><button class="pill" data-act="errorPageEdit" data-arg="${id}" data-code="${code}">${icon('pencil', 'sm')} Edit</button><button class="pill" data-act="errorPagePreview" data-arg="${id}" title="Open in a new tab">${icon('external-link', 'sm')} Preview</button></div></div>`).join('')}
     <div class="ph"><h5>${icon('globe')}Other hosts</h5></div>
     <div class="set-row"><div><div class="h800">Unknown hostname</div><div class="small dim">Text answered for hosts no drive serves.</div></div>
       <div class="set-ctl"><input id="s_unknown" class="input w-240" value="${esc(s.unknown_host)}"></div></div>
@@ -268,7 +283,7 @@ function driveEditor(m) {
   const edges = [['public, max-age=31536000', '1 year (purged on every change)'], ['public, max-age=86400', '1 day'], ['', 'same as Cache-Control']];
   openSheet(m.id ? 'Edit drive' : 'Add drive', m.id ? m.name : 'New drive', `
     <div class="form">
-      <label>Type<select id="d_kind" class="input"><option value="files" ${m.kind === 'files' ? 'selected' : ''}>Folder of files</option><option value="page" ${m.kind === 'page' ? 'selected' : ''}>Page — only the bare / of the hosts</option><option value="proxy" ${m.kind === 'proxy' ? 'selected' : ''}>Proxy — forward to a local service</option></select></label>
+      <label>Type<select id="d_kind" class="input"><option value="files" ${m.kind === 'files' ? 'selected' : ''}>Folder of files</option><option value="page" ${m.kind === 'page' ? 'selected' : ''}>Page – only the bare / of the hosts</option><option value="proxy" ${m.kind === 'proxy' ? 'selected' : ''}>Proxy – forward to a local service</option></select></label>
       <label>Name<input id="d_name" class="input" value="${esc(m.name)}" placeholder="e.g. Archive disk"></label>
       <label class="wide">Folder, or a service’s LAN address (IP:port)<span class="srow"><input id="d_path" class="input" value="${esc(m.path)}" placeholder="D:/media, //nas/share or 192.168.1.35:8080" style="flex:1"><button class="pill d-local" data-act="fsBrowse" data-arg="${esc(m.path || '')}">Browse…</button></span></label>
       <div id="d_browse" class="wide"></div>
@@ -276,13 +291,13 @@ function driveEditor(m) {
       <label class="wide">Hostnames (space or comma separated)<input id="d_hosts" class="input" value="${esc(m.hosts.join(', '))}"></label>
       <div class="wide d-proxy form" style="padding:0;${m.kind === 'proxy' ? '' : 'display:none'}">
         <label class="dlg-check wide"><input type="checkbox" id="d_strip" ${m.strip === 0 ? '' : 'checked'}> Strip the URL prefix before forwarding. Turn off only for apps set up with that base path (they get /azura/…).</label>
-        <label>Access<select id="g_mode" class="input"><option value="login" ${g.mode !== 'public' ? 'selected' : ''}>Login required (Corium gate)</option><option value="public" ${g.mode === 'public' ? 'selected' : ''}>Public — anyone on the internet</option></select></label>
+        <label>Access<select id="g_mode" class="input"><option value="login" ${g.mode !== 'public' ? 'selected' : ''}>Login required (Corium gate)</option><option value="public" ${g.mode === 'public' ? 'selected' : ''}>Public – anyone on the internet</option></select></label>
         <label>Session length (hours)<input id="g_hours" class="input" type="number" min="1" max="168" value="${esc(g.hours || 12)}"></label>
         <div id="g_login" class="wide" style="${g.mode === 'public' ? 'display:none' : ''}">
           <div class="small dim mb-6">Who may sign in. With 2FA, a QR code shows once after saving.</div>
           <div id="g_users">${(g.users.length ? g.users : [{}]).map(gateUserRow).join('')}</div>
           <button class="pill" data-act="gAddUser">+ user</button>
-          <label class="wide smt-2">Public paths — no login (one per line, full URL paths, * = wildcard; e.g. a radio's /listen/*)
+          <label class="wide smt-2">Public paths – no login (one per line, full URL paths, * = wildcard; e.g. a radio's /listen/*)
             <textarea id="g_public" class="input" rows="3" placeholder="/listen/*&#10;/public/*">${esc((g.public || []).join('\n'))}</textarea></label></div>
       </div>
       <label class="wide d-local">Cache-Control (browsers)<span class="srow"><select id="d_cachepre" class="input preset" aria-label="Cache-Control presets"><option value="">presets…</option>${caches.map(([v, l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join('')}</select><input id="d_cache" class="input" value="${esc(m.cache || '')}" style="flex:1"></span></label>
@@ -400,7 +415,7 @@ Object.assign(ACT, {
     }
     try {
       const r = await mutate('/api/serving/mount', body, 'Drive saved', true);
-      closeSheet(); loadDrives();
+      closeSheet(); if (typeof loadDrives === 'function') loadDrives();
       if (r && r.enrol && r.enrol.length) {
         openSheet('Two-factor setup', 'Scan these now. They are shown only once.', r.enrol.map((x) => `<div style="margin:10px 0"><div class="h800">${esc(x.user)}</div>
           <div style="background:#fff;display:inline-block;padding:6px;border-radius:8px;width:190px">${x.qr}</div>
@@ -415,7 +430,7 @@ Object.assign(ACT, {
   async driveDelete(id) {
     const m = D.serv.mounts.find((x) => x.id === +id);
     const ok = await ask({ kicker: 'Remove drive', title: 'Stop serving ' + m.name + '?', danger: true, ok: 'Remove', text: 'Caddy stops serving it and its rules are removed. The files on disk stay.' });
-    if (ok) { try { await mutate('/api/serving/mount/delete', { id: +id }, 'Drive removed'); loadDrives(); } catch { /* shown */ } }
+    if (ok) { try { await mutate('/api/serving/mount/delete', { id: +id }, 'Drive removed'); if (typeof loadDrives === 'function') loadDrives(); } catch { /* shown */ } }
   },
   ruleEdit(id) { openRuleEditor(id ? JSON.parse(JSON.stringify(D.serv.rules.find((r) => r.id === +id))) : null); },
   driveMaint(id) { const m = (D.serv?.mounts || []).find((x) => x.id === +id); if (m) openMaintEditor(m); },
@@ -427,7 +442,7 @@ Object.assign(ACT, {
       closeSheet();
     } catch { /* shown */ }
   },
-  async ruleSave(id) { try { await mutate('/api/serving/rule', readRule(id), 'Rule saved', true); closeSheet(); if (S.view === 'files') pollFiles(true); } catch { /* shown */ } },
+  async ruleSave(id) { try { await mutate('/api/serving/rule', readRule(id), 'Rule saved', true); closeSheet(); if (S.view === 'files' && typeof pollFiles === 'function') pollFiles(true); } catch { /* shown */ } },
   async ruleDelete(id) {
     const r = D.serv.rules.find((x) => x.id === +id);
     const ok = await ask({ kicker: 'Delete rule', title: r.name, danger: true, ok: 'Delete' });
@@ -449,22 +464,19 @@ Object.assign(ACT, {
       await mutate('/api/serving/rule', { name: 'Hide everything else', mount: m.mount, action: 'hide', patterns: ['/*'] }, 'Only ' + m.path + ' is served now');
     } catch { /* shown */ }
   },
-  // opens an error page's texts (info.md) in the Files editor. The default pages (static/errors/) are installed into
-  // the assets folder first; files already there are kept
+  // opens an error page in the Files editor; creates it from the default page if it doesn't exist
   async errorPageEdit(id, el) {
     const code = el.dataset.code;
-    const mount = $('#s_emount').value, input = $('#' + id), assets = $('#s_eassets');
+    const mount = $('#s_emount').value, input = $('#' + id);
+    if (!input.value.trim()) input.value = `/errors/${code}.html`;
+    const path = input.value.trim().split(/\s+/)[0];  // the main page, not its fallbacks
     if (!mount) return note('Pick a drive first', { err: true });
-    if (!assets.value.trim()) assets.value = '/_errors';
-    let r;
-    try { r = await post('/api/serving/errors/install', { mount, folder: assets.value.trim() }); }
-    catch (e) { return note(e.message, { err: true }); }
-    assets.value = r.folder;
-    if (!input.value.trim()) input.value = r.pages[code];
-    if (r.created.length) note(`Added ${r.created.length} files to ${r.folder}. Save the site settings to use them.`);
-    const page = input.value.trim().split(/\s+/)[0];  // the main page, not its fallbacks
-    // pages from the default set take their texts from info.md next to them
-    openEditor(mount, page.startsWith(r.folder + '/') && page.endsWith('/index.html') ? page.replace(/index\.html$/, 'info.md') : page);
+    let text;  // the default page from static/errors/ (403, 404, 502 - the 502 one for every 5xx), copied to the drive
+    try { const r = await fetch('/errors/' + (['403', '404'].includes(code) ? code : '502') + '.html', { cache: 'no-cache' }); if (!r.ok) throw new Error(); text = await r.text(); }
+    catch { return note("Couldn't load the default page. Reload and try again.", { err: true }); }
+    try { await post('/api/files/text', { mount, path, text, create: true }); note(`Created ${path}. Save the site settings to use it.`); }
+    catch (e) { if (!/exists/.test(e.message)) return note(e.message, { err: true }); }
+    openEditor(mount, path);
   },
   errorPagePreview(id) {
     const mount = $('#s_emount').value, path = $('#' + id).value.trim().split(/\s+/)[0];
@@ -504,21 +516,25 @@ function blValueHint() {
 }
 function vBlacklist() {
   const V = D.serv;
-  if (!V) return loading('Loading the blocklist…');
+  if (!V) return loading('Querying active IP blacklist', { source: 'blacklist table & Cloudflare sync', detail: 'Fetching blocked client CIDRs, expiry timers and enforcement reasons' });
   const now = Date.now() / 1000;
   const act = (b) => b.enabled && (!b.expires || b.expires > now);
   const f = S.blFilter;
-  let list = V.blacklist.filter((b) => f === 'all' || (f === 'active' && act(b)) || (f === 'auto' && b.source === 'autoban') || (f === 'expired' && b.expires && b.expires < now) || (f === 'off' && !b.enabled));
+  let list = V.blacklist.filter((b) => f === 'all' || (f === 'active' && act(b)) || (f === 'auto' && b.source === 'autoban') || (f === 'expired' && b.expires && b.expires < now) || (f === 'Off' && !b.enabled));
   if (S.blQ) list = list.filter((b) => (b.value + ' ' + (b.note || '') + ' ' + b.kind).toLowerCase().includes(S.blQ));
   const edge = V.edge || {};
-  const rows = list.map((b) => ({ cells: [cell(V.bl_kinds[b.kind] || b.kind, 'dim'), cell(b.value + (b.kind === 'country' ? ' · ' + cname(b.value) : ''), 'h800'), cell(b.action, b.action === 'block' ? '' : 'dim'), cell(b.scope, 'dim'),
-    cell(fmt.n(b.hits), 'r' + (b.hits ? ' h800' : ' dim')), cell(b.last_hit ? fmt.ago(b.last_hit) : '—', 'dim'), cell(b.source || '', b.source === 'autoban' ? 'hot' : 'dim'),
+  const canManage = meCan('serving.blacklist');
+  const rows = list.map((b) => ({ attrs: `data-menu="blockEntry" data-arg="${b.id}"`, cells: [cell(V.bl_kinds[b.kind] || b.kind, 'dim'), cell(b.value + (b.kind === 'country' ? ' · ' + cname(b.value) : ''), 'h800'), cell(b.action, b.action === 'block' ? '' : 'dim'), cell(b.scope, 'dim'),
+    cell(fmt.n(b.hits), 'r' + (b.hits ? ' h800' : ' dim')), cell(b.last_hit ? fmt.ago(b.last_hit) : '–', 'dim'), cell(b.source || '', b.source === 'autoban' ? 'hot' : 'dim'),
     cell(fmt.dt(b.created), 'dim'), cell(b.expires ? (b.expires > now ? fmt.dur(b.expires - now) + ' left' : 'expired') : 'never', b.expires && b.expires < now ? 'hot' : 'dim'), cell(b.note || '', 'dim', b.note),
-    hcell(`<button class="pill ${b.enabled ? 'on' : ''}" data-act="blToggle" data-arg="${b.id}">${b.enabled ? 'on' : 'off'}</button> <button class="pill danger" data-act="blDelete" data-arg="${b.id}">✕</button>`)] }));
+    hcell(canManage ? `<button class="pill ${b.enabled ? 'On' : ''}" data-act="blToggle" data-arg="${b.id}">${b.enabled ? 'On' : 'Off'}</button> <button class="pill" data-act="rowMenu" aria-label="Blocklist entry actions">⋯</button> <button class="pill danger" data-act="blDelete" data-arg="${b.id}" aria-label="Delete blocklist entry">✕</button>` : '')] }));
   const kinds = Object.entries(V.bl_kinds);
   const scanners = (D.stats?.scanners || []).filter((s) => !V.blacklist.some((b) => b.value === s.k && act(b))).slice(0, 12);
   const caps = D.cf?.caps || {};
   const ab = D.me?.autoban || {};
+  const edgeStatus = edge.unblock_pending ? (edge.error ? 'Unblock awaiting Cloudflare' : 'Unblock syncing to Cloudflare…')
+    : edge.ok ? 'Synced · Last ' + fmt.ago(edge.ts) : edge.disabled ? 'Sync disabled'
+    : caps.lists?.ok === false || caps.waf?.ok === false ? 'Needs token permissions' : edge.error ? 'Not synced' : 'Checking…';
   return `<div class="split" style="grid-template-columns:1fr 330px"><section class="aside">
     <div class="tbar">
       <select id="bl_kind" class="input fs-12 p-4">${kinds.map(([k, l]) => `<option value="${k}">${esc(l)}</option>`).join('')}</select>
@@ -529,27 +545,27 @@ function vBlacklist() {
       <input id="bl_note" class="input w-130 fs-125 px-8 py-5" placeholder="note">
       <button class="pill on" data-act="blAdd">Add</button><button class="pill" data-act="blImport">Import list…</button>
     </div>
-    <div class="tbar" style="padding:6px 18px">${[['active', 'Active'], ['auto', 'Auto-bans'], ['expired', 'Expired'], ['off', 'Disabled'], ['all', 'All']].map(([k, l]) => `<button class="pill ${f === k ? 'on' : ''}" data-act="blFilter" data-arg="${k}">${l}</button>`).join('')}
+    <div class="tbar" style="padding:6px 18px">${[['active', 'Active'], ['auto', 'Auto-bans'], ['expired', 'Expired'], ['Off', 'Disabled'], ['all', 'All']].map(([k, l]) => `<button class="pill ${f === k ? 'On' : ''}" data-act="blFilter" data-arg="${k}">${l}</button>`).join('')}
       <input id="blq" class="input" placeholder="filter…" value="${esc(S.blQ)}" style="width:160px;font-size:12px;padding:4px 7px"><div class="grow"></div>
       <span class="small dim">${fmt.n(V.blacklist.filter(act).length)} active · LAN / private addresses are never blocked · hits = blocked requests seen at the origin</span></div>
     ${table('bl', [{ t: 'Type', w: 140 }, { t: 'Value', w: 220 }, { t: 'Action', w: 70 }, { t: 'Where', w: 70 }, { t: 'Hits', w: 60, a: 'r' }, { t: 'Last hit', w: 80 }, { t: 'Source', w: 70 },
-      { t: 'Added', w: 110 }, { t: 'Expires', w: 90 }, { t: 'Note', w: 200 }, { t: '', w: 90 }], rows, { empty: 'Nothing here. Add an entry above, or right-click a client in Requests / Security.' })}
+      { t: 'Added', w: 110 }, { t: 'Expires', w: 90 }, { t: 'Note', w: 200 }, { t: '', w: 130 }], rows, { empty: 'Nothing here. Add an entry above, or right-click a client in Requests / Security.' })}
   </section>
   <aside class="aside">
-    <div class="pad"><div class="cap red">Cloudflare edge</div><h5>${edge.ok ? 'Synced ' + esc(fmt.ago(edge.ts)) : caps.lists && caps.lists.ok === false ? 'Needs token permissions' : edge.error ? 'Not synced' : 'Checking…'}</h5></div>
+    <div class="pad"><div class="cap red">Cloudflare Edge...</div><h5>${esc(edgeStatus)}</h5></div>
     <div class="small px-16 pt-0 pb-10">
-      ${edge.ok ? `${fmt.n(edge.ips)} IPs in list <code>strata_blacklist</code> · ${fmt.n(edge.rules)} WAF rule(s)${edge.overflow ? ' · <span class="hot">expression too long, some entries origin-only</span>' : ''}` : `<span class="dim">${esc(edge.error || '')}</span>`}
-      <p class="dim">The origin blacklist stops requests that reach Caddy. Cloudflare can still answer a banned visitor from its cache. Pushing the list to the edge closes that gap.</p>
-      ${['lists', 'waf', 'purge'].map((k) => caps[k] ? `<div class="logline"><span>${esc({ lists: 'IP list', waf: 'WAF custom rules', purge: 'Cache purge' }[k])}</span><span class="${caps[k].ok ? '' : 'hot'}">${caps[k].ok ? 'ok' : caps[k].ok === false ? 'missing' : 'untested'}</span></div>` : '').join('')}
+      ${edge.ok && !edge.unblock_pending ? `${fmt.n(edge.ips)} IPs and ranges · ${fmt.n(edge.rules)} WAF rules${edge.overflow ? ' · <span class="hot">expression too long, some entries origin-only</span>' : ''}` : `<span class="dim">${esc(edge.error || '')}${edge.retry_in ? ' · Automatic retry scheduled' : ''}</span>`}
+      <p class="logline"></p>
+      ${['lists', 'waf', 'purge'].map((k) => caps[k] ? `<div class="logline"><span>${esc({ lists: 'IP list:', waf: 'WAF custom rules:', purge: 'Cache purge:' }[k])}</span><span class="${caps[k].ok ? '' : 'hot'}">${caps[k].ok ? 'Ok' : caps[k].ok === false ? 'missing' : 'untested'}</span></div>` : '').join('')}
       ${(caps.lists && !caps.lists.ok) || (caps.waf && !caps.waf.ok) ? `<p>Add to the API token (dash.cloudflare.com › My Profile › API Tokens › edit): <b>${esc(D.cf.perms.lists)}</b>, <b>${esc(D.cf.perms.waf)}</b>, <b>${esc(D.cf.perms.purge)}</b>.</p>` : ''}
       <div class="act-row"><button class="btn btn-secondary" data-act="cfSync">Sync now</button><button class="btn btn-secondary" data-act="cfRecheck">Re-check</button></div>
     </div>
-    <div class="sect"><span class="cap">Auto-ban</span><span class="small ${ab.enabled ? '' : 'hot'}">${ab.enabled ? 'on' : 'off'}</span></div>
-    <div style="padding:0 16px 8px" class="small dim">${ab.enabled ? `IPs sending ${ab.probes} probe requests (.env, wp-login…) within ${ab.window_minutes} min are banned for ${ab.ban_hours} h.` : 'Scanners are not banned automatically.'} <button class="link" data-act="pageSheet" data-arg="autoban">change</button></div>
-    <div class="sect"><span class="cap">Challenger</span><span class="small ${D.me?.bots ? '' : 'dim'}">${D.me?.bots ? 'on' : 'off'}</span></div>
-    <div style="padding:0 16px 8px" class="small dim">${D.me?.bots ? 'Browsers on “Bot challenge” rules solve a puzzle first.' : 'Optional: make browsers solve a puzzle before they get your pages.'} ${meOwner() ? '<button class="link" data-act="go" data-arg="challenger">open</button>' : ''}</div>
+    <div class="sect"><span class="cap">Auto-ban</span><span class="small ${ab.enabled ? '' : 'hot'}">${ab.enabled ? 'On' : 'Off'}</span></div>
+    <div style="padding:0 16px 8px" class="small dim">${ab.enabled ? `IPs probing ${ab.probes} distinct paths (.env, wp-login…) within ${ab.window_minutes} min can be banned for ${ab.ban_hours} h.` : 'Scanners are not banned automatically.'} <button class="link" data-act="pageSheet" data-arg="autoban">(click to change)</button></div>
+    <div class="sect"><span class="cap">Challenger</span><span class="small ${D.me?.bots ? '' : 'dim'}">${D.me?.bots ? 'On' : 'Off'}</span></div>
+    <div style="padding:0 16px 8px" class="small dim">${D.me?.bots ? 'Challenge suspicious requests with an Anubis Bot-Maze.' : `Optional: make browsers solve a puzzle before serving your domain.`} ${meOwner() ? '<button class="link" data-act="go" data-arg="challenger">(open challenger tab)</button>' : ''}</div>
     <div class="sect"><span class="cap">Top scanners (${esc(rangeLabel())})</span></div>
-    <div class="loglines">${scanners.map((s) => `<div class="logline"><span title="${esc(s.agent || '')}">${esc(s.k)} ${esc(s.country || '')} · ${fmt.n(s.scan)} probes</span><span><button class="link" data-act="blQuick" data-arg="${esc('ip|' + s.k + '|86400')}">ban 24 h</button> · <button class="link" data-act="blQuick" data-arg="${esc('ip|' + s.k + '|')}">ban</button></span></div>`).join('') || '<div class="logline"><span class="dim">no unbanned scanners</span><span></span></div>'}</div>
+    <div class="loglines">${scanners.map((s) => `<div class="logline"><span title="${esc(s.agent || '')}">${esc(s.k)} ${esc(s.country || '')} · ${fmt.n(s.scan)} probes</span><span><button class="link" data-act="blQuick" data-arg="${esc('ip|' + s.k + '|86400')}">ban 24 h</button> · <button class="link" data-act="blQuick" data-arg="${esc('ip|' + s.k + '|')}">ban</button></span></div>`).join('') || '<div class="logline"><span class="dim">No Scanners – The seas are calm, too calm...</span><span></span></div>'}</div>
   </aside></div>`;
 }
 Object.assign(ACT, {
@@ -561,9 +577,43 @@ Object.assign(ACT, {
   },
   async blQuick(arg) {
     const [kind, value, secs] = arg.split('|');
-    try { await mutate('/api/serving/bl', { kind, value, expires: secs ? Date.now() / 1000 + +secs : null, note: 'from the dashboard' }, 'Blocked ' + value); } catch { /* shown */ }
+    try { await mutate('/api/serving/bl', { kind, value, expires: secs ? Date.now() / 1000 + +secs : null, note: 'Blocked through Corium-UI' }, 'Blocked ' + value); } catch { /* shown */ }
   },
-  async blToggle(id) { const b = D.serv.blacklist.find((x) => x.id === +id); try { await mutate('/api/serving/bl/toggle', { id: +id, enabled: !b.enabled }, b.enabled ? 'Disabled' : 'Enabled'); } catch { /* shown */ } },
+  blToggle(id) {
+    const b = D.serv?.blacklist.find((x) => x.id === +id);
+    if (b) return setBlockEnabled(id, !b.enabled);
+  },
+  blEdit(id) {
+    const b = D.serv?.blacklist.find((x) => x.id === +id);
+    if (!b || !meCan('serving.blacklist')) return;
+    const options = (pairs, selected) => pairs.map(([v, label]) => `<option value="${esc(v)}"${v === selected ? ' selected' : ''}>${esc(label)}</option>`).join('');
+    const at = b.expires ? new Date(b.expires * 1000) : null;
+    const local = at ? new Date(+at - at.getTimezoneOffset() * 60000).toISOString().slice(0, 19).replace(/:00$/, '') : '';
+    openSheet('Blocklist', 'Edit entry', `<div class="form">
+      <label>Type<select class="input" id="ble_kind">${options(Object.entries(D.serv.bl_kinds), b.kind)}</select></label>
+      <label>Value<input class="input" id="ble_value" value="${esc(b.value)}"></label>
+      <label>Action<select class="input" id="ble_action">${options([['block', 'Block'], ['challenge', 'Challenge (edge)']], b.action)}</select></label>
+      <label>Where<select class="input" id="ble_scope">${options([['both', 'Origin + edge'], ['origin', 'Origin only'], ['edge', 'Edge only']], b.scope)}</select></label>
+      <label>Expires (blank means never)<input class="input" id="ble_expires" type="datetime-local" step="1" value="${local}"></label>
+      <label class="wide">Note<input class="input" id="ble_note" maxlength="300" value="${esc(b.note || '')}"></label>
+    </div>`, `<button class="btn btn-primary" data-act="blSave" data-arg="${b.id}" data-expires="${b.expires || ''}">Save</button>`);
+  },
+  async blSave(id, button) {
+    if (!meCan('serving.blacklist')) return;
+    const sheet = button.closest('#sheet');
+    const at = $('#ble_expires');
+    if (!at.reportValidity()) return;
+    const expires = at.value === at.defaultValue ? +button.dataset.expires || null : at.value ? new Date(at.value).getTime() / 1000 : null;
+    const body = { id: +id, kind: $('#ble_kind').value, value: $('#ble_value').value, action: $('#ble_action').value,
+      scope: $('#ble_scope').value, expires, note: $('#ble_note').value };
+    if (!body.value.trim()) return note('Enter what to block');
+    button.disabled = true;
+    try {
+      await mutate('/api/serving/bl', body, 'Blocklist entry updated');
+      if (sheet.isConnected) closeSheet();
+    } catch { /* shown */ }
+    finally { button.disabled = false; }
+  },
   async blDelete(id) { try { await mutate('/api/serving/bl/delete', { ids: [+id] }, 'Removed'); } catch { /* shown */ } },
   blImport() {
     openSheet('Import to the blocklist', 'Paste a list', `<div class="form">
@@ -573,17 +623,45 @@ Object.assign(ACT, {
       <label class="wide">Note<input id="bi_note" class="input" value="import ${new Date().toISOString().slice(0, 10)}"></label></div>`,
     '<button class="btn btn-primary" data-act="blImportGo">Import</button>');
   },
-  async blImportGo() {
+  async blImportGo(_, __, ___, confirmSelf = false) {
     try {
-      const r = await post('/api/serving/bl/bulk', { kind: $('#bi_kind').value, text: $('#bi_text').value, note: $('#bi_note').value, expires: readExpiry('bi'), scope: 'both' });
+      const body = { kind: $('#bi_kind').value, text: $('#bi_text').value, note: $('#bi_note').value, expires: readExpiry('bi'), scope: 'both' };
+      if (confirmSelf) body.confirm_self = true;
+      let r;
+      try { r = await post('/api/serving/bl/bulk', body); } catch (e) {
+        if (!e.data?.self_ban || confirmSelf) throw e;
+        if (await confirmSelfBan(e.data.self_ban)) return ACT.blImportGo(_, __, ___, true);
+        return note('Nothing imported');
+      }
       note('Imported ' + r.added + (r.errors.length ? ', ' + r.errors.length + ' rejected' : ''));
-      if (r.errors.length) alert(r.errors.join('\n'));
+      if (r.errors.length) { closeSheet(); await loadServ(); render(true); await ask({ kicker: 'Blocklist import', title: r.errors.length + ' entries were rejected', html: '<pre class="code" style="max-height:240px;overflow:auto">' + esc(r.errors.join(String.fromCharCode(10))) + '</pre>', ok: 'Close' }); return; }
       closeSheet(); await loadServ(); render(true);
-    } catch (e) { note(e.message); }
+    } catch (e) { note(e.message, { err: true }); }
   },
   async cfSync() { try { await post('/api/cloudflare/sync', {}); note('Cloudflare sync queued'); setTimeout(() => { loadServ().then(refreshControl); }, 6000); } catch (e) { note(e.message); } },
   async cfRecheck() { D.cf = null; render(true); await loadCf(); render(true); },
 });
+async function setBlockEnabled(id, enabled) {
+  if (!meCan('serving.blacklist')) return;
+  try {
+    await mutate('/api/serving/bl/toggle', { id: +id, enabled }, enabled ? 'Enabled' : 'Entry disabled');
+    if (!enabled && D.serv?.edge?.unblock_pending) {
+      setTimeout(() => { if (S.view === 'blacklist') loadServ().then(refreshControl); }, 5000);
+    }
+  } catch { /* shown */ }
+}
+MENUS.blockEntry = (id) => {
+  const b = D.serv?.blacklist.find((x) => x.id === +id);
+  if (!b || !meCan('serving.blacklist')) return null;
+  return { kicker: 'Blocklist', title: b.value, items: [
+    b.enabled ? item('Unblock', '', () => setBlockEnabled(id, false), { icon: 'shield' })
+      : !b.expires || b.expires > Date.now() / 1000 ? item('Enable', '', () => setBlockEnabled(id, true), { icon: 'shield' }) : null,
+    item('Edit', '', () => ACT.blEdit(id), { icon: 'pencil' }),
+    b.kind === 'ip' ? item('Report on AbuseIPDB', '↗', () => window.open('https://www.abuseipdb.com/report?ip=' + enc(b.value), '_blank', 'noopener,noreferrer'), { icon: 'external-link' }) : null,
+    b.kind === 'ip' && canSeeView('requests') ? item('Show its requests', '', () => ACT.filterIp(b.value), { icon: 'activity' }) : null,
+    item('Copy value', '', () => copy(b.value, 'value'), { sep: true, icon: 'copy' }),
+  ].filter(Boolean) };
+};
 function ipRange(ip) {
   if (ip.includes(':')) return ip.split(':').slice(0, 3).join(':') + '::/48';
   const p = ip.split('.'); return p.length === 4 ? p.slice(0, 3).join('.') + '.0/24' : ip;
@@ -591,6 +669,7 @@ function ipRange(ip) {
 const baseIpMenu = MENUS.ip;
 MENUS.ip = (ip) => {
   const m = baseIpMenu(ip);
+  if (!meCan('serving.blacklist')) return m;
   m.items = m.items.filter((i) => !/Caddy block rule|WAF expression/.test(i.label)).concat([
     item('Block ' + ip, '', () => ACT.blQuick('ip|' + ip + '|'), { sep: true, danger: true }),
     item('Block for 24 hours', '', () => ACT.blQuick('ip|' + ip + '|86400'), { danger: true }),
@@ -602,7 +681,7 @@ const baseReqMenu = MENUS.req;
 MENUS.req = (id) => {
   const m = baseReqMenu(id);
   const r = (D.req?.rows || []).find((x) => x.id === +id);
-  if (!m || !r) return m;
+  if (!m || !r || !meCan('serving.blacklist')) return m;
   m.items = m.items.filter((i) => !/Caddy block rule/.test(i.label)).concat([
     item('Block client ' + r.ip, '', () => ACT.blQuick('ip|' + r.ip + '|'), { sep: true, danger: true }),
     item('Block range ' + ipRange(r.ip), '', () => ACT.blQuick('cidr|' + ipRange(r.ip) + '|'), { danger: true }),
@@ -616,16 +695,16 @@ MENUS.req = (id) => {
 
 function vLinks() {
   const V = D.serv;
-  if (!V) return loading('Loading links…');
-  const rows = V.links.map((l) => ({ cells: [cell(l.code, 'h800'), cell(l.short, 'dim'), cell(l.url || (mName(l.mount) + ':' + l.path), '', l.target), cell(Object.entries(l.mods || {}).map(([k, v]) => k + '=' + v).join(' '), 'dim'),
-    cell(fmt.n(l.clicks) + (l.max_clicks ? ' / ' + fmt.n(l.max_clicks) : ''), 'r h800'), cell(l.last_click ? fmt.ago(l.last_click) : '—', 'dim'),
+  if (!V) return loading('Querying short links & analytics', { source: 'links table', detail: 'Loading active short URLs, target destinations, hit counts and expiry dates' });
+  const rows = V.links.map((l) => ({ cells: [cell(l.code, 'h800'), pathCell(l.short), pathCell(l.url || l.path, l.url ? '' : mName(l.mount) + ':', l.target), cell(Object.entries(l.mods || {}).map(([k, v]) => k + '=' + v).join(' '), 'dim'),
+    cell(fmt.n(l.clicks) + (l.max_clicks ? ' / ' + fmt.n(l.max_clicks) : ''), 'r h800'), cell(l.last_click ? fmt.ago(l.last_click) : '–', 'dim'),
     cell(l.status, l.status === 'active' ? '' : 'hot'), cell(l.expires ? fmt.dt(l.expires) : 'never', 'dim'), cell(l.note || '', 'dim'),
     hcell(`<button class="pill" data-act="fcopy" data-arg="${esc(l.short)}">Copy</button> <button class="pill" data-act="linkAlias" data-arg="${esc(l.code)}" title="Another random short code for the same target">Alias</button> <button class="pill" data-act="linkEdit" data-arg="${esc(l.code)}">Edit</button> <button class="pill" data-act="linkStats" data-arg="${esc(l.code)}">Clicks</button> <button class="pill danger" data-act="linkDelete" data-arg="${esc(l.code)}">✕</button>`)] }));
   return `<div style="flex:1;min-height:0;display:flex;flex-direction:column">
     <div class="tbar"><span class="small dim">Short links are logged 302 redirects Cloudflare does not cache, so every click is counted. They can carry modifiers (<code>?w= ?h= ?fit= ?fm= ?q=</code> resize/convert images, <code>?dl=1</code> download, <code>?ver=N</code> old version, <code>?v=</code> cache-bust, <code>?t=</code> tracking tag), expire, or stop after N clicks.</span>
       <div class="grow"></div>${meCan('system.settings') ? sheetBtn('links') : ''}<button class="pill on" data-act="linkEdit" data-arg="">New link</button></div>
-    ${table('links', [{ t: 'Code', w: 90 }, { t: 'Short URL', w: 250 }, { t: 'Target', w: 300 }, { t: 'Modifiers', w: 150 }, { t: 'Clicks', w: 80, a: 'r' }, { t: 'Last', w: 80 },
-      { t: 'Status', w: 80 }, { t: 'Expires', w: 110 }, { t: 'Note', w: 160 }, { t: '', w: 290 }], rows, { empty: 'No links yet. In Files, select a file and use Share…' })}</div>`;
+    ${table('links', [{ t: 'Code', w: 90 }, { t: 'Short URL', w: 155 }, { t: 'Target', w: 300, flex: true }, { t: 'Modifiers', w: 150 }, { t: 'Clicks', w: 80, a: 'r' }, { t: 'Last', w: 80 },
+      { t: 'Status', w: 80 }, { t: 'Expires', w: 110 }, { t: 'Note', w: 205, flex: true }, { t: '', w: 290 }], rows, { fit: true, empty: 'No links yet. In Files, select a file and use Share…' })}</div>`;
 }
 function linkBase() {
   const lm = $('#l_kind') && $('#l_kind').value === 'url' ? null : D.serv?.mounts.find((m) => m.id === +($('#l_mount') || {}).value);
@@ -746,7 +825,7 @@ Object.assign(ACT, {
       const r = await mutate('/api/serving/link', body, 'Link saved');
       const l = (D.serv.links || []).find((x) => x.code === r.result);
       if (l) copy(l.short, 'short link');
-      closeSheet(); if (S.view === 'files') pollFiles(true);
+      closeSheet(); if (S.view === 'files' && typeof pollFiles === 'function') pollFiles(true);
     } catch { /* shown */ }
   },
   linkCopyDirect() { copy($('#l_preview').textContent, 'direct link'); },
@@ -763,7 +842,7 @@ Object.assign(ACT, {
       const r = await post('/api/serving/sign', { mount: +$('#l_mount').value, path: $('#l_path').value, seconds: +$('#l_signdur').value, mods: linkMods() });
       $('#l_signed').textContent = r.url + '  (valid until ' + fmt.dt(r.expires) + ')';
       copy(r.url, 'signed link');
-    } catch (e) { note(e.message); }
+    } catch (e) { note(e.message, { err: true }); }
   },
   async linkDelete(code) { const ok = await ask({ kicker: 'Delete link', title: '/l/' + code, danger: true, ok: 'Delete', text: 'The short URL stops working.' }); if (ok) { try { await mutate('/api/serving/link/delete', { code }, 'Link deleted'); } catch { /* shown */ } } },
   linkStats(code) { showRequests({ q: '/l/' + code, ipFilter: '' }); },
@@ -773,11 +852,14 @@ Object.assign(ACT, {
 
 function vAlerts() {
   const A = D.alerts;
-  if (!A) return loading('Loading alerts…');
+  if (!A) return loading('Querying alert log & webhook rules', { source: 'alert table & webhooks config', detail: 'Loading open/acknowledged health alerts, thresholds and notification targets' });
   const list = A.alerts.filter((a) => S.alFilter === 'all' || !a.ack);
-  const rows = list.map((a) => ({ cells: [cell(fmt.dt(a.ts), 'dim'), hcell(`<span class="acc ${a.severity === 'info' ? 'dim' : 'hot'}">${esc(a.severity)}</span>`), cell(a.kind, 'dim'), cell(a.title, 'h800', a.title),
-    cell(a.detail, 'dim', a.detail), cell(a.sent === 1 ? 'e-mailed' : a.sent === 2 ? 'below threshold' : A.config.configured ? 'pending' : '—', 'dim'),
-    hcell(a.ack ? '<span class="dim small">done</span>' : `<button class="pill" data-act="alAck" data-arg="${a.id}">Done</button>`)] }));
+  const silenced = new Set(A.config.silenced_alerts || []);
+  const canSilence = meCan('alerts.config');
+  const sevCls = (s) => s === 'info' ? 'dim' : s === 'warning' ? 'warn' : 'hot';
+  const rows = list.map((a) => ({ attrs: `data-menu="alertEntry" data-arg="${a.id}"`, cells: [cell(fmt.dt(a.ts), 'dim'), hcell(`<span class="acc ${sevCls(a.severity)}">${esc(a.severity)}</span>`), cell(a.kind, 'dim'), cell(a.title, 'h800', a.title),
+    cell(a.detail, 'dim', a.detail), cell(a.sent === 1 ? 'sent' : a.sent === 2 ? 'not mailed' : A.config.configured ? 'pending' : '–', 'dim'),
+    hcell(`${a.ack ? '<span class="dim small">done</span>' : `<button class="pill" data-act="alAck" data-arg="${a.id}">Done</button>`} ${canSilence && a.key ? `<button class="pill" data-act="alSilence" data-arg="${esc(a.key)}" title="${silenced.has(a.key) ? 'Restore alert e-mail choice' : 'Silence this alert key'}">${silenced.has(a.key) ? 'Restore' : 'Silence'}</button>` : ''}`)] }));
   const c = A.config, hooks = (c.webhooks || []).map((h) => h.host), can = meCan('alerts.config');
   // delivery state sits in the toolbar: a plain line once set up, a banner that opens the settings while nothing is
   const state = c.configured || hooks.length
@@ -785,15 +867,33 @@ function vAlerts() {
     : can ? `<button class="al-banner" data-act="pageSheet" data-arg="delivery">${icon('triangle-alert', 'sm')}Action needed! Click to configure e-mail delivery</button>`
       : '<span class="al-banner">E-mail delivery is not set up. Ask the owner.</span>';
   return `<div class="split" style="grid-template-columns:1fr"><section class="aside">
-    <div class="tbar">${[['open', 'Open'], ['all', 'All']].map(([k, l]) => `<button class="pill ${S.alFilter === k ? 'on' : ''}" data-act="alFilter" data-arg="${k}">${l}</button>`).join('')}
+    <div class="tbar">${[['open', 'Open'], ['all', 'All']].map(([k, l]) => `<button class="pill ${S.alFilter === k ? 'On' : ''}" data-act="alFilter" data-arg="${k}">${l}</button>`).join('')}
       ${state}<button class="pill" data-act="alAckAll">Mark all done</button>${can ? sheetBtn('delivery', 'Delivery') : ''}</div>
-    ${table('alerts', [{ t: 'When', w: 110 }, { t: 'Level', w: 80 }, { t: 'Kind', w: 80 }, { t: 'Alert', w: 320 }, { t: 'Detail', w: 360 }, { t: 'Delivery', w: 110 }, { t: '', w: 70 }], rows,
+    ${table('alerts', [{ t: 'When', w: 110 }, { t: 'Level', w: 80 }, { t: 'Kind', w: 80 }, { t: 'Alert', w: 320 }, { t: 'Detail', w: 360 }, { t: 'Delivery', w: 110 }, { t: '', w: 145 }], rows,
       { empty: 'No open alerts. Failed logins, auto-bans, outages, low disk space and error spikes show up here.' })}</section></div>`;
 }
+MENUS.alertEntry = (id) => {
+  const a = D.alerts?.alerts.find((x) => x.id === +id);
+  if (!a) return null;
+  const silenced = (D.alerts.config.silenced_alerts || []).includes(a.key);
+  return { kicker: 'Alert', title: a.title, items: [
+    !a.ack && meCan('alerts.ack') ? item('Mark done', '', () => ACT.alAck(id), { icon: 'check' }) : null,
+    a.key && meCan('alerts.config') ? item(silenced ? 'Restore notifications' : 'Silence notifications', '', () => ACT.alSilence(a.key)) : null,
+    item('Copy alert', '', () => copy([a.title, a.detail].filter(Boolean).join('\n'), 'alert'), { icon: 'copy' }),
+  ].filter(Boolean) };
+};
 Object.assign(ACT, {
   alFilter(f) { S.alFilter = f; render(true); },
-  async alAck(id) { try { await post('/api/alerts/ack', { ids: [+id] }); VIEW_REFRESH.alerts(); } catch (e) { note(e.message); } },
-  async alAckAll() { try { await post('/api/alerts/ack', { ids: 'all' }); VIEW_REFRESH.alerts(); } catch (e) { note(e.message); } },
+  async alAck(id) { try { await post('/api/alerts/ack', { ids: [+id] }); VIEW_REFRESH.alerts(); } catch (e) { note(e.message, { err: true }); } },
+  async alAckAll() { try { await post('/api/alerts/ack', { ids: 'all' }); VIEW_REFRESH.alerts(); } catch (e) { note(e.message, { err: true }); } },
+  async alSilence(key) {
+    try {
+      const silenced = !(D.alertsCfg?.silenced_alerts || D.alerts?.config?.silenced_alerts || []).includes(key);
+      const r = await post('/api/alerts/silence', { key, silenced });
+      D.alerts = r; D.alertsCfg = r.config;
+      note(silenced ? 'Alert silenced' : 'Alert restored'); render(true);
+    } catch (e) { note(e.message, { err: true }); }
+  },
 });
 NAV_BADGES.push(() => {
   const L = D.live || {};
@@ -807,8 +907,6 @@ NAV_BADGES.push(() => {
    the rest opens in a sheet from the page it configures. Sheets sit outside #main, so a poll never redraws a
    half-typed form. Every section shows only when the account may save it (the server checks again). */
 
-const meCan = (c) => (D.me?.capabilities || []).includes(c);
-const meOwner = () => D.me?.role === 'root' || String(D.me?.user || '').startsWith('api:');
 const numIn = (id, v, w = 64) => `<input id="${id}" class="input" value="${esc(v ?? '')}" style="width:${w}px">`;
 
 // Settings › Account (admin.js adds the profile panel)
@@ -820,19 +918,41 @@ SETTINGS_PANELS.push((row) => {
     <div class="ph"><h5>${icon('lock')}Sign-in</h5><span class="small dim">${owner ? '(Owner Account)' : 'your account'}</span></div>
     ${owner ? row('Authenticator app', me.totp ? `Replaces the e-mailed code. ${me.recovery_left} recovery codes left.` : 'Use an app instead of e-mailed codes.',
       me.totp ? '<button class="pill" data-act="tfRecovery">New recovery codes</button> <button class="pill danger" data-act="tfDisable">Turn off</button>' : '<button class="pill on" data-act="tfBegin">Set up</button>') : ''}
+    ${emDemo('login_code') ? row('Sign-in code e-mail', 'What accounts without an authenticator app get after their password.', emDemo('login_code')) : ''}
     ${row('Password', '(changing this will sign out all sessions)', '<button class="pill" data-act="pwChange">Change…</button>')}
     ${row('Sessions', (owner ? fmt.n(me.sessions) + ' active - ' : '') + 'Kept across restarts' + (me.session_hours ? `, ${esc(me.session_hours)} h at most.` : '.'), `<button class="pill" data-act="logout">${icon('log-out', 'sm')}Sign out</button>`)}
   </section>`;
 });
 
+let alertSettingsLoading = false, alertSettingsError = '';
+function emailConfigPanel(row) {
+  if (!meCan('alerts.config')) return '';
+  if (!D.alertsCfg && !alertSettingsLoading && !alertSettingsError) {
+    alertSettingsLoading = true;
+    get('/api/alerts').then((r) => { D.alertsCfg = r.config; }).catch((e) => { alertSettingsError = e.message; })
+      .finally(() => { alertSettingsLoading = false; if (S.view === 'settings') render(true); });
+  }
+  const cfg = D.alertsCfg;
+  if (!cfg) return `<section class="panel span2"><div class="ph"><h5>${icon('bell')}Alert e-mail</h5></div>
+    <div class="empty">${alertSettingsError ? `Couldn’t load alert settings: ${esc(alertSettingsError)} <button class="pill" data-act="emailConfigRetry">Retry</button>` : 'Loading alert settings…'}</div></section>`;
+  return `<section class="panel span2">
+    <div class="ph"><h5>${icon('bell')}Alert e-mail</h5><span class="small dim">provider and recipients: Security › Alerts › Delivery</span></div>
+    ${row('Mail silenced alerts', 'Silence alert keys on the Alerts tab. Choose whether they still send e-mail.', `<select id="n_silenced" class="input"><option value="1" ${cfg.mail_silenced === true ? 'selected' : ''}>Yes</option><option value="0" ${cfg.mail_silenced !== true ? 'selected' : ''}>No</option></select>`)}
+    ${row('Per-alert limit', 'Maximum notifications for the same alert key in a rolling hour. Excess alerts remain in the log.', `<input id="n_per_alert" class="input" type="number" min="1" max="100" value="${esc(cfg.max_per_alert_per_hour ?? 1)}" style="width:68px"> per hour`)}
+    ${row('Hourly mail limit', 'All alert, summary, invitation and test e-mails share this hourly limit. Sign-in codes have a separate minimum budget.', `<input id="n_per_hour" class="input" type="number" min="1" max="10000" value="${esc(cfg.max_per_hour ?? 12)}" style="width:78px"> e-mails`)}
+    ${(cfg.silenced_alerts || []).length ? row('Silenced alert keys', 'Restore a key to show its alerts normally.', cfg.silenced_alerts.map((key) => `<button class="pill" data-act="alSilence" data-arg="${esc(key)}">${esc(key)} · Restore</button>`).join(' ')) : ''}
+    ${meOwner() ? row('Alert sender alias', 'Used only for alert e-mails. Leave empty for ' + (cfg.default_alert_from || 'corium@example.com') + '. Your provider must allow this address.', `<input id="n_alias" class="input" type="email" value="${esc(cfg.alert_from || '')}" placeholder="${esc(cfg.default_alert_from || 'corium@example.com')}" style="width:260px">`) : ''}
+    <div class="act-row"><button class="btn btn-primary" data-act="emailConfigSave">Save alert e-mail settings</button></div>
+  </section>`;
+}
 let nProvider = 'smtp'; // the Custom SMTP / Resend switch in the open Delivery sheet
 function notifyRows(row) {
   const cfg = D.alertsCfg || {}, owner = meOwner(), sm = cfg.smtp || {};
   nProvider = cfg.choice || cfg.provider || (cfg.key_set ? 'resend' : 'smtp');
   const only = (p, html) => `<div data-prov="${p}" ${nProvider === p ? '' : 'hidden'}>${html}</div>`;
   return `${row('To', 'Comma separated.', `<input id="n_to" class="input" value="${esc((cfg.to || []).join(', '))}" style="width:260px">`)}
-    ${row('E-mail alerts from', 'Lower levels stay on the Alerts tab.', `<select id="n_sev" class="input">${['info', 'warning', 'critical'].map((s) => `<option ${cfg.min_severity === s ? 'selected' : ''}>${s}</option>`).join('')}</select>`)}
-    ${row('Summary e-mail', 'A report of the past day or week.', `<select id="n_dig" class="input">${['off', 'daily', 'weekly'].map((s) => `<option ${cfg.digest === s ? 'selected' : ''}>${s}</option>`).join('')}</select> at <input id="n_hour" class="input" value="${esc(cfg.digest_hour ?? 8)}" style="width:44px">:00`)}
+    ${row('E-mail alerts from', 'Lower levels stay on the Alerts tab.', `<select id="n_sev" class="input">${['info', 'warning', 'critical'].map((s) => `<option ${cfg.min_severity === s ? 'selected' : ''}>${s}</option>`).join('')}</select>${emDemo('alert', 'Demo')}`)}
+    ${row('Summary e-mail', 'A report of the past day or week.', `<select id="n_dig" class="input">${['Off', 'daily', 'weekly'].map((s) => `<option ${cfg.digest === s ? 'selected' : ''}>${s}</option>`).join('')}</select> at <input id="n_hour" class="input" value="${esc(cfg.digest_hour ?? 8)}" style="width:44px">:00${emDemo('digest', 'Demo')}`)}
     ${owner ? row('Sender', 'An address your mail provider lets you send from. It also sends sign-in codes, so only the owner can change it.', `<input id="n_from" class="input" value="${esc(cfg.from || '')}" placeholder="Corium &lt;alerts@example.com&gt;" style="width:260px">`) : ''}
     ${owner ? row('E-mail provider', 'Any mail provider’s SMTP server or your own, or the Resend API.',
       `<div class="seg-row" id="n_prov">${[['smtp', 'Custom SMTP'], ['resend', 'Resend']].map(([k, l]) => `<button class="${nProvider === k ? 'on' : ''}" data-act="nProv" data-arg="${k}">${l}</button>`).join('')}</div>`) : ''}
@@ -842,8 +962,9 @@ function notifyRows(row) {
     ${owner ? only('smtp', row('SMTP sign-in', sm.password_set ? 'Password set. Leave it empty to keep it.' : 'Leave both empty for a server that needs no sign-in.',
       `<input id="n_smtp_user" class="input" value="${esc(sm.user || '')}" placeholder="user name" autocomplete="off" spellcheck="false" style="width:130px"><input id="n_smtp_pw" class="input" type="password" placeholder="${sm.password_set ? '•••••• (unchanged)' : 'password'}" autocomplete="new-password" style="width:124px">`)) : ''}
     ${owner ? only('resend', row('Resend API key', (cfg.key_set ? 'Set. Leave empty to keep it.' : 'Not set.') + ' The sender must be on a domain verified in Resend.', `<input id="n_key" class="input" type="password" placeholder="${cfg.key_set ? '•••••• (unchanged)' : 're_…'}" autocomplete="off" style="width:200px">`)) : ''}
-    ${owner ? row('Webhooks', (cfg.webhooks || []).length ? 'Set: ' + cfg.webhooks.map((h) => `${h.host} (${h.kind})`).join(', ') + '. Leave empty to keep them.' : 'Discord, Slack, ntfy or any URL (sent as JSON). One per line.',
-      `<textarea id="n_hooks" class="input" rows="2" placeholder="https://ntfy.sh/my-topic" spellcheck="false" style="width:260px"></textarea>`) : ''}`;
+    ${owner ? row('Webhooks', ((cfg.webhooks || []).length ? 'Set: ' + cfg.webhooks.map((h) => `${h.host} (${h.kind})`).join(', ') + '. Leave empty to keep them.' : 'Discord, Slack, ntfy or any URL (sent as JSON). One per line.'),
+      `<textarea id="n_hooks" class="input" rows="2" placeholder="https://ntfy.sh/my-topic" spellcheck="false" style="width:260px"></textarea>`) : ''}
+    ${owner && typeof vWebhooks === 'function' ? row('Webhook messages', 'What each webhook gets and how it looks: Discord embeds, public mode, status updates, a live stats board. Managed under Settings › Webhooks.', `<button class="pill" data-act="whOpenTab" title="Configure webhooks in Settings">${icon('send', 'sm')}Settings › Webhooks</button>`) : ''}`;
 }
 function uploadRows(row) {
   const me = D.me;
@@ -864,7 +985,7 @@ function smartsortRows(row, toggle) {
 function autobanRows(row, toggle) {
   const ab = D.me.autoban || {};
   return `${row('Auto-ban', 'Bans at the origin and, when the token allows it, at Cloudflare.', toggle(ab.enabled, 'abToggle'))}
-    ${row('Probe requests', 'Requests for .env, wp-login.php and similar from one IP.', numIn('ab_probes', ab.probes, 60))}
+    ${row('Distinct probe paths', 'Denied paths such as .env and wp-login.php from one IP.', numIn('ab_probes', ab.probes, 60))}
     ${row('Within', 'Minutes the probes have to fall into.', numIn('ab_win', ab.window_minutes, 60) + ' min')}
     ${row('Ban length', 'The ban expires on its own.', numIn('ab_hours', ab.ban_hours, 60) + ' h')}`;
 }
@@ -890,7 +1011,7 @@ setInterval(() => { if (S.view === 'challenger' && !S.paused && !D.botBusy && !$
 setInterval(() => { if (S.view === 'challenger' && D.bots?.under_attack && !D.botBusy && !$('#sheet')) render(true); }, 30000);
 function vChallenger() {
   const b = D.bots;
-  if (!b) return loading();
+  if (!b) return loading('Checking Anubis bot challenger status', { source: 'bot challenger service & metrics', detail: 'Testing worker process, Unix/TCP listener, signing key and Under Attack timer' });
   const busy = D.botBusy, dis = busy || !meOwner() ? 'disabled' : '';
   const rules = (D.serv?.rules || []).filter((r) => r.action === 'challenge'), live = rules.filter((r) => r.enabled);
   const run = b.answers ? 'working' : b.reachable ? 'answers, but not as Anubis' : 'not running';
@@ -951,7 +1072,7 @@ function vChallenger() {
     <div class="challenger-top">${activate}${underAttack}</div>
     <section class="panel challenger-traffic">
       <div class="ph"><h5>${icon('activity')}Challenge activity</h5><span class="small dim">${b.counts ? 'Reported by Anubis' : b.dry_run ? 'Metrics unavailable in demo mode' : 'Waiting for Anubis metrics'}</span></div>
-      <div class="challenger-metrics">${['CHALLENGE', 'ALLOW', 'DENY', 'TOTAL'].map((k) => `<div><span class="cap">${{ CHALLENGE: 'Challenged', ALLOW: 'Allowed', DENY: 'Denied', TOTAL: 'Total decisions' }[k]}</span><strong>${b.counts ? fmt.n(k === 'TOTAL' ? total : n[k] || 0) : '—'}</strong></div>`).join('')}</div>
+      <div class="challenger-metrics">${['CHALLENGE', 'ALLOW', 'DENY', 'TOTAL'].map((k) => `<div><span class="cap">${{ CHALLENGE: 'Challenged', ALLOW: 'Allowed', DENY: 'Denied', TOTAL: 'Total decisions' }[k]}</span><strong>${b.counts ? fmt.n(k === 'TOTAL' ? total : n[k] || 0) : '–'}</strong></div>`).join('')}</div>
     </section>
     ${b.enabled && !b.answers && !b.dry_run ? '<div class="challenger-warning">Anubis is not responding. Challenged pages currently return a 502 error. Check the service below.</div>' : ''}
     ${advanced}
@@ -976,7 +1097,7 @@ function cloudflarePanel(row, toggle) {
   const cf = D.cf, caps = cf?.caps, q = cf?.queue;
   const capRow = (k) => caps[k] ? row({ zone: 'Zone access', lists: 'IP list (edge blocklist)', waf: 'WAF custom rules (edge blocklist)', cache_rules: 'Cache rules (link previews)', purge: 'Cache purge' }[k],
     caps[k].ok ? 'Working.' : caps[k].ok === false ? 'Missing permission: ' + (caps[k].need || '') : 'Not tested yet. Runs with the first purge.',
-    `<span class="${caps[k].ok ? '' : 'hot'} h800">${caps[k].ok ? 'ok' : caps[k].ok === false ? 'missing' : '—'}</span>`) : '';
+    `<span class="${caps[k].ok ? '' : 'hot'} h800">${caps[k].ok ? 'Ok' : caps[k].ok === false ? 'missing' : '–'}</span>`) : '';
   return netPanel('Cloudflare', 'Uses CF_API_TOKEN from data/.env', `
     ${caps ? ['zone', 'lists', 'waf', 'cache_rules', 'purge'].map(capRow).join('') : '<div class="empty">Checking the token…</div>'}
     ${row('Edge blocklist', 'Push the blocklist to Cloudflare.', toggle(cf ? cf.edge_enabled : true, 'cfEdge'))}
@@ -988,21 +1109,446 @@ function cloudflarePanel(row, toggle) {
 // Settings › Branding: one name, sign-in line, logo and stylesheet for everyone on this site (administrators only)
 function brandingRows() {
   const b = D.branding;
-  return `<div class="form"><label class="wide">Dashboard name<input id="br_name" class="input" value="${esc(b.brand)}" maxlength="40" placeholder="Corium"></label>
+  return `<div class="form branding-form"><label class="wide">Dashboard name<input id="br_name" class="input" value="${esc(b.brand)}" maxlength="40" placeholder="Corium"></label>
     <label class="wide">Sign-in text, shown under the form<input id="br_login" class="input" value="${esc(b.login_text)}" maxlength="300"></label>
     <label class="wide">Logo: a square PNG up to 256 KB<input id="br_logo" class="input" type="file" accept="image/png"></label>
     ${b.logo ? '<label class="dlg-check wide"><input type="checkbox" id="br_logo_reset"> Back to the Corium logo</label>' : ''}
-    <label class="wide">Custom CSS, loaded after the built-in styles<textarea id="br_css" class="input mono" rows="14" spellcheck="false" placeholder=":root { --color-accent: #0a7; }">${esc(b.css)}</textarea></label></div>`;
+    <label class="wide">Browser icon: ICO up to 256 KB<input id="br_favicon" class="input" type="file" accept=".ico,image/x-icon,image/vnd.microsoft.icon"></label>
+    ${b.favicon ? '<label class="dlg-check wide"><input type="checkbox" id="br_favicon_reset"> Back to the Corium browser icon</label>' : ''}
+    <div class="wide"><h4>Sign-in page appearance</h4><p class="small dim">Use the site defaults or choose colors for the sign-in and verification pages.</p></div>
+    <div class="branding-color-row wide"><label class="dlg-check"><input type="checkbox" id="br_bg_enabled" ${b.login_background ? 'checked' : ''}> Use a custom background color</label><input type="color" class="branding-color" id="br_bg" value="${esc(b.login_background || '#f4f3f1')}" aria-label="Sign-in background color"></div>
+    <div class="branding-color-row wide"><label class="dlg-check"><input type="checkbox" id="br_accent_enabled" ${b.login_accent ? 'checked' : ''}> Use a custom accent color</label><input type="color" class="branding-color" id="br_accent" value="${esc(b.login_accent || '#ec3013')}" aria-label="Sign-in accent color"></div>
+    <label class="wide">Public stats page appearance
+      <select id="br_stats" class="input">
+        ${b.stats_appearance ? '<option value="keep">Keep published appearance</option>' : ''}
+        <option value="default">Use site defaults</option>
+        <option value="publish">Publish my current appearance</option>
+      </select>
+      <span class="small dim">Shares your theme, interface style, palette, accent, typeface, density, corners and built-in background with stats page visitors.</span>
+    </label>
+    <div class="wide"><h4>Public page watermark</h4><p class="small dim">Show a subtle “powered by CORIUM” Erik watermark in the bottom-left corner of public pages (audio player, gallery, error pages, public stats and sign-in).</p></div>
+    <label class="dlg-check wide"><input type="checkbox" id="br_watermark" ${b.watermark !== false ? 'checked' : ''}> Public page watermark</label>
+    <label class="wide">Custom CSS, loaded after the built-in styles and applied across the site<textarea id="br_css" class="input mono" rows="14" spellcheck="false" placeholder=":root { --color-accent: #0a7; }">${esc(b.css)}</textarea></label></div>`;
+}
+document.addEventListener('input', (e) => { if (e.target.id === 'br_bg' && $('#br_bg_enabled')) $('#br_bg_enabled').checked = true; if (e.target.id === 'br_accent' && $('#br_accent_enabled')) $('#br_accent_enabled').checked = true; });
+let brandingLoading = false, brandingError = '';
+function brandingPanel() {
+  if (!D.branding && !brandingLoading && !brandingError) {
+    brandingLoading = true;
+    get('/api/branding').then(b => { D.branding = b; }).catch(e => { brandingError = e.message; })
+      .finally(() => { brandingLoading = false; if (S.view === 'settings') render(true); });
+  }
+  const content = D.branding ? brandingRows() + '<div class="act-row"><button class="btn btn-primary" data-act="brSave">Save branding</button></div>' :
+    brandingError ? `<div class="empty">Couldn’t load branding: ${esc(brandingError)} <button class="pill" data-act="brRetry">Retry</button></div>` : '<div class="empty">Loading branding…</div>';
+  return `<section class="panel span2"><div class="ph"><h5>${icon('palette')}Site branding</h5><span class="small dim">Applies to everyone on this site</span></div>${content}</section>`;
 }
 Object.assign(ACT, {
+  brRetry() { brandingError = ''; render(true); },
   async brSave() {
-    const body = { brand: $('#br_name').value, login_text: $('#br_login').value, css: $('#br_css').value }, f = $('#br_logo').files[0];
-    if (f) body.logo = await new Promise((ok) => { const r = new FileReader(); r.onload = () => ok(String(r.result).split(',')[1] || ''); r.readAsDataURL(f); });
-    else if ($('#br_logo_reset')?.checked) body.logo = '';
-    try { await post('/api/branding', body); note('Branding saved'); setTimeout(() => location.reload(), 400); return true; } // name and CSS are in the page itself
-    catch (e) { note('Couldn’t save the branding: ' + e.message); }
+    try {
+      const body = { brand: $('#br_name').value, login_text: $('#br_login').value, css: $('#br_css').value, login_background: $('#br_bg_enabled').checked ? $('#br_bg').value : '', login_accent: $('#br_accent_enabled').checked ? $('#br_accent').value : '', watermark: $('#br_watermark') ? $('#br_watermark').checked : true };
+      const stats = $('#br_stats').value;
+      if (stats === 'publish') {
+        const keys = ['theme', 'lookUi', 'lookPalette', 'lookTint', 'accent', 'font', 'density', 'radius', 'lookBg', 'lookBgColor', 'lookInk', 'lookGlass'];
+        body.stats_appearance = Object.fromEntries(keys.map(key => [key, S[key]]));
+      } else if (stats === 'default' && D.branding.stats_appearance) {
+        body.stats_appearance = null;
+      }
+      const read = file => new Promise((resolve, reject) => { const r = new FileReader(); r.onload = () => resolve(String(r.result).split(',')[1] || ''); r.onerror = () => reject(new Error('Could not read ' + file.name)); r.readAsDataURL(file); });
+      for (const key of ['logo', 'favicon']) {
+        const file = $('#br_' + key).files[0];
+        if (file) body[key] = await read(file);
+        else if ($('#br_' + key + '_reset')?.checked) body[key] = '';
+      }
+      await post('/api/branding', body); note('Branding saved'); setTimeout(() => location.reload(), 400); return true;
+    } catch (e) { note('Couldn’t save the branding: ' + e.message); }
+
   },
 });
+// Settings › Audio Player: site-wide lyrics fetching policy (administrators only)
+let audioPlayerLoading = false, audioPlayerError = '', audioPlayerBusy = false;
+let transcodingLoading = false, transcodingError = '';
+function tcRuleRow(rule, sources, audio, bitrates) {
+  const srcs = rule?.sources || [];
+  const target = rule?.target || 'mp3';
+  const kbps = rule?.kbps || 128;
+  const lossless = ['flac', 'wav'].includes(target);
+  return `<div class="tc-rule">
+    <div class="tc-rule-sources">${sources.map(v => `<label class="dlg-check"><input type="checkbox" class="tc-rule-src" value="${esc(v)}"${srcs.includes(v) ? ' checked' : ''}> ${esc(v.toUpperCase())}</label>`).join('')}</div>
+    <div class="tc-rule-top">
+      <span class="small dim">Convert to</span>
+      <select class="input tc-rule-target" aria-label="Rule output format" data-change="transcodingRuleTarget">${audio.map(v => `<option value="${esc(v)}"${v === target ? ' selected' : ''}>${esc(v.toUpperCase())}</option>`).join('')}</select>
+      <select class="input tc-rule-rate" aria-label="Rule output bitrate"${lossless ? ' disabled' : ''}>${bitrates.map(v => `<option value="${esc(v)}"${v === kbps ? ' selected' : ''}>${esc(v)} kbps</option>`).join('')}</select>
+      <button type="button" class="pill danger tc-rule-del" data-act="transcodingRuleDel">Remove</button>
+    </div>
+  </div>`;
+}
+function transcodingPanel(row, toggle) {
+  if (!D.transcoding && !transcodingLoading && !transcodingError) {
+    transcodingLoading = true;
+    get('/api/settings/transcoding').then(r => { D.transcoding = r; }).catch(e => { transcodingError = e.message; })
+      .finally(() => { transcodingLoading = false; if (S.view === 'settings') render(true); });
+  }
+  if (!D.transcoding) return `<section class="panel span2"><div class="ph"><h5>Transcoding</h5></div>
+    <div class="empty">${transcodingError ? `${esc(transcodingError)} <button class="pill" data-act="transcodingRetry">Retry</button>` : 'Loading media settings…'}</div></section>`;
+  const { settings: s, audio, sources, images, bitrates, gpu } = D.transcoding;
+  const gpuBadge = gpu && gpu.available
+    ? `<span class="pill on" title="OpenCL/CUDA GPU audio resampling, filtering, downmixing &amp; Lanczos-3 image scaling active">GPU Offload: ${esc(gpu.device || 'Active')}${gpu.platform ? ' (' + esc(gpu.platform) + ')' : ''}</span>`
+    : `<span class="pill">CPU Only</span>`;
+  const compression = s.audio_sources === 'all';
+  const rules = Array.isArray(s.audio_rules) && s.audio_rules.length
+    ? s.audio_rules
+    : (!compression && Array.isArray(s.audio_sources) && s.audio_sources.length
+        ? [{ sources: s.audio_sources, target: s.audio_target, kbps: s.audio_kbps }]
+        : []);
+  const choices = (id, items, selected, attrs = '') => `<select class="input" id="${id}" ${attrs}>${items.map(([v, label]) => `<option value="${esc(v)}"${v === selected ? ' selected' : ''}>${esc(label)}</option>`).join('')}</select>`;
+  const fmtToggles = (group, items, selected) => `<div class="tc-fmt-group">
+    <div class="tc-fmt-actions">
+      <button type="button" class="pill" data-act="transcodingFormatsGroup" data-arg="${group}:all">All</button>
+      <button type="button" class="pill" data-act="transcodingFormatsGroup" data-arg="${group}:none">None</button>
+    </div>
+    <div class="tc-toggles">${items.map(v => `<label class="tc-fmt"><span>${esc(v.toUpperCase())}</span><span class="sw"><input type="checkbox" name="tc_format" data-group="${group}" value="${esc(v)}"${selected.includes(v) ? ' checked' : ''} aria-label="Allow ${esc(v.toUpperCase())} requests"><b></b></span></label>`).join('')}</div>
+  </div>`;
+  const number = (id, v, max) => `<input class="input w-80" type="number" min="1" max="${max}" id="${id}" value="${esc(v)}">`;
+  const rulesDesc = compression
+    ? 'Optional per-format overrides for specific inputs. Compression Transcoding handles all other audio files.'
+    : 'Compression Transcoding is off: only audio files matching a rule below are transcoded automatically.';
+  const imgCompress = D.transcoding.image_compress !== false;
+  const imgFormat = D.transcoding.image_format || 'webp';
+  const imgMaxMp = D.transcoding.image_max_mp || 150;
+  return `<section class="panel span2" id="transcoding-settings"><div class="ph"><h5>Transcoding</h5>${gpuBadge}</div>
+    <div class="set-cat cap">Image Compression</div>
+    ${row('Auto-compress images', 'On by default: automatically compress every served image and attach ?fm= to image links and embeds unless ?nocompress is present.',
+      `<label class="sw" title="${imgCompress ? 'On' : 'Off'}"><input type="checkbox" id="tc_img_compress"${imgCompress ? ' checked' : ''} aria-label="Auto-compress images"><b></b></label>`)}
+    ${row('Default image format', 'Format flag automatically attached to image links and used when serving uncompressed URLs.',
+      choices('tc_img_format', [['webp', 'WEBP'], ['avif', 'AVIF'], ['jpeg', 'JPEG']], imgFormat, 'aria-label="Default image format"'))}
+    ${row('Max image megapixels', 'Images exceeding this MP limit (for example 108–300 MP camera photos) forward to ?nocompress instead of failing.',
+      number('tc_img_max_mp', imgMaxMp, 1000))}
+    <div class="set-cat cap">Audio Transcoding</div>
+    ${row('Mode', 'Off disables automatic audio conversion. On demand converts on first request. Static pre-generates files in the background.',
+      choices('tc_mode', [['off', 'Off'], ['on-demand', 'On demand'], ['static', 'Static']], s.mode, 'aria-label="Transcoding mode"'))}
+    <div class="set-cat cap">Compression Transcoding</div>
+    ${row('Compression Transcoding', 'Apply 1 output format and 1 quality as the default for all audio files (including higher-bitrate same-format files, e.g. MP3 320 → MP3 128).',
+      `<label class="sw" title="${compression ? 'On' : 'Off'}"><input type="checkbox" id="tc_compression" data-change="transcodingCompression"${compression ? ' checked' : ''} aria-label="Compression Transcoding"><b></b></label>`)}
+    <div class="set-row${compression ? '' : ' tc-hidden'}" id="tc_default_profile"><div class="min-w0"><div class="h800">Default output and quality</div>
+      <div class="small dim">MP3, M4A, AAC, Opus and OGG use the selected bitrate. FLAC and WAV are lossless.</div></div>
+      <div class="set-ctl">${choices('tc_target', audio.map(v => [v, v.toUpperCase()]), s.audio_target, 'aria-label="Default audio format" data-change="transcodingTarget"')}${choices('tc_rate', bitrates.map(v => [v, v + ' kbps']), s.audio_kbps, 'aria-label="Default audio bitrate"' + (['flac', 'wav'].includes(s.audio_target) ? ' disabled' : ''))}</div></div>
+    <div class="set-cat cap">Format Rules</div>
+    <div class="set-row tc-rules-row" id="tc_rules_block">
+      <div class="tc-rules-head">
+        <div class="min-w0"><div class="h800">Per-format rules</div><div class="small dim" id="tc_rules_desc">${esc(rulesDesc)}</div></div>
+        <div class="set-ctl"><button type="button" class="pill" data-act="transcodingRuleAdd">+ Add rule</button></div>
+      </div>
+      <div id="tc_rules_list" class="tc-rules">${rules.length ? rules.map(r => tcRuleRow(r, sources, audio, bitrates)).join('') : '<div class="small dim tc-rules-empty">No per-format rules configured.</div>'}</div>
+    </div>
+    <div class="set-cat cap">Requestable Formats</div>
+    ${row('Audio outputs', 'Toggle which audio formats clients may request with ?f= (for example, ?f=mp3&q=128).', fmtToggles('audio', audio, s.client_formats))}
+    ${row('Image outputs', 'Toggle which image formats clients may request with ?f= (for example, ?f=png&w=640).', fmtToggles('images', images, s.client_formats))}
+    <div class="set-cat cap">Processing Limits</div>
+    ${row('New jobs per client per minute', 'Applies to expensive cache misses. Cached variants do not count.', number('tc_client', s.per_minute, 60))}
+    ${row('New jobs per minute per service', 'Shared across clients within each processing service.', number('tc_global', s.global_per_minute, 120))}
+    ${row('Concurrent jobs per service', 'Limits simultaneous processing. Additional requests can retry later.', number('tc_jobs', s.jobs, 4))}
+    <div class="act-row"><button class="btn btn-primary" data-act="transcodingSave">Save transcoding settings</button></div></section>`;
+}
+Object.assign(ACT, {
+  transcodingRetry() { transcodingError = ''; render(true); },
+  transcodingCompression(on, el) {
+    if (el) el.dataset.dirty = '1';
+    $('#tc_default_profile')?.classList.toggle('tc-hidden', !on);
+    const desc = $('#tc_rules_desc');
+    if (desc) {
+      desc.textContent = on
+        ? 'Optional per-format overrides for specific inputs. Compression Transcoding handles all other audio files.'
+        : 'Compression Transcoding is off: only audio files matching a rule below are transcoded automatically.';
+    }
+  },
+  transcodingTarget(target, el) {
+    if (el) el.dataset.dirty = '1';
+    $('#tc_rate').disabled = ['flac', 'wav'].includes(target);
+  },
+  transcodingRuleAdd() {
+    const list = $('#tc_rules_list');
+    if (!list || !D.transcoding) return;
+    list.querySelector('.tc-rules-empty')?.remove();
+    const { sources, audio, bitrates } = D.transcoding;
+    const rule = { sources: ['flac'], target: $('#tc_target')?.value || 'mp3', kbps: +($('#tc_rate')?.value || 128) };
+    list.insertAdjacentHTML('beforeend', tcRuleRow(rule, sources, audio, bitrates));
+  },
+  transcodingRuleDel(_, button) {
+    const rule = button.closest('.tc-rule');
+    const list = $('#tc_rules_list');
+    if (rule) rule.remove();
+    if (list && !list.querySelector('.tc-rule')) {
+      list.innerHTML = '<div class="small dim tc-rules-empty">No per-format rules configured.</div>';
+    }
+  },
+  transcodingRuleTarget(target, el) {
+    if (el) el.dataset.dirty = '1';
+    const rate = el.closest('.tc-rule')?.querySelector('.tc-rule-rate');
+    if (rate) rate.disabled = ['flac', 'wav'].includes(target);
+  },
+  transcodingFormatsGroup(arg, button) {
+    const [group, mode] = String(arg || '').split(':');
+    const panel = button.closest('#transcoding-settings');
+    if (!panel || !group) return;
+    const on = mode === 'all';
+    panel.querySelectorAll(`input[name=tc_format][data-group="${group}"]`).forEach(input => {
+      input.checked = on;
+      input.dataset.dirty = '1';
+    });
+  },
+  async transcodingSave(_, button) {
+    const panel = button.closest('#transcoding-settings');
+    if (![...panel.querySelectorAll('input[type=number]')].every(input => input.reportValidity() && input.value)) return;
+    const checked = name => [...panel.querySelectorAll(`input[name=${name}]:checked`)].map(input => input.value);
+    const audioRules = [];
+    for (const rowEl of panel.querySelectorAll('.tc-rule')) {
+      const srcs = [...rowEl.querySelectorAll('.tc-rule-src:checked')].map(input => input.value);
+      if (!srcs.length) return note('Select at least one source format for each rule', { err: true });
+      audioRules.push({
+        sources: srcs,
+        target: rowEl.querySelector('.tc-rule-target').value,
+        kbps: +rowEl.querySelector('.tc-rule-rate').value,
+      });
+    }
+    const sources = $('#tc_compression').checked ? 'all' : [];
+    button.disabled = true;
+    try {
+      D.transcoding = await post('/api/settings/transcoding', { mode: $('#tc_mode').value, audio_sources: sources,
+        audio_target: $('#tc_target').value, audio_kbps: +$('#tc_rate').value, audio_rules: audioRules,
+        client_formats: checked('tc_format'), per_minute: +$('#tc_client').value,
+        global_per_minute: +$('#tc_global').value, jobs: +$('#tc_jobs').value,
+        image_compress: !!$('#tc_img_compress')?.checked,
+        image_format: $('#tc_img_format')?.value || 'webp',
+        image_max_mp: +($('#tc_img_max_mp')?.value || 150) });
+      if (D.me) {
+        D.me.image_compress = D.transcoding.image_compress !== false;
+        D.me.image_format = D.transcoding.image_format || 'webp';
+      }
+      panel.querySelectorAll('[data-dirty]').forEach(el => { delete el.dataset.dirty; });
+      note('Transcoding settings saved'); render(true);
+    } catch (e) { note(e.message, { err: true }); }
+    finally { button.disabled = false; }
+  },
+});
+let metadataLoading = false, metadataError = '';
+const MD_LABELS = {
+  software: ['Software / Encoder', 'Written to EXIF Software, PNG Software, PDF Producer and video encoder tool tags.'],
+  artist: ['Artist / Author', 'Written to EXIF Artist, PNG Author, PDF Author, Office creator and SVG metadata.'],
+  copyright: ['Copyright / Rights', 'Written to EXIF Copyright, PNG Copyright, SVG rights and container copyright tags.'],
+  description: ['Description', 'Written to EXIF ImageDescription, PNG Description, PDF Subject and video description tags.'],
+  comment: ['Comment', 'Written to JPEG/GIF comments, EXIF UserComment, PNG Comment and video comments.'],
+  source: ['Source URL', 'Written to XMP Source, PNG Source, PDF/Office source metadata and video source tags.'],
+};
+function mdCustomRow(key = '', value = '') {
+  return `<div class="md-custom-row">
+    <input class="input md-custom-key" placeholder="field_name (e.g. X-CDN-Node)" value="${esc(key)}" maxlength="48" spellcheck="false" aria-label="Custom metadata key">
+    <input class="input md-custom-val" placeholder="Value or {host} / {brand} / {url}" value="${esc(value)}" maxlength="300" aria-label="Custom metadata value">
+    <button type="button" class="pill danger md-custom-del" data-act="metadataCustomDel">Remove</button>
+  </div>`;
+}
+function mdStampPreviewHtml(fields, custom) {
+  const host = (D.metadata?.hosts?.[0]) || location.host || 'cdn.example.com';
+  const brand = D.metadata?.brand || 'Corium';
+  const rel = '/gallery/photo.jpg';
+  const url = `https://${host}${rel}`;
+  const year = String(new Date().getUTCFullYear());
+  const subs = { '{host}': host, '{brand}': brand, '{url}': url, '{path}': rel, '{filename}': 'photo.jpg', '{year}': year };
+  const expand = v => Object.entries(subs).reduce((s, [k, rep]) => s.split(k).join(rep), String(v || '')).trim();
+  const rows = [];
+  for (const k of (D.metadata?.standard_fields || Object.keys(MD_LABELS))) {
+    const val = expand(fields?.[k]);
+    if (val) rows.push([MD_LABELS[k]?.[0] || k, val]);
+  }
+  for (const [k, v] of Object.entries(custom || {})) {
+    const kn = String(k || '').trim(), val = expand(v);
+    if (kn && val) rows.push([kn, val]);
+  }
+  return rows.length
+    ? rows.map(([k, v]) => `<div class="md-prev-item"><span class="cap">${esc(k)}</span><code class="md-prev-val">${esc(v)}</code></div>`).join('')
+    : '<div class="small dim">No CDN fields configured — stripped files will contain zero replacement tags.</div>';
+}
+function mdCollectCustom(panel) {
+  const out = {};
+  for (const rowEl of panel.querySelectorAll('.md-custom-row')) {
+    const k = rowEl.querySelector('.md-custom-key')?.value?.trim() || '';
+    const v = rowEl.querySelector('.md-custom-val')?.value || '';
+    if (k || v.trim()) out[k] = v;
+  }
+  return out;
+}
+function mdUpdatePreview(panel) {
+  const box = panel?.querySelector('#md_preview');
+  if (!box) return;
+  const fields = {};
+  for (const k of (D.metadata?.standard_fields || Object.keys(MD_LABELS))) {
+    fields[k] = panel.querySelector('#md_f_' + k)?.value || '';
+  }
+  box.innerHTML = mdStampPreviewHtml(fields, mdCollectCustom(panel));
+}
+function metadataPanel(row) {
+  if (!D.metadata && !metadataLoading && !metadataError) {
+    metadataLoading = true;
+    get('/api/settings/metadata').then(r => { D.metadata = r; }).catch(e => { metadataError = e.message; })
+      .finally(() => { metadataLoading = false; if (S.view === 'settings') render(true); });
+  }
+  if (!D.metadata) return `<section class="panel span2" id="metadata-settings"><div class="ph"><h5>${icon('shield')}Metadata &amp; Location Privacy</h5></div>
+    <div class="empty">${metadataError ? `${esc(metadataError)} <button class="pill" data-act="metadataRetry">Retry</button>` : 'Loading metadata settings…'}</div></section>`;
+  const s = D.metadata.settings || {};
+  const overrides = D.metadata.overrides || [];
+  const placeholders = (D.metadata.placeholders || []).map(p => `<code>${esc(p)}</code>`).join(' ');
+  const stdKeys = D.metadata.standard_fields || Object.keys(MD_LABELS);
+  const customEntries = Object.entries(s.custom_fields || {});
+  const ovBadge = (v) => v === null ? '<span class="pill">Inherit</span>' : (v ? '<span class="pill on">Keep</span>' : '<span class="pill danger">Scrub</span>');
+  return `<section class="panel span2" id="metadata-settings">
+    <div class="ph"><h5>${icon('shield')}Metadata &amp; Location Privacy</h5><span class="small dim">Default privacy policy for served images, videos, PDFs, Office docs and SVGs (?nocompress does not bypass)</span></div>
+    <div class="set-cat cap">Global Serving Policy</div>
+    ${row('Keep Metadata', 'Off by default: non-audio files have embedded EXIF, XMP, PDF, Office and container tags removed when served. Independent of Keep Location Data. Audio transcoding always keeps album art and music tags.',
+      `<label class="sw" title="${s.keep_metadata ? 'On' : 'Off'}"><input type="checkbox" id="md_keep_meta"${s.keep_metadata ? ' checked' : ''} aria-label="Keep Metadata"><b></b></label>`)}
+    ${row('Keep Location Data', 'Off by default: strips GPS coordinates, location XMP fields, city/country tags and video ISO 6709 location atoms even when Keep Metadata is on. Override per file in Files › Inspector › Metadata.',
+      `<label class="sw" title="${s.keep_location ? 'On' : 'Off'}"><input type="checkbox" id="md_keep_loc"${s.keep_location ? ' checked' : ''} aria-label="Keep Location Data"><b></b></label>`)}
+    <div class="set-cat cap">CDN Replacement Stamp</div>
+    ${row('Replace stripped metadata with CDN info', 'When Keep Metadata is off, stamp files with identifying information from the CDN URL they were pulled from.',
+      `<label class="sw" title="${s.replace_enabled ? 'On' : 'Off'}"><input type="checkbox" id="md_replace" data-change="metadataReplaceToggle"${s.replace_enabled ? ' checked' : ''} aria-label="Replace stripped metadata with CDN info"><b></b></label>`)}
+    <div id="md_replace_fields" class="md-replace-wrap${s.replace_enabled ? '' : ' tc-hidden'}">
+      <div class="set-row"><div class="min-w0"><div class="h800">Template placeholders</div><div class="small dim">Expanded per request before files are served. Leave any field empty to omit it.</div></div><div class="md-ph-list">${placeholders}</div></div>
+      ${stdKeys.map(k => row(MD_LABELS[k]?.[0] || k, MD_LABELS[k]?.[1] || '',
+        `<input class="input md-input" id="md_f_${esc(k)}" value="${esc((s.fields || {})[k] ?? '')}" maxlength="300" aria-label="${esc(MD_LABELS[k]?.[0] || k)}">`)).join('')}
+      <div class="set-row md-custom-block">
+        <div class="tc-rules-head">
+          <div class="min-w0"><div class="h800">Custom metadata fields</div><div class="small dim">Written into PNG text chunks, PDF /Info keys, SVG meta tags and media container tags (up to 16).</div></div>
+          <div class="set-ctl"><button type="button" class="pill" data-act="metadataCustomAdd">+ Add field</button></div>
+        </div>
+        <div id="md_custom_list" class="md-custom-list">${customEntries.length ? customEntries.map(([k, v]) => mdCustomRow(k, v)).join('') : '<div class="small dim md-custom-empty">No custom metadata fields configured.</div>'}</div>
+      </div>
+      <div class="set-row md-preview-wrap">
+        <div class="min-w0"><div class="h800">Live stamp preview</div><div class="small dim">Previewed for <code>https://${esc((D.metadata.hosts && D.metadata.hosts[0]) || location.host || 'cdn.example.com')}/gallery/photo.jpg</code></div></div>
+        <div id="md_preview" class="md-preview">${mdStampPreviewHtml(s.fields, s.custom_fields)}</div>
+      </div>
+    </div>
+    <div class="act-row"><button class="btn btn-primary" id="metadataSave" data-act="metadataSave">Save metadata settings</button></div>
+    <div class="set-cat cap">Per-File Policy Overrides</div>
+    <div class="md-overrides">
+      ${overrides.length ? `<table class="tbl md-ov-tbl"><thead><tr><th>Drive</th><th>Path</th><th>Keep Metadata</th><th>Keep Location Data</th><th></th></tr></thead><tbody>
+        ${overrides.map(ov => `<tr><td>${esc(ov.mount_name)}</td><td class="mono small break-all">${esc(ov.path)}</td><td>${ovBadge(ov.keep_metadata)}</td><td>${ovBadge(ov.keep_location)}</td><td class="r"><button type="button" class="pill" data-act="metadataOverrideDel" data-arg="${esc(ov.mount + '|' + ov.path)}">Reset</button></td></tr>`).join('')}
+      </tbody></table>` : '<div class="small dim px-16 pb-12">No per-file overrides yet. Toggle Keep Metadata or Keep Location Data for individual files under Files › Inspector › Metadata.</div>'}
+    </div>
+  </section>`;
+}
+document.addEventListener('input', (e) => {
+  const panel = e.target?.closest?.('#metadata-settings');
+  if (panel && (e.target.id?.startsWith('md_f_') || e.target.classList?.contains('md-custom-key') || e.target.classList?.contains('md-custom-val'))) {
+    mdUpdatePreview(panel);
+  }
+});
+Object.assign(ACT, {
+  metadataRetry() { metadataError = ''; render(true); },
+  metadataReplaceToggle(on, el) {
+    if (el) el.dataset.dirty = '1';
+    $('#md_replace_fields')?.classList.toggle('tc-hidden', !on);
+  },
+  metadataCustomAdd(_, button) {
+    const panel = button.closest('#metadata-settings');
+    const list = panel?.querySelector('#md_custom_list');
+    if (!list) return;
+    if (list.querySelectorAll('.md-custom-row').length >= 16) return note('At most 16 custom metadata fields allowed', { err: true });
+    list.querySelector('.md-custom-empty')?.remove();
+    list.dataset.dirty = '1';
+    list.insertAdjacentHTML('beforeend', mdCustomRow());
+    mdUpdatePreview(panel);
+  },
+  metadataCustomDel(_, button) {
+    const panel = button.closest('#metadata-settings');
+    const list = panel?.querySelector('#md_custom_list');
+    button.closest('.md-custom-row')?.remove();
+    if (list) {
+      list.dataset.dirty = '1';
+      if (!list.querySelector('.md-custom-row')) list.innerHTML = '<div class="small dim md-custom-empty">No custom metadata fields configured.</div>';
+    }
+    mdUpdatePreview(panel);
+  },
+  async metadataOverrideDel(arg, button) {
+    const i = String(arg || '').indexOf('|');
+    if (i < 1) return;
+    button.disabled = true;
+    try {
+      D.metadata = await post('/api/settings/metadata/override-delete', { mount: +arg.slice(0, i), path: arg.slice(i + 1) });
+      note('Per-file metadata override cleared'); render(true);
+    } catch (e) { note(e.message, { err: true }); }
+    finally { button.disabled = false; }
+  },
+  async metadataSave(_, button) {
+    const panel = button.closest('#metadata-settings');
+    if (!panel) return;
+    const fields = {};
+    for (const k of (D.metadata?.standard_fields || Object.keys(MD_LABELS))) {
+      fields[k] = panel.querySelector('#md_f_' + k)?.value || '';
+    }
+    const customFields = {};
+    for (const rowEl of panel.querySelectorAll('.md-custom-row')) {
+      const k = rowEl.querySelector('.md-custom-key')?.value?.trim() || '';
+      const v = rowEl.querySelector('.md-custom-val')?.value || '';
+      if (!k && !v.trim()) continue;
+      if (!k) return note('Enter a field name for every custom metadata row', { err: true });
+      customFields[k] = v;
+    }
+    button.disabled = true;
+    try {
+      D.metadata = await post('/api/settings/metadata', {
+        keep_metadata: !!panel.querySelector('#md_keep_meta')?.checked,
+        keep_location: !!panel.querySelector('#md_keep_loc')?.checked,
+        replace_enabled: !!panel.querySelector('#md_replace')?.checked,
+        fields,
+        custom_fields: customFields,
+      });
+      panel.querySelectorAll('[data-dirty]').forEach(el => { delete el.dataset.dirty; });
+      note('Metadata settings saved'); render(true);
+    } catch (e) { note(e.message, { err: true }); }
+    finally { button.disabled = false; }
+  },
+});
+if (typeof PALETTE_SOURCES !== 'undefined') {
+  PALETTE_SOURCES.push(() => meCan('media.manage')
+    ? [{ label: 'Metadata & Location Privacy', hint: 'settings', icon: 'shield', group: 'Settings', run: () => ACT.setTab('metadata') }]
+    : []);
+}
+function audioPlayerPanel(row, toggle) {
+  if (!D.audioPlayer && !audioPlayerLoading && !audioPlayerError) {
+    audioPlayerLoading = true;
+    get('/api/settings/audio-player').then(ap => { D.audioPlayer = ap; }).catch(e => { audioPlayerError = e.message; })
+      .finally(() => { audioPlayerLoading = false; if (S.view === 'settings') render(true); });
+  }
+  const ap = D.audioPlayer;
+  const content = ap
+    ? row('Allow automatic lyrics fetching',
+        'Off by default. Lets the server look up lyrics from public lyrics services (LRCLIB) for tracks without local embedded tags or sidecar (.lrc / .txt) files. Visitors still choose in the player whether to display lyrics.',
+        toggle(!!ap.auto_lyrics, 'apAutoLyrics', audioPlayerBusy ? 'disabled' : ''))
+    : audioPlayerError
+      ? `<div class="empty">Couldn’t load audio player settings: ${esc(audioPlayerError)} <button class="pill" data-act="apRetry">Retry</button></div>`
+      : '<div class="empty">Loading audio player settings…</div>';
+  return `<section class="panel span2"><div class="ph"><h5>${icon('music')}Audio Player</h5><span class="small dim">Applies to audio player pages on this site</span></div>${content}</section>`;
+}
+Object.assign(ACT, {
+  apRetry() { audioPlayerError = ''; render(true); },
+  async apAutoLyrics(v) {
+    if (audioPlayerBusy) return;
+    audioPlayerBusy = true;
+    try {
+      D.audioPlayer = await post('/api/settings/audio-player', { auto_lyrics: !!v });
+      note(D.audioPlayer.auto_lyrics ? 'Automatic lyrics fetching enabled' : 'Automatic lyrics fetching disabled');
+    } catch (e) {
+      note('Couldn’t save audio player settings: ' + e.message, { err: true });
+    } finally {
+      audioPlayerBusy = false;
+      if (S.view === 'settings') render(true);
+    }
+  },
+});
+if (typeof PALETTE_SOURCES !== 'undefined') {
+  PALETTE_SOURCES.push(() => ['root', 'admin'].includes(D.me?.role)
+    ? [{ label: 'Audio Player', hint: 'settings', icon: 'music', group: 'Settings', run: () => ACT.setTab('audio-player') }]
+    : []);
+}
 // key: [kicker, title, load, rows, save actions, extra buttons, wide]
 const PAGE_SHEETS = {
   delivery: ['Alerts', 'Delivery', async () => { D.alertsCfg = (await get('/api/alerts')).config; }, notifyRows, ['nSave'],
@@ -1012,7 +1558,6 @@ const PAGE_SHEETS = {
   links: ['Links', 'Link settings', loadMe, linkRows, ['lkSave']],
   files: ['Files', 'Upload settings', async () => { await loadMe(); if (!D.drives) await loadDrives(); },
     (row, toggle) => uploadRows(row) + (D.me.smartsort ? smartsortRows(row, toggle) : ''), ['uSave', 'ssSave']],
-  branding: ['Settings', 'Branding', async () => { D.branding = await get('/api/branding'); }, brandingRows, ['brSave'], null, true],
 };
 const sheetBtn = (k, label = 'Settings') => `<button class="pill" data-act="pageSheet" data-arg="${k}" title="${esc(PAGE_SHEETS[k][1])}">${icon('settings', 'sm')}${esc(label)}</button>`;
 Object.assign(ACT, {
@@ -1038,7 +1583,7 @@ Object.assign(ACT, {
       note('Smart-Sorting saved'); render(true); return true;
     } catch (e) { note('Couldn’t save Smart-Sorting: ' + e.message); }
   },
-  async ssRoot(v) { try { D.me = await post('/api/settings/smartsort', { root_to_home: v === '1' }); render(true); } catch (e) { note(e.message); } },
+  async ssRoot(v) { try { D.me = await post('/api/settings/smartsort', { root_to_home: !!v }); render(true); } catch (e) { note(e.message, { err: true }); render(true); } },
   async lkSave() {
     try {
       D.me = await post('/api/settings/links', { default_days: +$('#lk_days').value || 0, per_ip_10m: +$('#lk_ip').value, clicks_10m: +$('#lk_flood').value,
@@ -1046,7 +1591,7 @@ Object.assign(ACT, {
       note('Link settings saved'); render(true); return true;
     } catch (e) { note('Couldn’t save the link settings: ' + e.message); }
   },
-  async lkGuard(v) { try { D.me = await post('/api/settings/links', { abuse_enabled: v === '1' }); render(true); } catch (e) { note(e.message); } },
+  async lkGuard(v) { try { D.me = await post('/api/settings/links', { abuse_enabled: !!v }); render(true); } catch (e) { note(e.message, { err: true }); render(true); } },
 });
 Object.assign(ACT, {
   async tfBegin() {
@@ -1056,7 +1601,7 @@ Object.assign(ACT, {
         <div><p class="small">...or enter this key:</p><div class="code">${esc(r.secret.replace(/(.{4})/g, '$1 ').trim())}</div>
         <label class="wide d-grid gap-5 mt-12">Apps Security Code:<input id="tf_code" class="input fs-22 ls-code w-170" inputmode="numeric" autocomplete="one-time-code"></label></div></div>`,
       '<button class="btn btn-primary" data-act="tfEnable">Turn on</button>');
-    } catch (e) { note(e.message); }
+    } catch (e) { note(e.message, { err: true }); }
   },
   async tfEnable() {
     try {
@@ -1064,7 +1609,7 @@ Object.assign(ACT, {
       openSheet('Authenticator app is on', 'Save your recovery codes', `<p class="small">If you lose your phone, each code works once instead of a code from the app. They are shown only now.</p><div class="code">${r.recovery.map(esc).join('<br>')}</div>`,
         `<button class="btn btn-primary" data-act="fcopy" data-arg="${esc(r.recovery.join('\n'))}">Copy codes</button>`);
       D.me = null; if (S.view === 'settings') render(true);
-    } catch (e) { note(e.message); }
+    } catch (e) { note(e.message, { err: true }); }
   },
   async tfDisable() {
     const code = await ask({ kicker: 'Turn off the authenticator app', title: 'Enter a current code or a recovery code', input: '', ok: 'Turn off', danger: true });
@@ -1085,6 +1630,21 @@ Object.assign(ACT, {
     if ($('#pw_new').value !== $('#pw_new2').value) return note('The new passwords don’t match');
     try { await post('/api/password', { current: $('#pw_cur').value, new: $('#pw_new').value }); closeSheet(); location.href = '/login'; } catch (e) { note(e.message); }
   },
+  emailConfigRetry() { alertSettingsError = ''; render(true); },
+  async emailConfigSave() {
+    const perAlert = Number($('#n_per_alert')?.value), perHour = Number($('#n_per_hour')?.value);
+    if (!Number.isInteger(perAlert) || perAlert < 1 || perAlert > 100 ||
+        !Number.isInteger(perHour) || perHour < 1 || perHour > 10000) {
+      return note('Choose 1–100 notifications per alert and 1–10,000 e-mails per hour', { err: true });
+    }
+    const body = { mail_silenced: $('#n_silenced').value === '1', max_per_alert_per_hour: perAlert, max_per_hour: perHour };
+    if ($('#n_alias')) body.alert_from = $('#n_alias').value.trim();
+    try {
+      const r = await post('/api/alerts/config', body);
+      D.alertsCfg = r.config; if (D.alerts) D.alerts = r;
+      note('Alert e-mail settings saved'); render(true);
+    } catch (e) { note('Couldn’t save: ' + e.message, { err: true }); }
+  },
   async nSave() {
     const body = { to: $('#n_to').value, min_severity: $('#n_sev').value, digest: $('#n_dig').value, digest_hour: +$('#n_hour').value || 8 };
     if ($('#n_from')) body.from = $('#n_from').value; // sender + key: root only (they deliver sign-in codes)
@@ -1096,11 +1656,12 @@ Object.assign(ACT, {
   },
   nProv(p) { // switch in place: a re-render would drop what was typed
     nProvider = p;
-    document.querySelectorAll('#n_prov button').forEach((b) => b.classList.toggle('on', b.dataset.arg === p));
+    document.querySelectorAll('#n_prov button').forEach((b) => b.classList.toggle('On', b.dataset.arg === p));
     document.querySelectorAll('#sheet [data-prov]').forEach((el) => { el.hidden = el.dataset.prov !== p; });
   },
   async nClear() { try { const r = await post('/api/alerts/config', { clear_key: true }); D.alertsCfg = r.config; render(true); } catch (e) { note(e.message); } },
   async nTest() { try { await post('/api/alerts/test', {}); note('Test message sent'); } catch (e) { note(e.message); } },
+  whOpenTab() { closeSheet(); ACT.setTab('webhooks'); },
   async nClearHooks() { try { const r = await post('/api/alerts/config', { webhooks: '' }); D.alertsCfg = r.config; closeSheet(); note('Webhooks removed'); } catch (e) { note(e.message); } },
   async uSave() { try { D.me = await post('/api/settings/upload', { chunk_mb: +$('#u_chunk').value, parallel: +$('#u_par').value, versions_keep: +$('#u_keep').value }); await loadMe(); note('Upload settings saved'); render(true); return true; } catch (e) { note('Couldn’t save the upload settings: ' + e.message); } },
   async botPost(body, ok) {
@@ -1135,7 +1696,7 @@ Object.assign(ACT, {
     catch (e) { note('Couldn’t save: ' + e.message); render(true); }
   },
   async botUaEnd() {
-    try { D.bots = await post('/api/bots/under-attack', { seconds: 0 }); note('Under Attack Mode is off — the checkbox is back in charge'); render(true); }
+    try { D.bots = await post('/api/bots/under-attack', { seconds: 0 }); note('Under Attack Mode is off – the checkbox is back in charge'); render(true); }
     catch (e) { note('Couldn’t save: ' + e.message); render(true); }
   },
   botDefaults(on) { return ACT.botPost({ defaults: !!on }, 'Saved'); },
@@ -1183,10 +1744,10 @@ Object.assign(ACT, {
     if (!ok) return;
     try { await mutate('/api/serving/rule', { name: 'Bot challenge', action: 'challenge', patterns: ['/*'], params: { downloads: false } }, 'Rule added'); } catch { /* shown */ }
   },
-  async abToggle(v) { try { await post('/api/settings/autoban', { enabled: v === '1' }); await loadMe(); render(true); } catch (e) { note(e.message); } },
+  async abToggle(v) { try { await post('/api/settings/autoban', { enabled: !!v }); await loadMe(); render(true); } catch (e) { note(e.message, { err: true }); render(true); } },
   async abSave() { try { await post('/api/settings/autoban', { probes: +$('#ab_probes').value, window_minutes: +$('#ab_win').value, ban_hours: +$('#ab_hours').value }); await loadMe(); note('Auto-ban saved'); render(true); return true; } catch (e) { note('Couldn’t save auto-ban: ' + e.message); } },
-  async cfEdge(v) { try { D.cf = await post('/api/cloudflare/settings', { edge_enabled: v === '1' }); render(true); } catch (e) { note(e.message); } },
-  async cfAuto(v) { try { D.cf = await post('/api/cloudflare/settings', { autopurge: v === '1' }); render(true); } catch (e) { note(e.message); } },
+  async cfEdge(v) { try { D.cf = await post('/api/cloudflare/settings', { edge_enabled: !!v }); render(true); } catch (e) { note(e.message, { err: true }); render(true); } },
+  async cfAuto(v) { try { D.cf = await post('/api/cloudflare/settings', { autopurge: !!v }); render(true); } catch (e) { note(e.message, { err: true }); render(true); } },
   async cfPurgeRetry() {
     try {
       D.cf = await post('/api/cloudflare/purge-retry', {});
@@ -1194,7 +1755,7 @@ Object.assign(ACT, {
       note(q.pending ? q.pending + ' purge(s) still waiting' + (q.ok === false ? ': ' + (q.error || '') : '') : 'Queued Cloudflare purges sent');
       if (S.ftab === 'trash' && typeof pollFiles === 'function') pollFiles(true);
       render(true);
-    } catch (e) { note(e.message); }
+    } catch (e) { note(e.message, { err: true }); }
   },
   cfPurgeUrls() { openSheet('Cloudflare', 'Purge URLs from the cache', `<div class="form"><label class="wide">One URL per line<textarea id="cf_urls" class="input" rows="8" placeholder="https://${esc(cdnHost())}/file.png"></textarea></label></div>`, '<button class="btn btn-primary" data-act="cfPurgeGo">Purge</button>'); },
   async cfPurgeGo() { try { const r = await post('/api/cloudflare/purge', { urls: $('#cf_urls').value.split(/\s+/).filter(Boolean) }); note('Purged ' + r.purged + ' URL(s)'); closeSheet(); } catch (e) { note(e.message); } },

@@ -17,7 +17,7 @@ const NET_SETTING_GROUPS = [
 Object.assign(S, { netTab: store.get('networkTab', 'overview'), netDnsQ: '' });
 if (!NET_TABS.some(([k]) => k === S.netTab)) S.netTab = 'overview';
 Object.assign(D, { net: { status: null, settings: null, dns: null, ingress: null, listening: null, errors: {}, busy: '', loading: false,
-  seq: 0, draft: null, exposure: null, test: null, pendingRestart: false } });
+  seq: 0, draft: null, ingDraft: null, expDraft: null, exposure: null, test: null, pendingRestart: false } });
 STATIC_VIEWS.add('network');
 
 const netKeys = (tab = S.netTab) => ({
@@ -45,7 +45,7 @@ async function netRefresh(keys = netKeys(), force = false) {
 VIEW_REFRESH.network = () => netRefresh(netKeys());
 
 const netEsc = (v) => esc(v == null ? '' : v);
-const netDate = (s) => s ? fmt.dt(s) : '—';
+const netDate = (s) => s ? fmt.dt(s) : '–';
 function netPanel(title, detail, body, ic = '') {
   return `<section class="panel net-panel"><div class="ph"><h5>${ic ? icon(ic) : ''}${esc(title)}</h5>${detail ? `<span class="small dim">${esc(detail)}</span>` : ''}</div>${body}</section>`;
 }
@@ -64,8 +64,11 @@ function netEmpty(key, title, detail, ic = 'cloud-off') {
 function netTokenNotice() {
   const s = D.net.status;
   if (s?.token) return '';
+  const envPath = (INST.home ? String(INST.home).replace(/[\\/]+$/, '') : 'data') + '/.env';
   return `<div class="net-callout warn"><div class="row">${icon('key-round')}<b>No Cloudflare API token</b></div>
-    <div class="small">Set CF_API_TOKEN in data/.env to change zone settings and DNS. Tunnel routes work without it.</div></div>`;
+    <div class="small">Set <code>CF_API_TOKEN</code> in <code>${esc(envPath)}</code> to change zone settings and DNS. Tunnel routes work without it.</div>
+    <div class="row"><button class="pill" data-act="netReload">${icon('refresh-cw', 'sm')}Check again</button></div>
+    <details><summary class="small pointer">Show required permissions</summary><div class="small mt-1">Create a custom API token with <b>Zone · Zone · Read</b>, <b>Zone · Zone Settings · Read &amp; Edit</b>, and <b>Zone · DNS · Read &amp; Edit</b> for this zone.</div></details></div>`;
 }
 function netCapState(cap) {
   if (!cap || cap.ok == null) return ['pending', 'Not checked'];
@@ -85,8 +88,8 @@ function netPermissions() {
 function netHeader() {
   const s = D.net.status;
   const zone = s?.zone_name || INST.zone || 'Cloudflare zone';
-  return `<div class="tbar" role="tablist">${NET_TABS.filter(([k]) => k !== 'cache' || meCan('cdn.manage')).map(([key, label, ic]) => `<button role="tab" aria-selected="${S.netTab === key}" class="pill ${S.netTab === key ? 'on' : ''}" data-act="netTab" data-arg="${key}">${icon(ic, 'sm')}${esc(label)}</button>`).join('')}
-    <span class="grow"></span><span class="small dim">${icon('globe', 'sm')} ${esc(zone)}</span>${D.net.loading ? `<span class="small dim row">${icon('loader-circle', 'spin')}Refreshing</span>` : ''}
+  return `<div class="set-head net-head"><nav class="hubtabs" role="tablist" aria-label="Network sections">${NET_TABS.filter(([k]) => k !== 'cache' || meCan('cdn.manage')).map(([key, label, ic]) => `<button role="tab" aria-selected="${S.netTab === key}" class="${S.netTab === key ? 'on' : ''}" data-act="netTab" data-arg="${key}">${icon(ic, 'sm')}${esc(label)}</button>`).join('')}</nav>
+    <div class="grow"></div><span class="small dim ic-inline">${icon('globe', 'sm')}<span>${esc(zone)}</span></span>${D.net.loading ? `<span class="small dim ic-inline">${icon('loader-circle', 'sm spin')}<span>Refreshing</span></span>` : ''}
     <button class="pill" data-act="netReload" title="Refresh this section">${icon('refresh-cw', 'sm')}Refresh</button></div>`;
 }
 function netStatusCard(title, value, note, ic, state = '') {
@@ -158,13 +161,14 @@ function netDnsForm() {
   const d = D.net.draft;
   if (!d) return '';
   const prox = ['A', 'AAAA', 'CNAME'].includes(d.type || 'A');
+  const isMx = (d.type || 'A') === 'MX';
   return `<div class="net-dns-form"><div class="net-form-head"><div><b>${d.id ? 'Edit DNS record' : 'New DNS record'}</b><span>Names can be relative to the zone or full hostnames. “@” is the zone apex.</span></div><button class="icbtn sm" data-act="netDnsCancel" title="Close editor">${icon('x')}</button></div>
     <div class="net-fields">
       <label>Type<select id="nd_type" class="input"><option ${d.type === 'A' ? 'selected' : ''}>A</option><option ${d.type === 'AAAA' ? 'selected' : ''}>AAAA</option><option ${d.type === 'CNAME' ? 'selected' : ''}>CNAME</option><option ${d.type === 'TXT' ? 'selected' : ''}>TXT</option><option ${d.type === 'MX' ? 'selected' : ''}>MX</option></select></label>
       <label class="net-field-name">Name<input id="nd_name" class="input" value="${esc(d.name || '')}" placeholder="@ or cdn" autocomplete="off"></label>
       <label class="net-field-content">Content<input id="nd_content" class="input" value="${esc(d.content || '')}" placeholder="IP address, hostname or text" autocomplete="off"></label>
       <label>TTL (seconds)<input id="nd_ttl" class="input" type="number" min="1" max="2147483647" value="${esc(d.ttl && +d.ttl !== 1 ? d.ttl : '')}" placeholder="Auto"></label>
-      <label>MX priority<input id="nd_priority" class="input" type="number" min="0" max="65535" value="${esc(d.priority || 10)}"></label>
+      ${isMx ? `<label>MX priority<input id="nd_priority" class="input" type="number" min="0" max="65535" value="${esc(d.priority ?? 10)}"></label>` : ''}
       <label class="net-proxy-option"><span>Cloudflare proxy</span><span class="row"><input id="nd_proxied" type="checkbox" ${d.proxied !== false ? 'checked' : ''} ${prox ? '' : 'disabled'}> <span class="small dim">${prox ? 'Proxy HTTP traffic through Cloudflare' : 'Available for A, AAAA and CNAME only'}</span></span></label>
       <label class="net-field-comment">Comment<input id="nd_comment" class="input" maxlength="100" value="${esc(d.comment || '')}" placeholder="Optional note"></label>
     </div><div class="act-row"><button class="btn btn-primary" data-act="netDnsSave" ${D.net.busy ? 'disabled' : ''}>${icon('save', 'sm')}${d.id ? 'Save record' : 'Create record'}</button><button class="btn btn-secondary" data-act="netDnsCancel">Cancel</button></div></div>`;
@@ -172,19 +176,34 @@ function netDnsForm() {
 function netDns() {
   const n = D.net, data = n.dns;
   if (!data) return `${netTokenNotice()}${netEmpty('dns', 'DNS records are unavailable', 'Cloudflare DNS Read permission is required to browse this zone.', 'route')}`;
+  const all = data.records || [];
+  const editableTypes = new Set(['A', 'AAAA', 'CNAME', 'TXT', 'MX']);
+  const editTotal = all.filter((r) => editableTypes.has(r.type)).length;
   const q = S.netDnsQ.trim().toLowerCase();
-  const rows = (data.records || []).filter((r) => !q || `${r.name} ${r.type} ${r.content} ${r.comment}`.toLowerCase().includes(q)).map((r) => {
-    const editable = ['A', 'AAAA', 'CNAME', 'TXT', 'MX'].includes(r.type);
-    const actions = `<span class="row net-row-actions">${editable ? `<button class="pill" data-act="netDnsEdit" data-arg="${esc(r.id)}" title="Edit ${esc(r.name)}">${icon('pencil', 'sm')}</button>` : '<span class="small dim">read only</span>'}<button class="pill danger" data-act="netDnsDelete" data-arg="${esc(r.id)}" title="Delete ${esc(r.name)}">${icon('trash', 'sm')}</button></span>`;
-    const tags = [r.proxied ? '<span class="tag tag-accent">Proxied</span>' : '', r.mine ? '<span class="tag tag-neutral">This tunnel</span>' : '', !editable ? '<span class="tag tag-neutral">Read only</span>' : ''].filter(Boolean).join(' ');
-    return { cells: [cell(r.type, 'h800'), hcell(`<span class="mono">${esc(r.name)}</span>${tags ? `<div class="net-dns-tags">${tags}</div>` : ''}`), cell(r.content, 'mono', r.content), cell(r.ttl === 1 ? 'Auto' : fmt.dur(r.ttl), 'dim'), hcell(actions)] };
+  const sortKey = S.sort['network-dns'] || 'name';
+  const desc = !!S.sortDir?.['network-dns'];
+  const cmp = (a, b) => {
+    const d = sortKey === 'ttl' ? ((a.ttl || 0) - (b.ttl || 0))
+      : String(a[sortKey] || '').localeCompare(String(b[sortKey] || ''));
+    return desc ? -d : d;
+  };
+  const filtered = all.filter((r) => !q || `${r.name} ${r.type} ${r.content} ${r.comment || ''}`.toLowerCase().includes(q)).slice().sort(cmp);
+  const rows = filtered.map((r) => {
+    const editable = editableTypes.has(r.type);
+    const actions = editable
+      ? `<span class="row net-row-actions"><button class="pill" data-act="netDnsEdit" data-arg="${esc(r.id)}" title="Edit ${esc(r.name)}">${icon('pencil', 'sm')}</button><button class="pill danger" data-act="netDnsDelete" data-arg="${esc(r.id)}" title="Delete ${esc(r.name)}">${icon('trash', 'sm')}</button></span>`
+      : '<span class="small dim">read only</span>';
+    const tags = [r.proxied ? '<span class="tag tag-accent">Proxied</span>' : '', r.mine ? '<span class="tag tag-neutral">This tunnel</span>' : '', r.type === 'MX' && r.priority != null ? `<span class="tag tag-neutral">MX ${esc(r.priority)}</span>` : '', !editable ? '<span class="tag tag-neutral">Read only</span>' : ''].filter(Boolean).join(' ');
+    const contentCell = hcell(`<span class="mono">${esc(r.content)}</span>${r.comment ? `<div class="small dim">${esc(r.comment)}</div>` : ''}`);
+    return { cells: [cell(r.type, 'h800'), hcell(`<span class="mono">${esc(r.name)}</span>${tags ? `<div class="net-dns-tags">${tags}</div>` : ''}`), contentCell, cell(r.ttl === 1 ? 'Auto' : fmt.dur(r.ttl), 'dim'), hcell(actions)] };
   });
   const statusErr = n.status?.caps?.dns_read?.ok === false ? netError('dns', 'Cloudflare DNS permission required') : '';
-  const recordTable = table('network-dns', [{ t: 'Type', w: 72 }, { t: 'Name', w: 240 }, { t: 'Content', w: 330 }, { t: 'TTL', w: 78 }, { t: 'Actions', w: 100 }], rows,
-    { empty: q ? 'No records match this filter.' : 'No supported DNS records found in this zone.' });
-  return `${netTokenNotice()}${statusErr}${netPanel('DNS records', `${fmt.n(data.records?.length || 0)} supported records · fetched ${fmt.ago(data.fetched)}`,
-    `<div class="net-toolbar"><label class="qwrap">${icon('search')}<input id="net-dns-q" class="input" value="${esc(S.netDnsQ)}" placeholder="Filter by name, type or content…" autocomplete="off"></label>
-      <div class="grow"></div><button class="pill" data-act="netDnsNew" ${D.net.busy ? 'disabled' : ''}>${icon('plus', 'sm')}Add record</button><button class="pill" data-act="netReload">${icon('refresh-cw', 'sm')}Refresh</button></div>
+  const recordTable = table('network-dns', [{ t: 'Type', w: 72, sort: 'type' }, { t: 'Name', w: 220, sort: 'name' }, { t: 'Content', w: 300, sort: 'content', flex: true }, { t: 'TTL', w: 78, sort: 'ttl' }, { t: 'Actions', w: 100 }], rows,
+    { sort: sortKey, desc, empty: q ? 'No records match this filter.' : 'No supported DNS records found in this zone.' });
+  const countLabel = q ? `${fmt.n(filtered.length)} matching of ${fmt.n(all.length)} records (${fmt.n(editTotal)} editable)` : `${fmt.n(all.length)} records (${fmt.n(editTotal)} editable)`;
+  return `${netTokenNotice()}${statusErr}${netPanel('DNS records', `${countLabel} · fetched ${fmt.ago(data.fetched)}`,
+    `<div class="net-toolbar"><label class="qwrap">${icon('search')}<input id="net-dns-q" class="input" value="${esc(S.netDnsQ)}" placeholder="Filter by name, type or content…" autocomplete="off" aria-label="Filter DNS records"></label>
+      <div class="grow"></div><button class="pill" data-act="netDnsNew" ${D.net.busy ? 'disabled' : ''}>${icon('plus', 'sm')}Add record</button></div>
       ${netDnsForm()}${recordTable}<div class="net-footnote">${data.tunnel_id ? `Tunnel target <code>${esc(data.tunnel_id)}.cfargotunnel.com</code>; matching records are tagged.` : 'No tunnel ID could be read from the local cloudflared configuration.'} DNS changes apply at Cloudflare and may take time to propagate.</div>`, 'route')}`;
 }
 
@@ -195,19 +214,20 @@ function netTunnel() {
   const rules = (ing.rules || []).map((r, idx, all) => {
     const isLast = !!r.catchall;
     const actions = isLast ? '<span class="small dim">required</span>' : `<span class="row net-row-actions"><button class="pill" data-act="netMoveIngress" data-arg="${r.i}|-1" ${idx === 0 || D.net.busy ? 'disabled' : ''} title="Move up">${icon('chevron-up', 'sm')}</button><button class="pill" data-act="netMoveIngress" data-arg="${r.i}|1" ${idx >= all.length - 2 || D.net.busy ? 'disabled' : ''} title="Move down">${icon('chevron-down', 'sm')}</button><button class="pill danger" data-act="netDeleteIngress" data-arg="${r.i}" ${D.net.busy ? 'disabled' : ''} title="Remove route">${icon('trash', 'sm')}</button></span>`;
-    return { cells: [hcell(`<b>${esc(isLast ? 'All other hosts' : r.hostname)}</b>${r.path ? `<small class="net-route-path">${esc(r.path)}</small>` : ''}`), cell(r.service, 'mono', r.service), cell(r.extra ? 'custom origin options' : isLast ? 'fallback' : '—', 'dim'), hcell(actions)] };
+    return { cells: [hcell(`<b>${esc(isLast ? 'All other hosts' : r.hostname)}</b>${r.path ? `<small class="net-route-path">${esc(r.path)}</small>` : ''}`), cell(r.service, 'mono', r.service), cell(r.extra ? 'custom origin options' : isLast ? 'fallback' : '–', 'dim'), hcell(actions)] };
   });
   const restart = cfg.name ? `${cfg.kind || 'service'} · ${cfg.name}` : 'No restart task or service configured';
+  const ingD = n.ingDraft || {};
   const form = `<div class="net-inline-form"><div class="net-form-head"><div><b>Add tunnel route</b><span>Saved routes apply after a tunnel restart.</span></div></div>
-    <div class="net-fields net-route-fields"><label>Hostname<input id="ni_host" class="input" placeholder="app.${esc(D.net.status?.zone_name || 'example.com')}" autocomplete="off"></label>
-      <label>Forward to<input id="ni_service" class="input" value="${esc(ing.cdn || '')}" placeholder="http://localhost:8080" list="net-services" autocomplete="off"><datalist id="net-services">${[...new Set((ing.rules || []).map((r) => r.service).filter(Boolean))].map((v) => `<option value="${esc(v)}"></option>`).join('')}</datalist></label>
-      <label>Path match (optional)<input id="ni_path" class="input" placeholder="/api/*" autocomplete="off"></label>
+    <div class="net-fields net-route-fields"><label>Hostname<input id="ni_host" class="input" value="${esc(ingD.host || '')}" placeholder="app.${esc(D.net.status?.zone_name || 'example.com')}" autocomplete="off"></label>
+      <label>Forward to<input id="ni_service" class="input" value="${esc(ingD.service ?? ing.cdn ?? '')}" placeholder="http://localhost:8080" list="net-services" autocomplete="off"><datalist id="net-services">${[...new Set((ing.rules || []).map((r) => r.service).filter(Boolean))].map((v) => `<option value="${esc(v)}"></option>`).join('')}</datalist></label>
+      <label>Path match (optional)<input id="ni_path" class="input" value="${esc(ingD.path || '')}" placeholder="/api/*" autocomplete="off"></label>
     </div><div class="net-inline-warning">${icon('info')}Direct routes to an app bypass Corium’s login gate. For a protected service, expose it through the wizard instead.</div>
     <div class="act-row"><button class="btn btn-primary" data-act="netAddIngress" ${D.net.busy ? 'disabled' : ''}>${icon('plus', 'sm')}Add tunnel route</button></div></div>`;
   const tableView = table('network-ingress', [{ t: 'Hostname / path', w: 255 }, { t: 'Tunnel service', w: 290 }, { t: 'Notes', w: 140 }, { t: 'Order / actions', w: 130 }], rules, { empty: 'No ingress rules found.' });
   const test = n.test ? `<div class="net-test-result ${n.test.ok ? 'good' : 'bad'}"><b>${n.test.ok ? 'Rule matched' : 'No matching route'}</b><pre>${esc(n.test.output || '')}</pre></div>` : '';
   return `<div class="net-tunnel-layout">${netPanel('Ingress rules', `${fmt.n(rules.length)} total · catch-all remains last`, `${netError('ingress', 'Tunnel configuration unavailable')}${tableView}${form}`, 'route')}
-    ${netPanel('Tunnel controls', 'Applies to every hostname using this tunnel', `<div class="net-detail"><span>Configuration</span><code>${esc(ing.path || '—')}</code><span>Restart target</span><b>${esc(restart)}</b><span>Default Corium upstream</span><code>${esc(ing.cdn || '—')}</code></div>
+    ${netPanel('Tunnel controls', 'Applies to every hostname using this tunnel', `<div class="net-detail"><span>Configuration</span><code>${esc(ing.path || '–')}</code><span>Restart target</span><b>${esc(restart)}</b><span>Default Corium upstream</span><code>${esc(ing.cdn || '–')}</code></div>
       <div class="net-callout warn compact">Restarting interrupts all tunnelled hostnames briefly. A saved route change is not active until the restart succeeds.</div>
       <button class="btn btn-danger" data-act="netRestartTunnel" ${D.net.busy || !cfg.name ? 'disabled' : ''}>${icon('refresh-cw', 'sm')}Restart tunnel</button>
       ${n.pendingRestart ? '<div class="net-callout warn compact">Some route changes aren’t live yet. Restart the tunnel to apply them.</div>' : ''}
@@ -223,20 +243,22 @@ function netExpose() {
       <div class="net-result-steps">${(exposure.steps || []).map((s) => `<div class="net-result-step ${s.ok ? 'good' : 'bad'}"><span>${icon(s.ok ? 'check' : 'circle-x', 'sm')}</span><div><b>${esc(s.step)}</b><small>${esc(s.note)}</small></div></div>`).join('')}</div>
       ${exposure.url ? `<div class="row net-result-url"><code>${esc(exposure.url)}</code><button class="pill" data-act="netOpenExposure">${icon('external-link', 'sm')}Open</button><button class="pill" data-act="netCopyExposure">${icon('copy', 'sm')}Copy URL</button></div>` : ''}
       <div class="small dim">A later failure can leave an earlier step in place. Review each step before retrying.</div></div>` : '';
+  const expD = n.expDraft || {};
+  const gateMode = expD.gate || 'login';
   return `${n.status?.token ? '' : netTokenNotice()}${netError('listening', 'Could not inspect local listening ports')}
     <div class="net-expose-grid"><section class="panel net-panel net-wizard"><div class="ph"><h5>${icon('plug')}Expose a local service</h5><span class="small dim">publish an app through Corium</span></div>
       <p class="small dim">Publish an app from this machine or your network. Corium sets up Caddy, the tunnel route and DNS.</p>
       <div class="net-fields">
-        <label>Service name<input id="ne_name" class="input" placeholder="My app" maxlength="60" autocomplete="off"></label>
-        <label>Upstream address<input id="ne_upstream" class="input" placeholder="127.0.0.1:1234" list="net-port-options" autocomplete="off"><datalist id="net-port-options">${ports.map((p) => `<option value="127.0.0.1:${p.port}">${esc(p.process || 'local process')} · ${esc(p.addr)}:${p.port}</option>`).join('')}</datalist></label>
-        <label>Hostname<input id="ne_host" class="input" placeholder="app.${esc(zone)}" autocomplete="off"><small>Subdomain is enough; Corium adds .${esc(zone)}.</small></label>
-        <label>URL prefix<input id="ne_prefix" class="input" value="/" placeholder="/app"><small>Use / to serve the entire hostname, or /app to share a host.</small></label>
+        <label>Service name<input id="ne_name" class="input" value="${esc(expD.name || '')}" placeholder="My app" maxlength="60" autocomplete="off"></label>
+        <label>Upstream address<input id="ne_upstream" class="input" value="${esc(expD.upstream || '')}" placeholder="127.0.0.1:1234" list="net-port-options" autocomplete="off"><datalist id="net-port-options">${ports.map((p) => `<option value="127.0.0.1:${p.port}">${esc(p.process || 'local process')} · ${esc(p.addr)}:${p.port}</option>`).join('')}</datalist></label>
+        <label>Hostname<input id="ne_host" class="input" value="${esc(expD.host || '')}" placeholder="app.${esc(zone)}" autocomplete="off"><small>Subdomain is enough; Corium adds .${esc(zone)}.</small></label>
+        <label>URL prefix<input id="ne_prefix" class="input" value="${esc(expD.prefix ?? '/')}" placeholder="/app"><small>Use / to serve the entire hostname, or /app to share a host.</small></label>
       </div>
       ${ports.length ? `<div class="net-port-picks"><span class="cap">Detected local services</span>${ports.slice(0, 12).map((p, i) => `<button class="pill" data-act="netUsePort" data-arg="${i}" title="${esc(p.addr)}:${p.port} · pid ${p.pid}">${icon('plug', 'sm')}${esc(p.process || 'Process')} · ${p.port}</button>`).join('')}${n.listening?.ports?.some((p) => p.reserved) ? `<small class="dim">${fmt.n(n.listening.ports.filter((p) => p.reserved).length)} system ports are reserved and cannot be selected.</small>` : ''}</div>` : '<div class="small dim">No unreserved local TCP listeners found. You can still enter an address manually.</div>'}
-      <div class="net-access"><b>Access policy</b><div class="net-access-options"><label class="net-access-option"><input type="radio" name="ne_gate" value="login" checked><span><b>Require Corium login</b><small>Recommended. Visitors sign in before the app loads.</small></span></label>
-        <label class="net-access-option public"><input type="radio" name="ne_gate" value="public"><span><b>Public</b><small>Anyone with the URL can use this service.</small></span></label></div>
-        <div class="net-fields net-gate-fields"><label>Gate username<input id="ne_user" class="input" maxlength="40" placeholder="Choose a username" autocomplete="username"></label><label>Gate password<input id="ne_pass" class="input" type="password" minlength="12" maxlength="200" placeholder="At least 12 characters" autocomplete="new-password"></label></div></div>
-      <details class="net-advanced"><summary>Advanced routing</summary><div class="net-checks"><label><input id="ne_ingress" type="checkbox" checked> Add tunnel ingress</label><label><input id="ne_dns" type="checkbox" checked> Create proxied DNS record</label><label><input id="ne_restart" type="checkbox" checked> Restart tunnel after changes</label><label><input id="ne_strip" type="checkbox" checked> Strip the URL prefix before forwarding</label></div></details>
+      <div class="net-access"><b>Access policy</b><div class="net-access-options"><label class="net-access-option"><input type="radio" name="ne_gate" value="login" ${gateMode === 'login' ? 'checked' : ''}><span><b>Require Corium login</b><small>Recommended. Visitors sign in before the app loads.</small></span></label>
+        <label class="net-access-option public"><input type="radio" name="ne_gate" value="public" ${gateMode === 'public' ? 'checked' : ''}><span><b>Public</b><small>Anyone with the URL can use this service.</small></span></label></div>
+        <div class="net-fields net-gate-fields"><label>Gate username<input id="ne_user" class="input" value="${esc(expD.user || '')}" maxlength="40" placeholder="Choose a username" autocomplete="username"></label><label>Gate password<input id="ne_pass" class="input" type="password" minlength="12" maxlength="200" placeholder="At least 12 characters" autocomplete="new-password"></label></div></div>
+      <details class="net-advanced"><summary>Advanced routing</summary><div class="net-checks"><label><input id="ne_ingress" type="checkbox" ${expD.ingress !== false ? 'checked' : ''}> Add tunnel ingress</label><label><input id="ne_dns" type="checkbox" ${expD.dns !== false ? 'checked' : ''}> Create proxied DNS record</label><label><input id="ne_restart" type="checkbox" ${expD.restart !== false ? 'checked' : ''}> Restart tunnel after changes</label><label><input id="ne_strip" type="checkbox" ${expD.strip !== false ? 'checked' : ''}> Strip the URL prefix before forwarding</label></div></details>
       <div class="net-callout warn compact">Reserved Corium, Caddy, monitoring and remote-access ports are blocked. Use an app port such as 127.0.0.1:1234.</div>
       <div class="act-row"><button class="btn btn-primary" data-act="netExposeService" ${D.net.busy ? 'disabled' : ''}>${D.net.busy === 'expose' ? icon('loader-circle', 'sm spin') : icon('plug', 'sm')}Review and expose</button></div>
       ${result}</section>
@@ -285,12 +307,12 @@ Object.assign(ACT, {
     if (!ok) { render(true); return; }
     await netApply('/api/network/setting', { id: item.id, value: next }, ['settings', 'status'], `${item.label} updated.`, { busy: 'setting' });
   },
-  netDnsNew() { D.net.draft = { type: 'A', name: '', content: '', proxied: true, ttl: 1, priority: 10, comment: '' }; render(true); },
+  netDnsNew() { D.net.draft = { type: 'A', name: '', content: '', proxied: true, ttl: 1, priority: 10, comment: '' }; document.querySelectorAll('.net-dns-form [data-dirty]').forEach((el) => delete el.dataset.dirty); render(true); },
   netDnsCancel() { D.net.draft = null; render(true); },
   netDnsEdit(id) {
     const r = (D.net.dns?.records || []).find((x) => x.id === id);
     if (!r || !['A', 'AAAA', 'CNAME', 'TXT', 'MX'].includes(r.type)) return;
-    D.net.draft = Object.assign({}, r); render(true);
+    D.net.draft = Object.assign({}, r); document.querySelectorAll('.net-dns-form [data-dirty]').forEach((el) => delete el.dataset.dirty); render(true);
     const sel = $('#nd_type'); if (sel) sel.value = r.type;
   },
   async netDnsSave() {
@@ -307,10 +329,19 @@ Object.assign(ACT, {
   },
   async netDnsDelete(id) {
     const r = (D.net.dns?.records || []).find((x) => x.id === id);
-    if (!r || D.net.busy) return;
-    const ok = await ask({ kicker: 'Cloudflare DNS', title: `Delete ${r.type} record for ${r.name}?`, danger: true, ok: 'Delete DNS record',
-      text: `This removes ${r.name} → ${r.content} from Cloudflare. The change may take time to propagate.` });
-    if (ok) await netApply('/api/network/dns/delete', { id }, ['dns', 'status'], `Deleted the DNS record for ${r.name}.`, { busy: 'dns' });
+    if (!r || !['A', 'AAAA', 'CNAME', 'TXT', 'MX'].includes(r.type) || D.net.busy) return;
+    if (r.mine) {
+      const typed = await ask({ kicker: 'Cloudflare DNS', title: `Delete tunnel record ${r.name}?`, danger: true, ok: 'Delete DNS record',
+        text: `This record routes ${r.name} to this Cloudflare tunnel (${r.content}). Removing it will take the hostname offline once propagated. Type ${r.name} to confirm.`,
+        input: '', placeholder: r.name });
+      if (typed == null) return;
+      if (typed.trim() !== r.name) return note('Hostname did not match – DNS record kept.', { err: true });
+    } else {
+      const ok = await ask({ kicker: 'Cloudflare DNS', title: `Delete ${r.type} record for ${r.name}?`, danger: true, ok: 'Delete DNS record',
+        text: `This removes ${r.name} → ${r.content} from Cloudflare. The change may take time to propagate.` });
+      if (!ok) return;
+    }
+    await netApply('/api/network/dns/delete', { id }, ['dns', 'status'], `Deleted the DNS record for ${r.name}.`, { busy: 'dns' });
   },
   async netAddIngress() {
     if (D.net.busy) return;
@@ -322,7 +353,14 @@ Object.assign(ACT, {
     const direct = service !== (D.net.ingress?.cdn || '');
     const ok = await ask({ kicker: 'Cloudflare Tunnel', title: `Add route for ${hostname}?`, ok: 'Save tunnel route',
       text: `Requests to ${hostname}${path || ''} will be forwarded to ${service}. The validated config is saved, but this route is not active until the tunnel restarts. ${direct ? 'This direct route bypasses Corium’s login gate and can make the upstream reachable to anyone who can reach this tunnel hostname.' : 'If this hostname already has DNS, visitors may reach the Corium Caddy origin after restart.'}` });
-    if (ok) await netApply('/api/network/ingress/add', { hostname, service, path }, ['ingress', 'status'], 'Validated tunnel route saved. Restart the tunnel to apply it.', { busy: 'ingress', pendingRestart: true });
+    if (ok) {
+      const r = await netApply('/api/network/ingress/add', { hostname, service, path }, ['ingress', 'status'], 'Validated tunnel route saved. Restart the tunnel to apply it.', { busy: 'ingress', pendingRestart: true });
+      if (r) {
+        D.net.ingDraft = null;
+        ['ni_host', 'ni_service', 'ni_path'].forEach((k) => { const el = $('#' + k); if (el) delete el.dataset.dirty; });
+        render(true);
+      }
+    }
   },
   async netDeleteIngress(index) {
     const r = (D.net.ingress?.rules || []).find((x) => x.i === +index);
@@ -358,7 +396,11 @@ Object.assign(ACT, {
   netUsePort(index) {
     const p = D.net.listening?.ports?.filter((x) => !x.reserved)[+index];
     const input = $('#ne_upstream');
-    if (p && input) { input.value = `127.0.0.1:${p.port}`; input.focus(); }
+    if (p && input) {
+      input.value = `127.0.0.1:${p.port}`;
+      D.net.expDraft = Object.assign(D.net.expDraft || {}, { upstream: input.value });
+      input.focus();
+    }
   },
   async netExposeService() {
     if (D.net.busy) return;
@@ -384,19 +426,37 @@ Object.assign(ACT, {
       const complete = (result.steps || []).every((s) => s.ok);
       note(complete ? 'Service exposure completed' : 'Service was partly configured; review the step results', { err: !complete });
       if (result.steps?.some((s) => s.step === 'restart' && s.ok)) D.net.pendingRestart = false;
+      if (complete) {
+        D.net.expDraft = null;
+        if ($('#ne_pass')) $('#ne_pass').value = '';
+        ['ne_name', 'ne_upstream', 'ne_host', 'ne_prefix', 'ne_user', 'ne_pass', 'ne_ingress', 'ne_dns', 'ne_restart', 'ne_strip'].forEach((k) => { const el = $('#' + k); if (el) delete el.dataset.dirty; });
+      }
       render(true);
     }
   },
-  netOpenExposure() { if (D.net.exposure?.url) window.open(D.net.exposure.url, '_blank', 'noopener'); },
+  netOpenExposure() { const u = safeUrl(D.net.exposure?.url); if (u) window.open(u, '_blank', 'noopener,noreferrer'); },
   netCopyExposure() { if (D.net.exposure?.url) copy(D.net.exposure.url, 'service URL'); },
 });
 
 document.addEventListener('input', (e) => {
-  if (e.target.id === 'net-dns-q') { S.netDnsQ = e.target.value; render(true); }
+  const id = e.target.id;
+  if (id === 'net-dns-q') { S.netDnsQ = e.target.value; render(true); return; }
+  if (D.net.draft && /^nd_(name|content|ttl|priority|comment)$/.test(id)) {
+    D.net.draft[id.slice(3)] = e.target.value;
+  } else if (/^ni_(host|service|path)$/.test(id)) {
+    D.net.ingDraft = Object.assign(D.net.ingDraft || {}, { [id.slice(3)]: e.target.value });
+  } else if (/^ne_(name|upstream|host|prefix|user)$/.test(id)) {
+    D.net.expDraft = Object.assign(D.net.expDraft || {}, { [id.slice(3)]: e.target.value });
+  }
 });
 document.addEventListener('change', (e) => {
-  if (e.target.id !== 'nd_type' || !D.net.draft) return;
+  const id = e.target.id;
+  if (id === 'nd_proxied' && D.net.draft) { D.net.draft.proxied = e.target.checked; return; }
+  if (e.target.name === 'ne_gate') { D.net.expDraft = Object.assign(D.net.expDraft || {}, { gate: e.target.value }); return; }
+  if (/^ne_(ingress|dns|restart|strip)$/.test(id)) { D.net.expDraft = Object.assign(D.net.expDraft || {}, { [id.slice(3)]: e.target.checked }); return; }
+  if (id !== 'nd_type' || !D.net.draft) return;
   D.net.draft.type = e.target.value;
+  if (!['A', 'AAAA', 'CNAME'].includes(e.target.value)) D.net.draft.proxied = false;
   render(true);
   const select = $('#nd_type'); if (select) select.value = D.net.draft.type;
 });

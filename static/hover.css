@@ -1,0 +1,52 @@
+/* hover.css - hover feedback. Chart marks (bars, heat cells, stacked segments, bar-list rows) light up while their
+   neighbours dim, and one floating tip (#hovertip, driven by hover.js) shows a mark's numbers or the full text of
+   anything that is cut off with an ellipsis. Settings › Reduce motion (html.reduce-motion) turns the movement off. */
+:root { --hv-glow: var(--color-accent); --hv-dim: .3; }
+
+/* ---- bar charts (.slabs.hv): every bar sits in a full-height column, so the whole column is the hover target and
+   there is no dead gap between two bars */
+.slabs.hv { gap: 0; align-items: stretch; }
+.slabs.hv > .slab { position: relative; flex: 1; min-width: 0; min-height: 0; transition: background-color .22s ease; }
+.slabs.hv > .slab > * { position: absolute; left: 1px; right: 1px; bottom: 0; min-height: 1px; transition: opacity .24s ease, box-shadow .24s ease, filter .24s ease; }
+.slabs.hv > .slab:first-child > * { left: 0; }
+.slabs.hv > .slab:last-child > * { right: 0; }
+.slabs.hv:hover > .slab:not(:hover) > * { opacity: var(--hv-dim); }
+.slabs.hv > .slab:hover { background: color-mix(in srgb, var(--color-text) 7%, transparent); }
+.slabs.hv > .slab:hover > * { filter: brightness(1.08);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--hv-glow) 60%, transparent), 0 0 16px 1px color-mix(in srgb, var(--hv-glow) 62%, transparent); }
+
+/* ---- heat map cells */
+.heat span:not(.lbl) { transition: opacity .2s ease, box-shadow .2s ease; }
+.heat:has(span:not(.lbl):hover) span:not(.lbl):not(:hover) { opacity: .4; }
+.heat span:not(.lbl):hover { position: relative; z-index: 1;
+  box-shadow: 0 0 0 1px var(--hv-glow), 0 0 12px 1px color-mix(in srgb, var(--hv-glow) 60%, transparent); }
+
+/* ---- stacked segments */
+.stackbar i { transition: opacity .2s ease, box-shadow .2s ease, filter .2s ease; }
+.stackbar:has(i:hover) i:not(:hover) { opacity: var(--hv-dim); }
+.stackbar i:hover { filter: brightness(1.08);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--hv-glow) 60%, transparent), 0 0 12px 1px color-mix(in srgb, var(--hv-glow) 60%, transparent); }
+
+/* ---- bar lists: the hovered row stays, its bar takes the accent */
+.bl { transition: opacity .2s ease, background-color .2s ease; }
+.bl .blbar { transition: box-shadow .2s ease; }
+.bl .blbar i { transition: background-color .2s ease; }
+.bl:hover { background: color-mix(in srgb, var(--color-text) 8%, var(--color-bg)); }
+
+/* ---- the floating tip. hover.js fills it with text nodes only and moves it with a transform */
+#hovertip { position: fixed; left: 0; top: 0; z-index: 200; box-sizing: border-box; max-width: min(520px, calc(100vw - 16px)); padding: 8px 11px 9px;
+  background: color-mix(in srgb, var(--color-text) 8%, var(--color-bg)); color: var(--color-text); border: 1px solid var(--color-divider); font-size: 11.5px; line-height: 1.45; border-radius: var(--radius-sm);
+  box-shadow: 0 8px 26px rgb(0 0 0 / .3); pointer-events: none; opacity: 0; visibility: hidden;
+  transition: opacity .14s ease, visibility 0s linear .14s, transform .2s cubic-bezier(.16, 1, .3, 1); }
+#hovertip.on { opacity: 1; visibility: visible; transition: opacity .14s ease, transform .2s cubic-bezier(.16, 1, .3, 1); }
+#hovertip.jump, #hovertip.on.jump { transition-property: opacity, visibility; }
+#hovertip .h { display: block; font-family: var(--font-heading); font-weight: 800; font-size: 12px; overflow-wrap: anywhere; }
+#hovertip .txt { overflow-wrap: anywhere; white-space: pre-wrap; }
+#hovertip .rows { display: grid; grid-template-columns: auto auto; gap: 2px 18px; }
+#hovertip :is(.h, .txt) + .rows { margin-top: 5px; padding-top: 5px; border-top: 1px solid var(--color-divider); }
+#hovertip .k { display: flex; align-items: center; gap: 6px; white-space: nowrap; opacity: .74; }
+#hovertip .v { text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+#hovertip .rows > .k:first-child, #hovertip .rows > .k:first-child + .v { opacity: 1; font-weight: 700; }
+#hovertip .sw { flex: none; width: 8px; height: 8px; border-radius: 2px; box-shadow: 0 0 0 1px color-mix(in srgb, var(--color-text) 30%, transparent); }
+#hovertip .note { margin-top: 4px; opacity: .72; overflow-wrap: anywhere; }
+#hovertip .txt + .note { margin-top: 3px; }

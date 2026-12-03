@@ -15,8 +15,6 @@ The suites, in the order run_all.py runs them:
   audit_test.py         isolated upload, request-framing, storage-link, credential-race and log-ingestion regressions
   audit_nov_test.py     November 2026 audit: Caddy placeholders, tunnel routes, CORS principal, sign-in limiter,
                         trash metadata, disk-root drives, tar preview cards, hot folders, sign-in code mail budget
-  stats_page_test.py    the public statistics page: setup.py's question, hosts, tunnel rules, service names and port;
-                        the "Public statistics" drive for a stats host added after the first run; the usage flag
   caddy_test.py         the generated Caddy config through a real `caddy validate` (skipped without Caddy)
   stacked_test.py       folder drives on the same address: the first one that has the path answers, the last one
                         the rest; the config, the URL tester, then real requests through a real Caddy (skipped
@@ -28,9 +26,12 @@ The suites, in the order run_all.py runs them:
                         share-link ownership, profile pictures, synced preferences
   office_regress.py     the Team view: directory privacy, presence, notes, the Moderator flag, delegation
   login_test.py         the /login password step and where it sends each account next
+  cors_test.py          cross-origin API calls with the CORS password: preflight, no credentials, no root-only powers,
+                        refused through Cloudflare
   ssrf_test.py          remote upload: public HTTPS works, LAN and loopback are refused
-  media/tests/          unit tests for Corium Media (python -m unittest)
+  media/tests/          unit tests for Strata Media (python -m unittest)
 
+censor_test.mjs is a unit test of static/censor.js (Privacy mode: what is hidden, masked or shown, in text, HTML, attributes and exports): node tests/censor_test.mjs. It needs no browser or server.
 anubis_demo.py is not a suite: a small site behind a real Caddy and a real Anubis, to open in a browser (see its docstring).
 browser_smoke.mjs checks every accessible demo view at desktop and phone sizes, keyboard focus, upload cancellation
 and network failures; run node tests/browser_smoke.mjs http://127.0.0.1:8290 [screenshot-directory] against a running

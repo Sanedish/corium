@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import threading
 import urllib.parse
 
@@ -22,6 +23,22 @@ CONF_PATH = os.environ.get("STRATA_MEDIA_CONFIG") or os.path.join(STRATA_ROOT, "
 # ---------------------------------------------------------------- defaults (copy of core.DEFAULTS["media"])
 
 MEDIA = {
+    "transcoding": {"mode": "off", "audio_sources": "all", "audio_target": "mp3", "audio_kbps": 256,
+                    "audio_rules": [], "client_formats": [], "per_minute": 4, "global_per_minute": 16, "jobs": 1},
+    "metadata": {
+        "keep_metadata": False,
+        "keep_location": False,
+        "replace_enabled": True,
+        "fields": {
+            "software": "{brand}",
+            "artist": "{brand}",
+            "copyright": "Served by {host}",
+            "description": "Pulled from {url}",
+            "comment": "Origin: {host}",
+            "source": "{url}",
+        },
+        "custom_fields": {},
+    },
     # off until deployed: rules.render() only emits media routes (and the bridge only starts media.py /
     # worker.py) when this is on, so a Corium restart mid-rollout cannot point Caddy at a dead :8084.
     "enabled": False,
@@ -39,7 +56,8 @@ MEDIA = {
     "breaker": {"cpu_trip": 85, "cpu_resume": 70, "cpu_trip_seconds": 3, "mem_min_mb": 768, "slots": 2,
                 "max_waiters": 6, "wait_timeout_ms": 1500, "wait_trip_ms": 1200, "error_trip": 5,
                 "slow_trip": 3, "cooldown_s": 15, "cooldown_max_s": 300},
-    "image": {"sync_budget_s": 2.5, "sync_budget_max_s": 6.0, "sync_max_mp": 20, "sync_max_bytes": 32 << 20,
+    "image": {"auto_compress": True, "auto_format": "webp",
+              "sync_budget_s": 2.5, "sync_budget_max_s": 6.0, "sync_max_mp": 20, "sync_max_bytes": 32 << 20,
               "max_mp": 150, "bg_max_mp": 280, "min_bytes": 4096, "max_source_bytes": 160 << 20,
               "max_frames": 1000, "max_anim_mp": 96, "avif_quality_lossy": 62, "avif_quality_lossless": 74,
               "avif_alpha_quality": 90, "webp_quality": 86, "jpeg_quality": 85, "speed_sync": 8, "speed_bg": 6,
@@ -95,7 +113,7 @@ MEDIA = {
                      "heic", "heif", "jxl", "psd", "tga", "mp4", "m4v", "webm", "mkv", "mov", "avi", "wmv",
                      "flv", "ts", "m3u8", "ogv", "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "aac",
                      "wma", "mid", "midi", "html", "htm", "css", "js", "mjs", "map", "json", "webmanifest",
-                     "wasm", "xml", "txt", "md", "csv", "tsv", "srt", "vtt", "ass", "ttf", "otf", "woff",
+                     "wasm", "xml", "txt", "md", "csv", "tsv", "srt", "vtt", "ass", "lrc", "ttf", "otf", "woff",
                      "woff2", "eot", "blend", "blend1", "fbx", "obj", "glb", "gltf", "stl", "ply", "3ds",
                      "dae", "usd", "usdz", "pdf", "epub", "docx", "xlsx", "pptx", "odt", "ods", "odp",
                      "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "mrpack", "br"],
@@ -201,6 +219,29 @@ def mount(conf, mount_id):
     return (conf.get("mounts") or {}).get(str(mount_id).strip())
 
 
+def url_path_for(mount, rel):
+    """Canonical public URL path for a mount-relative path."""
+    pre = (mount or {}).get("prefix") or "/"
+    return ("" if pre == "/" else pre.rstrip("/")) + str(rel or "")
+
+
+def resolve_metadata(conf, mid, rel, host="", url_path=None):
+    """Return (policy, stamp, policy_token) when Strata metadata policy/brand is active, else (None, None, '')."""
+    c = conf or {}
+    mc = c.get("metadata") or {}
+    active = ("brand" in c or "metadata_overrides" in c or bool(mc.get("keep_metadata")) or bool(mc.get("keep_location")))
+    if not active:
+        return None, None, ""
+    root = os.path.dirname(HERE)
+    if root not in sys.path:
+        sys.path.append(root)
+    import file_metadata
+    meta_conf = file_metadata.settings(mc)
+    policy = file_metadata.resolve_policy(meta_conf, mid, rel, c.get("metadata_overrides") or {})
+    stamp = file_metadata.render_stamp(meta_conf, host=host, rel=url_path or rel, brand=c.get("brand") or "")
+    return policy, stamp, file_metadata.policy_token(policy, stamp)
+
+
 # ---------------------------------------------------------------- categories (DESIGN 5.1)
 
 CATEGORIES = {
@@ -209,7 +250,7 @@ CATEGORIES = {
     "pdf": "pdf",
     "archive": "zip 7z rar tar gz tgz bz2 tbz2 xz txz zst mrpack",
     "document": "docx xlsx pptx odt ods odp epub doc xls ppt rtf",
-    "text": "txt md csv tsv log json xml yml yaml toml ini srt vtt ass html htm css js mjs map webmanifest",
+    "text": "txt md csv tsv log json xml yml yaml toml ini srt vtt ass lrc html htm css js mjs map webmanifest",
     "exec": "exe msi dll bat cmd ps1 py sh jar apk dmg iso img appimage deb rpm com scr",
     "video": "mp4 m4v mov mkv avi wmv flv webm ts m3u8 ogv",
     "audio": "mp3 flac wav ogg oga opus m4a aac wma mid midi alac amr wv ape",

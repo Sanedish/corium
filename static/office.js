@@ -1,51 +1,15 @@
 'use strict';
-/* Corium office: colleagues, presence, the noticeboard and notes on profiles (server side: office.py).
-   Presence: every open dashboard sends a heartbeat (30 s, and at once when the tab wakes up or input resumes) saying
-   "active" (input in the last 5 minutes, tab visible) or "idle"; the answer carries everyone's presence (with office
-   access) and the unread counts for the nav badge. Notes are plain text: everything reaches the DOM through esc(). */
+/* Corium office: colleagues, the noticeboard and notes on profiles (server side: office.py).
+   The dashboard heartbeat provides presence and unread counts. Notes reach the DOM through esc(). */
 (() => {
-  const O = D.office = { state: null, board: null, notes: {}, sel: '', q: '', drafts: {}, priv: false, edit: null,
-    editProfile: false, busy: '', error: '' };
-  D.presence = D.presence || {};
+  const O = Object.assign(D.office, { state: null, board: null, notes: {}, sel: '', q: '', drafts: {}, priv: false, edit: null,
+    editProfile: false, busy: '', error: '' });
   STATIC_VIEWS.add('office');
 
   const has = (cap) => !!D.me && (D.me.capabilities || []).includes(cap);
   const me = () => String(D.me?.user || '');
   const isMe = (u) => u && u.toLowerCase() === me().toLowerCase();
   const person = (u) => (O.state?.people || []).find((p) => p.user.toLowerCase() === String(u).toLowerCase());
-
-  /* ---------------------------------------------------------------- heartbeat */
-
-  const TAB = Math.random().toString(36).slice(2, 12);
-  const IDLE_AFTER = 5 * 60 * 1000;
-  let lastInput = Date.now(), lastSent = '', beatT = 0;
-  const stateNow = () => (document.visibilityState === 'visible' && Date.now() - lastInput < IDLE_AFTER ? 'active' : 'idle');
-  async function beat() {
-    clearTimeout(beatT);
-    beatT = setTimeout(beat, 30000);
-    if (!D.me || String(D.me.user || '').startsWith('api:')) return;
-    const state = stateNow();
-    lastSent = state;
-    try {
-      const r = await post('/api/presence', { tab: TAB, state });
-      D.presence = r.presence || {};
-      if (r.unread) O.unread = r.unread;
-      renderNav();
-      if (S.view === 'office' || S.view === 'accounts') render(true);
-    } catch (e) {
-      // a Corium process older than the office answers 404 / 403: ask again in 10 minutes instead of every 30 s
-      if (/not found|permission|access/i.test(e.message)) { lastSent = 'off'; clearTimeout(beatT); beatT = setTimeout(beat, 600000); }
-    }
-  }
-  const wake = () => { lastInput = Date.now(); if (lastSent === 'idle') beat(); };
-  ['pointerdown', 'keydown', 'wheel', 'touchstart'].forEach((ev) => addEventListener(ev, wake, { passive: true, capture: true }));
-  let moveT = 0;
-  addEventListener('pointermove', () => { const n = Date.now(); if (n - moveT > 5000) { moveT = n; wake(); } }, { passive: true });
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') lastInput = Date.now(); if (lastSent !== 'off') beat(); });
-  addEventListener('pagehide', () => {
-    try { fetch('/api/presence', { method: 'POST', keepalive: true, credentials: 'same-origin', headers: { 'Content-Type': 'application/json', 'X-Strata': '1' }, body: JSON.stringify({ tab: TAB, leave: true }) }); } catch { /* best effort */ }
-  });
-  (function firstBeat() { if (D.me) beat(); else setTimeout(firstBeat, 500); })();
 
   NAV_BADGES.push(() => {
     const u = O.unread || O.state?.unread || {};
@@ -144,7 +108,7 @@
   function boardPanel() {
     const B = O.board;
     const head = `<div class="office-head"><div><div class="cap">Team</div><h3>Noticeboard</h3><p class="small dim">Pinned posts stay on top.</p></div></div>`;
-    if (!B) return head + loading('Loading the noticeboard…');
+    if (!B) return head + loading('Fetching team noticeboard', { source: 'team posts & comments', detail: 'Loading recent announcements and pinned updates' });
     const posts = [...B.pinned, ...B.posts];
     return `${head}${has('office.post') ? composer('board', 'Share something with the team…', '') : '<p class="small dim office-pad">You can read the noticeboard but not post to it.</p>'}
       <div class="note-list">${posts.map((n) => noteCard(n, false)).join('') || emptyState('megaphone', 'Nothing posted yet', 'Be the first to say hello.')}</div>
@@ -204,7 +168,7 @@
       ${manageCard(p)}
       <div class="office-sub"><h5>${icon('sticky-note', 'sm')} Notes${self ? ' for you' : ' on ' + esc(p.user) + "'s profile"}</h5><span class="small dim">${self ? 'You can remove any of these.' : 'Visible to the whole team unless marked private.'}</span></div>
       ${!self && has('office.notes') ? composer('note:' + p.user.toLowerCase(), `Leave a note for ${p.user}…`, p.user) : ''}
-      <div class="note-list">${!N ? loading('Loading notes…') : N.notes.map((n) => noteCard(n, true)).join('') || `<div class="empty">${self ? 'No notes yet.' : 'No notes on this profile yet.'}</div>`}</div>
+      <div class="note-list">${!N ? loading('Fetching user notes', { source: 'team notes store', detail: 'Reading sticky notes attached to this team member' }) : N.notes.map((n) => noteCard(n, true)).join('') || `<div class="empty">${self ? 'No notes yet.' : 'No notes on this profile yet.'}</div>`}</div>
     </div>`;
   }
 
@@ -212,7 +176,7 @@
     if (!has('office.view')) return `<section class="panel">${emptyState('users', 'You don’t have access to Team', 'Ask a moderator for the “View the team” permission.')}</section>`;
     if (!O.state && !O.error) { loadState(); loadBoard(); }
     if (O.error && !O.state) return `<section class="panel">${emptyState('circle-alert', 'Couldn’t load the team', O.error)}</section>`;
-    if (!O.state) return loading('Loading…');
+    if (!O.state) return loading('Loading team workspace state', { source: 'team presence & roster', detail: 'Fetching member roster, online presence and activity status' });
     return `<div class="split office" style="grid-template-columns:1fr 300px">
       <section class="aside office-main" data-scroll="office-main">${O.sel ? profilePanel(O.sel) : boardPanel()}</section>
       ${peoplePanel()}

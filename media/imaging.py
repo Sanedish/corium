@@ -19,10 +19,15 @@ import hashlib
 import io
 import os
 import re
+import sys
 import threading
 import time
 import warnings
 
+try:
+    import pathfix  # noqa: F401
+except ImportError:
+    pass
 try:
     from PIL import Image, ImageOps
 except ImportError:  # media.py / worker.py import pathfix first; without Pillow every encode is a clean error
@@ -52,6 +57,9 @@ AVIF_MAX_PIXELS = 16384 * 16384
 PALETTE_MAX_MP = 4                             # palette-like images up to this size also try lossless WebP
 LOW_MEM_MB = 3072                              # below this much free RAM the worker stays within max_mp
 MB_PER_MP = 45.0                               # measured peak working set of decode + AVIF encode per megapixel
+# WebP needs far less: 13-19 MB/MP measured 2026-12-02 (12-45 MP JPEG / PNG, decode + lossy WebP). Using the AVIF
+# figure for WebP refused every large photo as "low memory" although it fit easily.
+MB_PER_MP_BY_FMT = {"avif": MB_PER_MP, "webp": 20.0}
 MEM_RESERVE_MB = 768                           # = breaker mem_min_mb: what an encode must leave for the VM
 MIN_MEM_MP = 4.0                               # small images are always allowed (the breaker guards the rest)
 KEEP_INFO = ("icc_profile", "transparency")    # everything else in im.info (exif, xmp, comments ...) is dropped
@@ -75,9 +83,10 @@ class TooLarge(ImagingError):
     """Source exceeds the megapixel limit of this path (hot path max_mp, worker bg_max_mp)."""
     kind = "too_large"
 
-    def __init__(self, mp, limit):
+    def __init__(self, mp, limit, fmt=None):
         super().__init__("%.1f MP exceeds the %.0f MP limit" % (mp, limit))
         self.mp, self.limit = mp, limit
+        self.fmt = fmt   # set when the limit came from mp_limit() for this output format (memory-bound)
 
 
 def _need_pil():
@@ -119,9 +128,47 @@ def profile_token(conf):
     return hashlib.sha1(raw.encode()).hexdigest()[:10]
 
 
+def _gpu_prefers_webp(conf):
+    vc = (conf or {}).get("video") or {}
+    if vc.get("encoder", "cpu") == "cpu":
+        return False
+    try:
+        import video
+    except ImportError:
+        return False
+    return bool(video.prefer_webp_images(conf))
+
+
+def _try_gpu_scale(src, src_im, tw, th, conf):
+    """Offload static image downscales to GPU (OpenCL Lanczos-3 in VRAM, or CUDA scale_cuda for >= 20 MP)
+    when GPU compute is active; returns (im, icc) or None."""
+    if (((conf or {}).get("video") or {}).get("encoder", "cpu") == "cpu"
+            or int(getattr(src_im, "n_frames", 1) or 1) != 1):
+        return None
+    mp = (src_im.width * src_im.height) / 1e6
+    if mp >= 20.0 and src_im.getexif().get(0x0112, 1) == 1:
+        import gpu as _gpu
+        gpu_im = _gpu.gpu_scale_image(src, tw, th, conf)
+        if gpu_im is not None:
+            im, icc = _normalize(gpu_im)
+            return im, (src_im.info.get("icc_profile") or icc)
+    try:
+        import gpu_compute
+        if gpu_compute.available():
+            im, icc = _normalize(_decode(src_im))
+            rsz = gpu_compute.gpu_resize_image(im, tw, th)
+            if rsz is not None:
+                return rsz, icc
+    except Exception:
+        pass
+    return None
+
+
 def auto_spec(want, width, conf):
     """The cache spec of an automatic variant - the one place media.py, worker.py and prewarm jobs agree on it:
     format + output width (None = source size) + profile_token()."""
+    if want == "avif" and _gpu_prefers_webp(conf):
+        want = "webp"
     return "auto:%s:w=%s:%s:v2" % (want, int(width) if width else "full", profile_token(conf))
 
 
@@ -162,17 +209,40 @@ if Image is not None:
     warnings.filterwarnings("ignore", category=Image.DecompressionBombWarning)
 
 
-def mp_limit(conf, sync=True, mem_avail_mb=None):
+def mp_need_mb(mp, fmt="avif"):
+    """Peak memory (MB) a decode + encode of `mp` megapixels into `fmt` needs, MEM_RESERVE_MB included."""
+    return float(mp) * MB_PER_MP_BY_FMT.get(fmt, MB_PER_MP) + MEM_RESERVE_MB
+
+
+def total_ram_mb():
+    """Physical memory of the machine in MB, or None when it cannot be read."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class _MS(ctypes.Structure):
+                _fields_ = [("len", ctypes.c_uint32), ("load", ctypes.c_uint32)] + \
+                           [(n, ctypes.c_uint64) for n in ("total", "avail", "tpf", "apf", "tv", "av", "aev")]
+            m = _MS()
+            m.len = ctypes.sizeof(_MS)
+            return m.total / 1048576.0 if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)) else None
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 1048576.0
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def mp_limit(conf, sync=True, mem_avail_mb=None, fmt="avif"):
     """Megapixel ceiling: max_mp on the hot path; bg_max_mp in the worker unless free RAM is below 3 GB - and never
-    more than the available RAM can hold (measured 2026-10-03: ~41-45 MB peak working set per megapixel for an AVIF
-    encode, e.g. 1.6 GB for a 39 MP PNG), keeping MEM_RESERVE_MB for everything else on the VM."""
+    more than the available RAM can hold for an encode into `fmt` (MB_PER_MP_BY_FMT: ~45 MB per megapixel for
+    AVIF, ~20 for WebP), keeping MEM_RESERVE_MB for everything else on the machine."""
     ic = image_conf(conf)
     if sync or (mem_avail_mb is not None and mem_avail_mb < LOW_MEM_MB):
         limit = float(ic["max_mp"])
     else:
         limit = float(max(ic["max_mp"], ic["bg_max_mp"]))
     if mem_avail_mb is not None:
-        limit = min(limit, max(MIN_MEM_MP, (float(mem_avail_mb) - MEM_RESERVE_MB) / MB_PER_MP))
+        per = MB_PER_MP_BY_FMT.get(fmt, MB_PER_MP)
+        limit = min(limit, max(MIN_MEM_MP, (float(mem_avail_mb) - MEM_RESERVE_MB) / per))
     return limit
 
 
@@ -324,6 +394,8 @@ def choose(info, want, conf, width=None):
     want = (want or "avif").lower()
     if want not in ("avif", "webp"):
         raise ValueError("want must be avif or webp")
+    if want == "avif" and _gpu_prefers_webp(conf):
+        want = "webp"
     if info.get("too_large") or not info.get("w") or not info.get("h"):
         return Plan("orig", reason="too_large")
     fmt, w, h = (info.get("format") or "").upper(), int(info["w"]), int(info["h"])
@@ -582,10 +654,20 @@ def alpha_cq(alpha_quality):
     return int(round((100 - q) * 63 / 100))
 
 
-def _avif(im, icc, quality, speed, threads, subsampling=None, alpha_quality=None):
+def _img_meta(src_im, fmt, meta_policy, stamp):
+    if meta_policy is None and not stamp:
+        return b"", b"", None, b""
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if root not in sys.path:
+        sys.path.append(root)
+    import file_metadata
+    return file_metadata.build_image_metadata(src_im, fmt, meta_policy, stamp, transposed=True)
+
+
+def _avif(im, icc, quality, speed, threads, subsampling=None, alpha_quality=None, exif=b"", xmp=b""):
     out, prof = _for_output(im, icc, "avif")
     opts = {"quality": int(quality), "speed": int(speed), "max_threads": int(threads), "icc_profile": prof,
-            "exif": b"", "xmp": b""}
+            "exif": exif or b"", "xmp": xmp or b""}
     if subsampling:
         opts["subsampling"] = "4:0:0" if out.mode == "L" else subsampling
     if alpha_quality is not None and out.mode == "RGBA":   # separate alpha plane quality (measured: a:cq-level)
@@ -607,10 +689,10 @@ def _resize_to(im, size):
         raise EncodeError("%s: %s" % (e.__class__.__name__, e)) from e
 
 
-def _webp(im, icc, quality, method, lossless=False, alpha_quality=100):
+def _webp(im, icc, quality, method, lossless=False, alpha_quality=100, exif=b"", xmp=b""):
     out, prof = _for_output(im, icc, "webp")
     return _save(out, "WEBP", quality=int(quality), method=int(method), lossless=bool(lossless),
-                 alpha_quality=int(alpha_quality), icc_profile=prof or "", exif=b"", xmp=b"")
+                 alpha_quality=int(alpha_quality), icc_profile=prof or "", exif=exif or b"", xmp=xmp or b"")
 
 
 def _open(src, limit_mp):
@@ -640,10 +722,11 @@ def _decode(im):
 
 # ---------------------------------------------------------------------------------------------------- encoders
 
-def _encode_animated(im, plan, ic, sync, timing):
+def _encode_animated(im, plan, ic, sync, timing, meta_policy=None, stamp=None):
     """Animated GIF/APNG -> animated WebP, streaming frames through the encoder (never all frames in RAM)."""
     try:
         im.seek(0)
+        exif_b, xmp_b, _, _ = _img_meta(im, "WEBP", meta_policy, stamp)
         loop = int(im.info.get("loop", 1))   # no NETSCAPE/acTL loop -> the GIF played once
         durations = []
         for i in range(im.n_frames):
@@ -674,14 +757,15 @@ def _encode_animated(im, plan, ic, sync, timing):
     data = _save(src, "WEBP", save_all=True, duration=durations, loop=loop, minimize_size=True, lossless=False,
                  quality=int(plan.opts.get("quality", ic["webp_quality"])), method=method,
                  alpha_quality=int(plan.opts.get("alpha_quality", 100)), background=(0, 0, 0, 0),
-                 icc_profile=prof, exif=b"", xmp=b"", **extra)
+                 icc_profile=prof, exif=exif_b, xmp=xmp_b, **extra)
     secs = round(time.perf_counter() - t, 4)
     timing["candidates"].append({"fmt": "webp", "kind": "animated", "bytes": len(data), "secs": secs,
                                  "key": "webp_anim", "speed": method, "mp": src.width * src.height / 1e6 * len(durations)})
     return data, "webp"
 
 
-def encode_auto(src, info, plan, conf, sync=True, model=None, mem_avail_mb=None, speed=None):
+def encode_auto(src, info, plan, conf, sync=True, model=None, mem_avail_mb=None, speed=None,
+                meta_policy=None, stamp=None):
     """Encode `src` (path or file object) as planned. Returns (data, fmt) - fmt may be "webp" for an AVIF plan
     when the lossless WebP candidate was smaller. `model` (a CostModel) is fed with pure encode seconds.
     speed overrides the AVIF speed of this path (speed_sync / speed_bg).
@@ -691,12 +775,17 @@ def encode_auto(src, info, plan, conf, sync=True, model=None, mem_avail_mb=None,
         raise ValueError("plan %r has nothing to encode" % (plan.fmt,))
     ic = image_conf(conf)
     _bomb_guard(ic)
-    limit = mp_limit(ic, sync, mem_avail_mb)
+    limit = mp_limit(ic, sync, mem_avail_mb, plan.fmt)
     if info and (info.get("mp") or 0) > limit:
-        raise TooLarge(info["mp"], limit)
+        raise TooLarge(info["mp"], limit, plan.fmt)
     timing = {"_t0": time.perf_counter(), "decode_s": 0.0, "candidates": [], "sync": sync}
     _tls.timing = None
-    src_im = _open(src, limit)
+    try:
+        src_im = _open(src, limit)
+    except TooLarge as e:     # the real header against the same (memory-bound) limit
+        if e.fmt is None and e.mp != float("inf"):
+            e.fmt = plan.fmt
+        raise
     try:
         if plan.animated and getattr(src_im, "n_frames", 1) > 1:
             n = src_im.n_frames
@@ -705,31 +794,52 @@ def encode_auto(src, info, plan, conf, sync=True, model=None, mem_avail_mb=None,
             out_w, out_h = plan.opts.get("resize") or src_im.size
             if out_w * out_h / 1e6 * n > float(ic["max_anim_mp"]):   # the real header, not the caller's info
                 raise TooLarge(out_w * out_h / 1e6 * n, float(ic["max_anim_mp"]))
-            data, fmt = _encode_animated(src_im, plan, ic, sync, timing)
+            data, fmt = _encode_animated(src_im, plan, ic, sync, timing, meta_policy=meta_policy, stamp=stamp)
         else:
             was_palette = src_im.mode in ("P", "1")
-            im, icc = _normalize(_decode(src_im))
-            if plan.opts.get("resize"):
-                im = _resize_to(im, plan.opts["resize"])
+            has_meta = meta_policy is not None or bool(stamp)
+            meta_avif = _img_meta(src_im, "AVIF", meta_policy, stamp) if (has_meta and plan.fmt == "avif") else (b"", b"", None, b"")
+            meta_webp = _img_meta(src_im, "WEBP", meta_policy, stamp) if (has_meta and (plan.fmt == "webp" or plan.opts.get("lossless_candidate"))) else (b"", b"", None, b"")
+            rsz = plan.opts.get("resize")
+            got = _try_gpu_scale(src, src_im, rsz[0], rsz[1], conf) if rsz else None
+            if got is not None:
+                im, icc = got
+            else:
+                im, icc = _normalize(_decode(src_im))
+                if rsz:
+                    im = _resize_to(im, rsz)
             timing["decode_s"] = round(time.perf_counter() - timing["_t0"], 4)
             mp = im.width * im.height / 1e6
             cands = []
             t = time.perf_counter()
             if plan.fmt == "avif":
                 speed = int(speed) if speed is not None else speed_for("avif", ic, sync)
-                data = _avif(im, icc, plan.opts.get("quality", ic["avif_quality_lossless"]), speed, ic["threads"],
-                             plan.opts.get("subsampling", "4:2:0"), ic.get("avif_alpha_quality"))
+                q_avif = plan.opts.get("quality", ic["avif_quality_lossless"])
+                data = None
+                if (((conf or {}).get("video") or {}).get("encoder", "cpu") != "cpu"
+                        and not meta_avif[0] and not meta_avif[1] and not icc
+                        and plan.opts.get("subsampling", "4:2:0") != "4:4:4"):
+                    out_im, out_prof = _for_output(im, icc, "avif")
+                    if not out_prof and out_im.mode == "RGB":
+                        import gpu as _gpu
+                        data = _gpu.gpu_encode_avif(out_im, q_avif, conf)
+                if data is None:
+                    data = _avif(im, icc, q_avif, speed, ic["threads"],
+                                 plan.opts.get("subsampling", "4:2:0"), ic.get("avif_alpha_quality"),
+                                 exif=meta_avif[0], xmp=meta_avif[1])
                 cands.append({"fmt": "avif", "kind": "lossy", "key": "avif", "speed": speed, "data": data})
             else:
                 speed = speed_for("webp", ic, sync)
                 data = _webp(im, icc, plan.opts.get("quality", ic["webp_quality"]), speed,
-                             alpha_quality=plan.opts.get("alpha_quality", 100))
+                             alpha_quality=plan.opts.get("alpha_quality", 100),
+                             exif=meta_webp[0], xmp=meta_webp[1])
                 cands.append({"fmt": "webp", "kind": "lossy", "key": "webp", "speed": speed, "data": data})
             cands[-1]["secs"] = round(time.perf_counter() - t, 4)
             if plan.opts.get("lossless_candidate") and _fits("webp", *im.size) and (was_palette or palette_like(im)):
                 t = time.perf_counter()
                 method = speed_for("webp", ic, sync)
-                data = _webp(im, icc, 75 if sync else 90, method, lossless=True)  # quality = effort when lossless
+                data = _webp(im, icc, 75 if sync else 90, method, lossless=True,
+                             exif=meta_webp[0], xmp=meta_webp[1])  # quality = effort when lossless
                 cands.append({"fmt": "webp", "kind": "lossless", "key": "webpll", "speed": method, "data": data,
                               "secs": round(time.perf_counter() - t, 4)})
             for c in cands:
@@ -814,7 +924,7 @@ def family_format(info):
     return {"JPEG": "jpeg", "MPO": "jpeg", "WEBP": "webp", "AVIF": "avif"}.get(fmt, "png")
 
 
-def encode_family(src, info, width, conf):
+def encode_family(src, info, width, conf, meta_policy=None, stamp=None):
     """`?w=` without a negotiated format: resize to the rung in the source's own format family. Returns (data, fmt).
     Animated sources are refused by the caller (a resized single frame would silently drop the animation)."""
     ic = image_conf(conf)
@@ -822,10 +932,10 @@ def encode_family(src, info, width, conf):
     q = {"jpeg": ic["jpeg_quality"], "webp": ic["webp_quality"], "avif": ic["avif_quality_lossy"]}.get(fm, 82)
     tw, _th = target_size(int(info["w"]), int(info["h"]), width)
     sub = dict(ic, max_dim=max(int(ic["max_dim"]), int(ic["max_width"])))
-    return encode_explicit(src, {"w": str(tw), "fm": fm, "q": str(int(q))}, sub)
+    return encode_explicit(src, {"w": str(tw), "fm": fm, "q": str(int(q))}, sub, meta_policy=meta_policy, stamp=stamp)
 
 
-def encode_explicit(src, params, conf):
+def encode_explicit(src, params, conf, meta_policy=None, stamp=None):
     """Legacy ?w=&h=&fit=&fm=&q= transform (no caching here). Returns (data, fmt) with fmt in CONTENT_TYPE."""
     _need_pil()
     p = validate_explicit(params, conf)
@@ -836,33 +946,60 @@ def encode_explicit(src, params, conf):
     src_im = _open(src, float(ic["max_mp"]))
     try:
         src_fmt = (src_im.format or "PNG").upper()
-        im, icc = _normalize(_decode(src_im))   # modes first: LANCZOS on a palette image would fall back to nearest
+        fm = p["fm"]
+        if fm == "auto":
+            fm = {"JPEG": "jpeg", "MPO": "jpeg", "WEBP": "webp", "AVIF": "avif"}.get(src_fmt, "png")
+        fm = "jpeg" if fm == "jpg" else fm
+        exif_b, xmp_b, pnginfo, comment_b = _img_meta(src_im, FORMATS.get(fm, "PNG"), meta_policy, stamp)
+        got = None
+        if p["fit"] == "inside" and (p["w"] or p["h"]):
+            import math
+            ow, oh = src_im.size
+            x, y = int(math.floor(p["w"] or ow)), int(math.floor(p["h"] or oh))
+            if x < ow or y < oh:
+                aspect = ow / float(oh)
+                round_aspect = lambda num, key: max(min(math.floor(num), math.ceil(num), key=key), 1)
+                if x / float(y) >= aspect:
+                    tw, th = round_aspect(y * aspect, lambda n: abs(aspect - n / float(y))), y
+                else:
+                    tw, th = x, round_aspect(x / aspect, lambda n: 0 if n == 0 else abs(aspect - x / float(n)))
+                got = _try_gpu_scale(src, src_im, tw, th, conf)
+        if got is not None:
+            im, icc = got
+            scaled = True
+        else:
+            scaled = False
+            im, icc = _normalize(_decode(src_im))   # modes first: LANCZOS on a palette image would fall back to nearest
     finally:
         src_im.close()
     decode_s = time.perf_counter() - t0
-    fm = p["fm"]
-    if fm == "auto":
-        fm = {"JPEG": "jpeg", "MPO": "jpeg", "WEBP": "webp", "AVIF": "avif"}.get(src_fmt, "png")
-    fm = "jpeg" if fm == "jpg" else fm
     t = time.perf_counter()
-    try:
-        im = _resize(im, p["w"], p["h"], p["fit"], fm)
-    except Exception as e:
-        raise EncodeError("%s: %s" % (e.__class__.__name__, e)) from e
+    if not scaled:
+        try:
+            im = _resize(im, p["w"], p["h"], p["fit"], fm)
+        except Exception as e:
+            raise EncodeError("%s: %s" % (e.__class__.__name__, e)) from e
     q = p["q"]
     if fm == "avif":
-        data = _avif(im, icc, q, ic["speed_sync"], ic["threads"])
+        data = _avif(im, icc, q, ic["speed_sync"], ic["threads"], exif=exif_b, xmp=xmp_b)
     elif fm == "webp":
-        data = _webp(im, icc, q, 4)
+        data = _webp(im, icc, q, 4, exif=exif_b, xmp=xmp_b)
     elif fm == "jpeg":
         out, prof = _for_output(im, icc, "jpeg")
-        opts = {"quality": q, "optimize": True, "progressive": True, "exif": b"", "comment": b""}
+        opts = {"quality": q, "optimize": True, "progressive": True, "exif": exif_b or b"", "comment": comment_b or b""}
+        if xmp_b:
+            opts["xmp"] = xmp_b
         if prof:
             opts["icc_profile"] = prof
         data = _save(out, "JPEG", **opts)
     else:
         out, prof = _for_output(im, icc, "png")
-        data = _save(out, "PNG", optimize=True, icc_profile=prof)
+        png_opts = {"optimize": True, "icc_profile": prof}
+        if exif_b:
+            png_opts["exif"] = exif_b
+        if pnginfo is not None:
+            png_opts["pnginfo"] = pnginfo
+        data = _save(out, "PNG", **png_opts)
     _tls.timing = {"decode_s": round(decode_s, 4), "encode_s": round(time.perf_counter() - t, 4),
                    "total_s": round(time.perf_counter() - t0, 4), "candidates": [], "sync": True}
     return data, fm

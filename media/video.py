@@ -9,8 +9,8 @@ Why it looks like this (media/DESIGN.md 7.6):
   * Inputs are untrusted uploads. A file named .mp4 can really be an HLS/concat playlist that makes ffmpeg read
     other local files or URLs into the output, so inputs are opened as `file:<path>` with
     -protocol_whitelist file and -format_whitelist limited to the real video demuxers we transcode.
-  * Output is WebM or MP4 (video.format): the picture is kept (resolution, fps, all audio tracks), only
-    metadata goes (-map_metadata -1 drops titles, GPS "location" atoms, encoder tags).
+  * Output is WebM or MP4 (video.format). High-bitrate sources get a bounded playback rendition.
+    Other encodes keep resolution and frame rate. All audio tracks are kept and metadata is filtered.
   * The encode writes to <dst>.part and is renamed only when ffmpeg succeeded, so a crash or kill never leaves
     a truncated file that looks like a finished variant.
   * While GPU compute is on (video.encoder not "cpu", video.gpu_decode) the source is decoded on the GPU as well:
@@ -22,6 +22,7 @@ import json
 import hashlib
 import math
 import os
+import sys
 import threading
 import time
 
@@ -40,12 +41,16 @@ SW_ENCODER = {"av1": "libsvtav1", "vp9": "libvpx-vp9"}
 FORMATS = ("webm", "mp4")
 CONTENT_TYPE = "video/webm"
 SOURCE_EXT = {"mp4", "m4v", "mov", "mkv", "avi", "wmv", "flv"}
-# sources already in a codec at least as efficient as the output: re-encoding would only lose quality
+# Avoid a second lossy encode of efficient sources that already fit the playback bitrate budget.
 SKIP_CODECS = {"webm": {"av1", "vp9"}, "mp4": {"av1", "vp9", "hevc"}}
+PLAYBACK_SOURCE_BPS = 12_000_000
+PLAYBACK_MAX_KBPS = 8_000
+PLAYBACK_TARGET_KBPS = 6_000
+PLAYBACK_FPS = 60
 H264_PRESETS = ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow")
 NVENC_PRESETS = gpu.PRESETS   # shared by every hardware backend (gpu.QSV_PRESET / AMF_QUALITY map them)
 ENCODERS = ("cpu", "auto") + gpu.BACKENDS
-HW_CODECS = gpu.CODECS
+HW_CODECS = gpu.ALL_HW_CODECS
 ENCODER_NAME = dict(gpu.ENCODER)
 # Demuxers ffmpeg may use on an input (av_match_list: "mov" matches "mov,mp4,m4a,3gp,3g2,mj2" etc.).
 DEMUXERS = "mov,matroska,avi,asf,flv"
@@ -82,9 +87,9 @@ def spec(fmt, conf):
     relevant = {k: v for k, v in vc.items() if k not in ("enabled", "cpu_pct", "threads", "max_seconds", "max_bytes",
                                                           "timeout_factor", "mem_mb", "gpu", "gpu_jobs", "gpu_decode")}
     baseline = {k: v for k, v in VIDEO_DEFAULTS.items() if k in relevant}
-    version = "v1" if relevant == baseline else hashlib.sha256(
+    config_hash = "" if relevant == baseline else ":" + hashlib.sha256(
         json.dumps(relevant, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:12]
-    return "auto:%s:%s" % (fmt, version)
+    return "auto:%s:v2%s" % (fmt, config_hash)
 
 
 def _which(name, conf):
@@ -176,7 +181,15 @@ def hardware(conf, fresh=False):
 
 def hardware_status(conf):
     """Dashboard view of the GPUs: devices, which ffmpeg drives them, what is selected / benched."""
-    return gpu.summary(hardware(conf), video_conf(conf))
+    st = gpu.summary(hardware(conf), video_conf(conf))
+    st["effective_format"] = effective_format(conf)
+    st["prefer_webp_images"] = prefer_webp_images(conf)
+    try:
+        import gpu_compute
+        st["gpu_compute"] = gpu_compute.status()
+    except Exception:
+        st["gpu_compute"] = {"available": False}
+    return st
 
 
 def bench(device_id, error=""):
@@ -246,6 +259,31 @@ def available(conf, fmt=None):
                              "no %s encoder" % ENCODER_NAME[engine]) if engine in gpu.BACKENDS else
                             "no libx264 encoder") if not out["codec"] else "no aac encoder"
         return out
+    engine = vc.get("encoder", "cpu")
+    engine = engine if engine in ENCODERS else "cpu"
+    disc = None
+    if engine != "cpu":
+        disc = hardware(conf)
+        sel = gpu.select(disc, vc)
+        want_fam = vc.get("codec", "av1")
+        hw_devs, hw_codec = [], None
+        if want_fam == "vp9" and any(d.get("vp9_ok") for d in sel):
+            hw_devs = [d for d in sel if d.get("vp9_ok")]
+            hw_codec = gpu.ENCODER_VP9[hw_devs[0]["backend"]]
+        elif any(d.get("av1_ok") for d in sel):
+            hw_devs = [d for d in sel if d.get("av1_ok")]
+            hw_codec = gpu.ENCODER_AV1[hw_devs[0]["backend"]]
+        elif want_fam != "vp9" and any(d.get("vp9_ok") for d in sel):
+            hw_devs = [d for d in sel if d.get("vp9_ok")]
+            hw_codec = gpu.ENCODER_VP9[hw_devs[0]["backend"]]
+        if hw_codec and hw_devs:
+            cuda = any(d["backend"] == "nvenc" for d in hw_devs)
+            out.update(codec=hw_codec, devices=hw_devs, hw_ffmpeg=disc["ffmpeg"],
+                       zero_copy=cuda and "scale_cuda" in _filters(disc["ffmpeg"]),
+                       ok=bool(hw_codec and out["opus"]))
+            if not out["ok"]:
+                out["error"] = "no libopus encoder"
+            return out
     if vc["codec"] == "vp9":
         out["codec"] = "vp9" if out["vp9"] else ("av1" if out["av1"] else None)
     else:
@@ -253,10 +291,10 @@ def available(conf, fmt=None):
     out["ok"] = bool(out["codec"] and out["opus"])
     if not out["ok"]:
         out["error"] = "no AV1/VP9 encoder" if not out["codec"] else "no libopus encoder"
-    elif vc.get("encoder") == "auto" and vc.get("gpu_decode", True):
-        # WebM is encoded on the CPU, but a GPU can still decode the source; the build that drives the GPU must
-        # also have the software encoders, or the job keeps the default build and decodes on the CPU
-        disc = hardware(conf)
+    elif engine != "cpu" and vc.get("gpu_decode", True):
+        # WebM falls back to CPU encode when the card lacks HW AV1/VP9, but a GPU still decodes the source when
+        # GPU compute is active and that build also has the software encoders.
+        disc = disc or hardware(conf)
         dec = [d for d in gpu.select(disc, vc) if gpu.hwaccel(d)]
         try:
             need = {SW_ENCODER[out["codec"]], "libopus"}
@@ -266,6 +304,44 @@ def available(conf, fmt=None):
         if fits:
             out.update(decode_devices=dec, decode_ffmpeg=disc["ffmpeg"])
     return out
+
+
+def effective_format(conf):
+    """Configured video format, preferring MP4 (hardware H.264) over CPU WebM when GPU compute is active and a GPU
+    is present without hardware AV1/VP9 encoding."""
+    vc = video_conf(conf)
+    fmt = vc["format"]
+    if fmt != "webm" or vc.get("encoder", "cpu") == "cpu":
+        return fmt
+    try:
+        aw = available(conf, "webm")
+    except Exception:
+        aw = {}
+    if aw.get("ok") and aw.get("codec") in HW_CODECS:
+        return "webm"
+    try:
+        am = available(conf, "mp4")
+    except Exception:
+        am = {}
+    if am.get("ok") and am.get("codec") in HW_CODECS and am.get("devices"):
+        return "mp4"
+    return fmt
+
+
+def prefer_webp_images(conf):
+    """True when GPU compute is active and usable GPUs are present without hardware AVIF/AV1 encoding."""
+    vc = video_conf(conf)
+    if vc.get("encoder", "cpu") == "cpu":
+        return False
+    for probe_fmt in ("mp4", "webm"):
+        try:
+            av = available(conf, probe_fmt)
+        except Exception:
+            continue
+        devs = list(av.get("devices") or ())
+        if devs:
+            return not any(d.get("avif_ok") for d in devs)
+    return False
 
 
 def _rate(s):
@@ -313,7 +389,7 @@ def parse_probe(data, path):
             size = 0
     return {"path": path, "ext": os.path.splitext(path)[1].lower().lstrip("."), "container": fmt.get("format_name", ""),
             "duration": round(duration, 3), "size": size, "bit_rate": _num(fmt.get("bit_rate"), int, 0),
-            "video": video, "audio": audio}
+            "video": video, "audio": audio, "tags": dict(fmt.get("tags") or {})}
 
 
 def probe(path, conf):
@@ -334,6 +410,13 @@ def probe(path, conf):
         raise VideoError("probe_error", "bad ffprobe json: %s" % e) from e
 
 
+def needs_playback_profile(info):
+    duration = info.get("duration") or 0
+    size = info.get("size") or 0
+    bps = size * 8 / duration if size > 0 and duration > 0 else info.get("bit_rate") or 0
+    return bps > PLAYBACK_SOURCE_BPS
+
+
 def skip_reason(info, conf, fmt=None):
     """Why no variant is made (None = transcode): disabled, webm, no_video, already_av1|vp9|hevc, too_long, too_big."""
     vc = video_conf(conf)
@@ -345,7 +428,7 @@ def skip_reason(info, conf, fmt=None):
     v = info.get("video")
     if not v:
         return "no_video"
-    if v.get("codec") in SKIP_CODECS[fmt]:
+    if v.get("codec") in SKIP_CODECS[fmt] and not needs_playback_profile(info):
         return "already_" + v["codec"]
     if (info.get("duration") or 0) > vc["max_seconds"]:
         return "too_long"
@@ -354,7 +437,7 @@ def skip_reason(info, conf, fmt=None):
     return None
 
 
-def plan(info, conf, avail=None, fmt=None):
+def plan(info, conf, avail=None, fmt=None, meta_policy=None, stamp=None):
     """Transcode plan (dict) or None when the source is skipped (see skip_reason). `avail` = available(conf, fmt)."""
     vc = video_conf(conf)
     fmt = fmt if fmt in FORMATS else vc["format"]
@@ -365,32 +448,45 @@ def plan(info, conf, avail=None, fmt=None):
     codec = (avail.get("codec") or "h264") if fmt == "mp4" else avail.get("codec") or vc["codec"]
     threads = max(1, int(vc["threads"]))
     v = info["video"]
+    playback = needs_playback_profile(info)
     fps = v.get("fps") or 30.0
-    gop = max(1, int(round(min(fps, 60.0) * 10)))   # keyframe every ~10 s (<= 600 frames: bogus timebases)
+    output_fps = min(fps, PLAYBACK_FPS)
+    gop = max(1, int(round(output_fps * (2 if playback else 10))))
     dev = None
     if codec in HW_CODECS:
-        backend = next(b for b, c in gpu.ENCODER.items() if c == codec)
+        backend = gpu.backend_for_codec(codec)
         # spread jobs over every usable GPU of that backend; an avail without devices (tests, old callers) means
         # the backend's default device
         dev = (gpu.pick([d for d in avail.get("devices") or () if d.get("backend") == backend])
                or {"id": backend + ":0", "backend": backend, "index": None})
-        vargs = gpu.video_args(dev, vc)
+        fam = "av1" if codec in gpu.ENCODER_AV1.values() else "vp9" if codec in gpu.ENCODER_VP9.values() else "h264"
+        vargs = gpu.video_args_for(dev, vc, fam, target_kbps=PLAYBACK_TARGET_KBPS if playback else None)
     elif codec == "h264":   # High profile, 4:2:0 8-bit: plays on every browser, phone, TV and Discord embed
         preset = vc["preset_h264"] if vc["preset_h264"] in H264_PRESETS else "medium"
         vargs = ["-c:v", "libx264", "-preset", preset, "-crf", str(int(vc["crf_h264"])), "-profile:v", "high",
                  "-threads", str(threads)]
     elif codec == "vp9":
         vargs = ["-c:v", "libvpx-vp9", "-deadline", "good", "-cpu-used", "4", "-row-mt", "1",
-                 "-crf", str(int(vc["crf_vp9"])), "-b:v", "0", "-threads", str(threads)]
+                 "-crf", str(int(vc["crf_vp9"])), "-b:v", "%dk" % PLAYBACK_TARGET_KBPS if playback else "0",
+                 "-threads", str(threads)]
     else:
         codec = "av1"
         vargs = ["-c:v", "libsvtav1", "-preset", str(int(vc["preset_av1"])), "-crf", str(int(vc["crf_av1"])),
                  "-svtav1-params", "lp=%d" % threads]
+    if playback:
+        cap = "%dk" % PLAYBACK_MAX_KBPS
+        vargs += ["-maxrate", cap, "-bufsize", cap]
     pf = gpu.pix_fmt(dev) if dev else "yuv420p"
     zero_args = vargs + ["-g", str(gop), "-vf", ",".join(gpu.zero_copy_filters())]
     vargs = vargs + (["-pix_fmt", pf] if pf else []) + ["-g", str(gop)]
     vf = []
-    if (v.get("width") or 0) % 2 or (v.get("height") or 0) % 2:
+    if playback:
+        if fps >= PLAYBACK_FPS or not v.get("fps"):
+            vf.append("fps=%d" % PLAYBACK_FPS if v.get("fps") else "fps=30")
+        # Bound landscape and portrait frames without upscaling. FFmpeg applies display rotation first.
+        vf.append("scale=w='min(iw,if(gte(iw,ih),1920,1080))':h='min(ih,if(gte(iw,ih),1080,1920))'"
+                  ":force_original_aspect_ratio=decrease:force_divisible_by=2")
+    elif (v.get("width") or 0) % 2 or (v.get("height") or 0) % 2:
         vf.append("scale=trunc(iw/2)*2:trunc(ih/2)*2")   # 4:2:0 needs even sizes (drops at most 1 px)
     vf += gpu.filters(dev)
     if vf:
@@ -399,7 +495,7 @@ def plan(info, conf, avail=None, fmt=None):
     acodec = "aac" if fmt == "mp4" else "opus"
     if not audio:
         aargs, amode = [], None
-    elif all(a.get("codec") == acodec for a in audio):
+    elif not playback and all(a.get("codec") == acodec for a in audio):
         aargs, amode = ["-c:a", "copy"], "copy"
     elif fmt == "mp4":
         ch = max(a.get("channels") or 2 for a in audio)
@@ -412,6 +508,15 @@ def plan(info, conf, avail=None, fmt=None):
             aargs += ["-mapping_family", "1", "-af", "aformat=channel_layouts=" + OPUS_LAYOUTS]
     duration = float(info.get("duration") or 0)
     pixels = (v.get("width") or 0) * (v.get("height") or 0)
+    meta_args = None
+    if meta_policy is not None or stamp:
+        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        if root not in sys.path:
+            sys.path.append(root)
+        import file_metadata
+        meta_args = file_metadata.video_ffmpeg_metadata_args(
+            {"format": {"tags": info.get("tags") or {}}}, meta_policy, stamp, out_fmt=fmt
+        )
     return {"format": fmt, "codec": codec, "video_index": int(v.get("index") or 0), "video_args": vargs, "audio_args": aargs,
             "audio": amode, "threads": threads, "fps": fps, "gop": gop, "duration": duration,
             "src_bytes": int(info.get("size") or 0),
@@ -420,7 +525,8 @@ def plan(info, conf, avail=None, fmt=None):
             "device": dev["id"] if dev else None, "device_name": (dev or {}).get("name"),
             "input_args": gpu.input_args(dev), "ffmpeg": avail.get("hw_ffmpeg") if dev else None,
             "nv_env": bool(dev and dev.get("backend") == "nvenc"),
-            "hw_decode": _hw_decode(v, vc, dev, avail, vargs, zero_args)}
+            "hw_decode": _hw_decode(v, vc, dev, avail, vargs, None if playback else zero_args),
+            "meta_args": meta_args}
 
 
 def _hw_decode(v, vc, dev, avail, sw_args, zero_args):
@@ -435,7 +541,7 @@ def _hw_decode(v, vc, dev, avail, sw_args, zero_args):
     if not on or not gpu.hwaccel(on):
         return None
     src = "%s/%s" % (v.get("codec") or "?", v.get("pix_fmt") or "?")
-    zero = (bool(dev) and dev.get("backend") == "nvenc" and bool(avail.get("zero_copy"))
+    zero = (bool(zero_args) and bool(dev) and dev.get("backend") == "nvenc" and bool(avail.get("zero_copy"))
             and not (v.get("rotation") or 0) % 360)
     mode = "gpu" if zero else "gpu_copy"
     if not gpu.decode_ok(on["id"], src, mode):
@@ -448,15 +554,33 @@ def _hw_decode(v, vc, dev, avail, sw_args, zero_args):
 def command(ffmpeg, src, out, p, hw=None):
     """The exact ffmpeg command line for plan p (src and out are plain paths); hw = p["hw_decode"] decodes on it."""
     t = str(p["threads"])
+    meta_args = p.get("meta_args")
+    movflags = ["faststart"] if p.get("format") == "mp4" else []
+    if meta_args is None:
+        m_cli = ["-map_metadata", "-1"]
+    else:
+        m_cli = []
+        i = 0
+        while i < len(meta_args):
+            if meta_args[i] == "-movflags" and i + 1 < len(meta_args):
+                for fl in str(meta_args[i + 1]).split("+"):
+                    fl = fl.lstrip("+").strip()
+                    if fl and fl not in movflags:
+                        movflags.append(fl)
+                i += 2
+                continue
+            m_cli.append(meta_args[i])
+            i += 1
+    tail = (["-movflags", "+" + "+".join(movflags)] if movflags else []) + (["-f", "mp4"] if p.get("format") == "mp4" else ["-f", "webm"])
     return ([ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "error", "-y",
              "-threads", t, "-filter_threads", t]
             + list(p.get("input_args") or ()) + list((hw or {}).get("input_args") or ())
             + ["-protocol_whitelist", "file", "-format_whitelist", DEMUXERS, "-i", "file:" + src,
              "-map", "0:v:%d" % p["video_index"], "-map", "0:a?"]
             + list((hw or p)["video_args"]) + list(p["audio_args"])
-            + ["-map_metadata", "-1"]
+            + m_cli
             # MP4: the index goes to the front, so a player can start before the whole file has arrived
-            + (["-movflags", "+faststart", "-f", "mp4"] if p.get("format") == "mp4" else ["-f", "webm"])
+            + tail
             + ["file:" + out])
 
 

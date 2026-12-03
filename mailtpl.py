@@ -550,7 +550,7 @@ def common(extra=None):
     lt = time.localtime()
     return dict({"site": inst.get("name") or inst.get("brand") or "Corium", "brand": inst.get("brand") or "Corium",
                  "accent": acc if re.fullmatch(r"#[0-9a-fA-F]{3}|#[0-9a-fA-F]{6}", acc) else DEFAULT_ACCENT,
-                 "dashboard": str(CFG.get("dashboard_url") or "").rstrip("/"),
+                 "dashboard": core.dashboard_url(),
                  "date": time.strftime("%Y-%m-%d %H:%M", lt), "year": str(lt.tm_year)}, **(extra or {}))
 
 

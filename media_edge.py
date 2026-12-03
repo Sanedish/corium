@@ -116,7 +116,8 @@ def sync_media_rules(enable, hosts=None, img_exts=None, vid_exts=None):
         img_exts = IMG_EXTS
     vcfg = (core.CFG.get("media") or {}).get("video") or {}
     if vid_exts is None:
-        vid_exts = VID_EXTS if vcfg.get("enabled", True) else ()
+        vid_exts = (VID_EXTS if vcfg.get("enabled", True)
+                    and vcfg.get("strategy", "complete") in ("complete", "background") else ())
     want = build_rules(media_hosts() if hosts is None else hosts, img_exts, vid_exts,
                        "mp4" if vcfg.get("format") == "mp4" else "webm") if enable else []
     zone = cloudflare.zone_id()

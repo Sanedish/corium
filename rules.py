@@ -22,6 +22,7 @@ import hmac
 import ipaddress
 import json
 import os
+import posixpath
 import re
 import secrets
 import socket
@@ -35,7 +36,9 @@ import anubis
 import auth
 import core
 import files
+import file_metadata
 import gate
+import media_transcode
 from core import CFG, connect, get_meta, log, rows_of, set_meta
 
 try:  # Corium Media (media_rules.py, media/DESIGN.md): optional - while it is off or missing, render() is unchanged
@@ -100,7 +103,9 @@ PHONE_UA = r"(?i)Mobi|iPhone|iPod|Android.+Mobile|Windows Phone|BlackBerry|Opera
 # a browser opening the URL (or a frame showing it) - not an <audio> element, fetch(), crawler or download tool
 NAV_EXPR = ('{http.request.header.Sec-Fetch-Dest} in ["document", "iframe"] || ({http.request.header.Sec-Fetch-Dest} == ""'
             ' && {http.request.header.Accept}.contains("text/html"))')
-PLAYER_HEADERS = ("X-Strata-Player-Dir", "X-Strata-Player-Bg", "X-Strata-Player-Bg-Url")
+PLAYER_HEADERS = ("X-Strata-Player-Dir", "X-Strata-Player-Bg", "X-Strata-Player-Bg-Url",
+                  "X-Strata-Player-File", "X-Strata-Player-Lyrics", "X-Strata-Player-Transco",
+                  "X-Strata-Watermark")
 # set by Caddy for gallery/gallery.html: the folder's URL path, and what its listing must leave out (see listing_filter)
 GALLERY_HEADERS = ("X-Strata-Gallery-Path", "X-Strata-Gallery-Hide", "X-Strata-Gallery-Allow")
 PREVIEW_UA = "(?i)" + core.EMBED_RE.pattern  # link-preview crawlers (Discord, Slack, Telegram, X, WhatsApp...)
@@ -182,12 +187,17 @@ def active(row):
 # ---------------------------------------------------------------- reasons on error pages
 # A reason travels to the error page as the Caddy variable strata_reason: base64url JSON, so it never needs escaping
 # in the Caddyfile and no placeholder inside it is ever expanded: what (what happened), who (who is affected), eta (UTC).
-# The page reads it from the Server-Timing header of its own response (SERVER_TIMING), next to the version and the
-# Cloudflare Ray ID. Error pages are never Caddy templates: they are files on a drive, and a template there would give
-# anyone who can write to that folder Caddy's file and environment functions.
+# The page reads it from the Server-Timing header of its own response (server_timing()), next to the version, the
+# Cloudflare Ray ID and the watermark switch. Error pages are never Caddy templates: they are files on a drive, and a
+# template there would give anyone who can write to that folder Caddy's file and environment functions.
 REASON_VAR = "strata_reason"
-SERVER_TIMING = 'corium;desc="%s", reason;desc="{http.vars.%s}", ray;desc="{http.request.header.Cf-Ray}"' % (
-    core.VERSION, REASON_VAR)
+
+
+def server_timing():
+    """The Server-Timing header every error page gets (static/errors/*.html read it in the browser)."""
+    wm = 1 if (CFG.get("instance") or {}).get("watermark", True) else 0
+    return ('corium;desc="%s", reason;desc="{http.vars.%s}", ray;desc="{http.request.header.Cf-Ray}", '
+            'watermark;desc="%d"' % (core.VERSION, REASON_VAR, wm))
 
 
 def clean_text(v, limit):
@@ -624,11 +634,9 @@ def site_default():
     return {
         "listen": CFG["instance"].get("cdn_listen") or ":8080", "log_file": CFG["access_log"], "roll_size": "50MiB",
         "roll_keep": 10, "roll_keep_for": "720h", "encode": ["gzip", "zstd"], "nosniff": True, "hide_server": True,
-        # the default pages (static/errors, installed by Settings > Error pages > Edit), then the pre-0.5 single pages
-        "error_mount": 1, "error_page": "/_errors/not-found/index.html /404/404.html",
-        "error_page_403": "/_errors/forbidden/index.html /404/403.html", "error_page_502": "",
+        "error_mount": 1, "error_page": "/404/404.html", "error_page_403": "/404/403.html", "error_page_502": "",
         "error_page_500": "", "error_page_503": "", "error_page_504": "", "error_page_maintenance": "",
-        "error_assets": "/_errors",
+        "error_assets": "",
         "unknown_host": "404 - Unknown host",
         "quiet": [{"host": sh, "paths": ["/api/live", "/api/stats"]}] if sh else [],
         "link_prefix": "/l/",
@@ -675,41 +683,6 @@ def seed(db):
     set_meta(db, "cache_policy_v2", {"ts": t, "mounts": 0})
     core.mounts(refresh=True)
     return True
-
-
-def ensure_stats_mount(db):
-    """A stats.<zone> host added after the first run (setup.py, or strata.json by hand) gets the "Public statistics"
-    drive seed() would have made, and the quiet-log entry for the page's polling. Once per hostname: a drive the
-    owner deletes or changes later stays that way. Returns True when it created the drive."""
-    sh = stats_host()
-    if not sh or get_meta(db, "stats_mount") == sh:
-        return False
-
-    def hosts(v):
-        try:
-            h = json.loads(v or "[]")
-        except ValueError:
-            h = v
-        return h if isinstance(h, list) else [h]
-    have = any(sh in hosts(r[0]) for r in db.execute("SELECT hosts FROM mount"))
-    if not have:
-        tele = "127.0.0.1:8082"
-        try:
-            with open(os.path.join(core.HOME, "telemetry", "telemetry.json"), encoding="utf-8-sig") as f:
-                tele = json.load(f).get("listen") or tele
-        except (OSError, ValueError, AttributeError):
-            pass
-        t = now()
-        db.execute("INSERT INTO mount(name,kind,path,prefix,hosts,cache,edge_cache,precompress,browse,transforms,"
-                   "enabled,sort,note,created,updated) VALUES('Public statistics','proxy',?,'/',?,'','',0,0,0,1,20,"
-                   "'Corium Telemetry',?,?)", [tele, json.dumps([sh]), t, t])
-    s = get_meta(db, "site")
-    if s and not any((q or {}).get("host") == sh for q in s.get("quiet") or []):
-        s["quiet"] = list(s.get("quiet") or []) + [{"host": sh, "paths": ["/api/live", "/api/stats"]}]
-        set_meta(db, "site", s)
-    set_meta(db, "stats_mount", sh)
-    core.mounts(refresh=True)
-    return not have
 
 
 def upgrade_cache_policy(db):
@@ -1147,6 +1120,10 @@ def render_galleries(o, rules, mounts):
                 o.add(5, "request_header %s %s" % (h, bq_text(v)) if v else "request_header -%s" % h)
             if pre:
                 o.add(5, "uri strip_prefix %s" % bq(pre))
+            if (CFG.get("instance") or {}).get("watermark", True):
+                o.add(5, "request_header X-Strata-Watermark 1")
+            else:
+                o.add(5, "request_header -X-Strata-Watermark")
             o.add(5, "root * %s" % bq(m["path"]))
             o.add(5, "header Cache-Control %s" % bq(GALLERY_CACHE))
             o.add(5, "header -%s" % EDGE_HEADER)
@@ -1171,7 +1148,9 @@ def player_bg(r, m):
 def render_players(o, rules, mounts):
     """Step 3c: `player` rules answer a browser *opening* an existing audio file (bare URL, no query) with the
     player page (player/player.html through `templates`); the page plays `?raw=1`. Phones, <audio> elements,
-    fetch(), crawlers, ?dl=1 and every other query fall through to the normal steps and get the file. The bare URL
+    fetch(), crawlers, ?dl=1 and every other query fall through to the normal steps and get the file. ?transco= and
+    ?f=<format> alone are player addresses too (the player keeps them in the address bar; opening one used to give
+    a desktop browser the transcoded file itself, without the player or its cover). The bare URL
     is never cached by Cloudflare (it answers differently per client); `?raw=1` keeps the drive's edge TTL and is
     covered by the prefix purges, like every other query variant."""
     pls = [r for r in rules if r["action"] == "player"]
@@ -1185,7 +1164,7 @@ def render_players(o, rules, mounts):
             n = o.name("pl%d" % r["id"])
             conds = [host_cond(m["hosts"])] + path_conds(r["patterns"], o, "pl") + [
                 "path_regexp %s %s" % (o.name("plx"), bq(r"(?i)\.(%s)$" % AUDIO_EXT)),
-                'expression `{http.request.uri.query} == ""`']
+                'expression `{http.request.uri.query} == "" || {http.request.uri.query}.matches("^(transco|f)=[^&]*$")`']
             if pre:  # the drive's own URL space, and its drive-relative path as {re.<n>.1}
                 conds.append("vars_regexp %s {path} %s" % (n, bq("(?i)^%s(/.*)?$" % re2_literal(pre))))
             o.add(2, "# %s" % re.sub(r"[\r\n]", " ", r["name"]))
@@ -1209,6 +1188,24 @@ def render_players(o, rules, mounts):
                 o.add(5, "uri strip_prefix %s" % bq(pre))
             # set by Caddy only: player.html lists these folders, so a client must never choose them
             o.add(5, "request_header %s {http.request.uri.path.dir}" % PLAYER_HEADERS[0])
+            o.add(5, "request_header %s {http.request.uri.path.file}" % PLAYER_HEADERS[3])
+            if (CFG.get("audio_player") or {}).get("auto_lyrics"):
+                o.add(5, "request_header %s 1" % PLAYER_HEADERS[4])
+            else:
+                o.add(5, "request_header -%s" % PLAYER_HEADERS[4])
+            tc_cfg = (CFG.get("media") or {}).get("transcoding") or media_transcode.DEFAULTS
+            tc_json = json.dumps({
+                "mode": tc_cfg.get("mode", "off"),
+                "audio_sources": tc_cfg.get("audio_sources", "all"),
+                "audio_target": tc_cfg.get("audio_target", "mp3"),
+                "audio_kbps": tc_cfg.get("audio_kbps", 256),
+                "audio_rules": tc_cfg.get("audio_rules") or [],
+            }, separators=(",", ":"))
+            o.add(5, "request_header %s %s" % (PLAYER_HEADERS[5], bq(tc_json)))
+            if (CFG.get("instance") or {}).get("watermark", True):
+                o.add(5, "request_header %s 1" % PLAYER_HEADERS[6])
+            else:
+                o.add(5, "request_header -%s" % PLAYER_HEADERS[6])
             bg = player_bg(r, m)
             if bg:
                 o.add(5, "request_header %s %s" % (PLAYER_HEADERS[1], bq(bg[0])))
@@ -1310,6 +1307,29 @@ def render_previews(o, mounts, rules):
                                                     "not path_regexp %s %s" % (o.name("pvn"), bq(PREVIEW_NATIVE_RX))]
             o.matcher(2, n, conds + (crawler if page else ["query card=1"]))
             preview_proxy(o, n, m, page, False, rules)
+
+
+def render_lyrics(o, mounts, rules):
+    """Step 4c: audio player lyrics (?lyrics=1 -> Transform). Only queries public services when
+    audio_player.auto_lyrics is enabled in Settings > Audio Player (off by default)."""
+    if not mounts or not any(r["action"] == "player" for r in rules):
+        return
+    o.add(2, "# audio player lyrics (?lyrics=1 -> Transform)")
+    for m in mounts:
+        pc = ([] if m["prefix"] == "/" else ["path " + bq(m["prefix"] + "/*")]) + stack_cond(m)
+        n = o.name("lyr%d" % m["id"])
+        conds = [host_cond(m["hosts"])] + pc + [
+            "path_regexp %s %s" % (n, bq(r"(?i)\.(%s)$" % AUDIO_EXT)),
+            "query lyrics=1",
+        ]
+        o.matcher(2, n, conds)
+        o.add(2, "reverse_proxy @%s %s {" % (n, CFG["transform_listen"]))
+        o.add(3, "header_up X-Strata-Mount %d" % m["id"])
+        o.add(3, "@%s_missing status 404" % n)
+        o.add(3, "handle_response @%s_missing {" % n)
+        o.add(4, "error 404")
+        o.add(3, "}")
+        o.add(2, "}")
 
 
 def challenge_pairs(rules, mounts):
@@ -1419,12 +1439,22 @@ def render(db):
     o.add(2, "}")
     o.add(2, "format json")
     o.add(1, "}")
+    def response_timing(depth):
+        # Evaluate the placeholder when Caddy commits the final headers, before streaming the body.
+        o.add(depth, "header {")
+        o.add(depth + 1, '+Server-Timing "%s;dur={http.request.duration_ms}"' % core.TTFB_METRIC)
+        o.add(depth + 1, "defer")
+        o.add(depth, "}")
+
+    response_timing(1)
     for q in S.get("quiet") or []:
         n = o.name("quiet")
         o.matcher(1, n, [host_cond([q["host"]]), "path " + " ".join(bq(p) for p in q["paths"])])
         o.add(1, "log_skip @%s" % n)
     if S.get("encode"):
-        o.add(1, "encode " + " ".join(e for e in S["encode"] if e in ("gzip", "zstd")))
+        enc = o.name("encode")
+        o.matcher(1, enc, ["not expression `{http.request.uri.query}.matches(\"(^|&)nocompress(=[^&]*)?(&|$)\")`"])
+        o.add(1, "encode @%s %s" % (enc, " ".join(e for e in S["encode"] if e in ("gzip", "zstd"))))
     if S.get("nosniff") or S.get("hide_server"):
         o.add(1, "header {")
         if S.get("nosniff"):
@@ -1487,6 +1517,13 @@ def render(db):
             scope = m["hosts"]
         mine = [a for a in allows if not a["mount"] or a["mount"] == r["mount"]]
         base = ([host_cond(scope)] if scope else []) + path_conds(r["patterns"], o) + exception_conds(mine, o)
+        if (r["action"] == "deny" and media_rules and media_rules.enabled()
+                and (CFG["media"].get("file_policy") or {}).get("enabled")
+                and (CFG["media"].get("file_policy") or {}).get("deny_aliases", True)):
+            base.append('not expression `{path}.contains("\\\\") || {path}.contains(":") || {path}.matches("[ .](/|$)")`')
+        if (r["action"] == "cache" and media_rules and media_rules.enabled()
+                and media_rules.video_strategy() in ("segmented", "auto")):
+            base.append("not expression " + bq(media_rules.VIDEO_STREAM_EXPR))
         n = o.name("r%d" % r["id"])
         o.add(2, "# %s" % re.sub(r"[\r\n]", " ", r["name"]))
         o.matcher(2, n, base)
@@ -1606,35 +1643,31 @@ def render(db):
     for m in fmounts:
         pc = ([] if m["prefix"] == "/" else ["path " + bq(m["prefix"] + "/*")]) + stack_cond(m)
         n = o.name("dl%d" % m["id"])
-        o.matcher(2, n, [host_cond(m["hosts"])] + pc + ["query dl=1"])
+        o.matcher(2, n, [host_cond(m["hosts"])] + pc + ['expression `{query.dl} == "1" && {query.f} == ""`'])
         o.add(2, "header @%s >Content-Disposition `attachment; filename=\"{http.request.uri.path.file}\"`" % n)
         if not m["transforms"]:
             continue
-        up = ["header_up X-Strata-Mount %d" % m["id"], "header_up X-Strata-Cache %s" % bq(m["cache"])]
-        if m.get("edge_cache"):
-            up.append("header_up X-Strata-Edge-Cache %s" % bq(m["edge_cache"]))
-
-        def transform_proxy(n):
-            o.add(2, "reverse_proxy @%s %s {" % (n, CFG["transform_listen"]))
-            for u in up:
-                o.add(3, u)
-            # Transform's 404 becomes a real error, so a binned / deleted file's ?w= or ?ver= gets the 403 / 404 page
-            o.add(3, "@%s_missing status 404" % n)
-            o.add(3, "handle_response @%s_missing {" % n)
-            o.add(4, "error 404")
-            o.add(3, "}")
-            o.add(2, "}")
+        up = transform_headers(m)
         if not media("media_routes", o, m, up, db):  # Corium Media takes ?_v= ?w= ... (not ?ver=) when it is on
             n = o.name("tf%d" % m["id"])
+            auto_img = bool(((CFG.get("media") or {}).get("image") or {}).get("auto_compress", True))
+            tf_expr = (
+                '!{http.request.uri.query}.matches("(^|&)nocompress(=[^&]*)?(&|$)") && {query.ver} == ""'
+                if auto_img else
+                '{query.w} != "" || {query.h} != "" || {query.fm} != "" || {query.q} != "" || {query.fit} != "" || {query.f} != ""'
+            )
             o.matcher(2, n, [host_cond(m["hosts"])] + pc + [
                 "path_regexp %s %s" % (n, bq(IMAGE_RX)),
-                "expression `{query.w} != \"\" || {query.h} != \"\" || {query.fm} != \"\" || {query.q} != \"\" || {query.fit} != \"\"`"])
-            transform_proxy(n)
+                "expression `%s`" % tf_expr])
+            render_transform_proxy(o, n, up)
         n = o.name("ver%d" % m["id"])
         o.matcher(2, n, [host_cond(m["hosts"])] + pc + ["expression `{query.ver} != \"\"`"])
-        transform_proxy(n)
+        render_transform_proxy(o, n, up)
     media("gate", o, fmounts)  # Corium Media: scan gate (forward_auth) + large-file lane
     render_previews(o, fmounts, rules)
+    render_lyrics(o, fmounts, rules)
+    render_audio(o, fmounts)
+    render_metadata_scrub(o, fmounts, db)
 
     # 5 drives
     o.add(2, "# drives")
@@ -1677,6 +1710,7 @@ def render(db):
     # errors: never cacheable (headers the failed route already set - the drive's Cache-Control and edge TTL - are
     # still on the response, so both are overridden here)
     def no_store(depth):
+        response_timing(depth)  # Caddy's error routes have a separate handler chain.
         o.add(depth, "header Cache-Control `no-store`")
         o.add(depth, "header -%s" % EDGE_HEADER)
 
@@ -1687,7 +1721,7 @@ def render(db):
             o.add(depth, "rewrite * %s" % bq(pages[-1]))
             if len(pages) > 1:
                 o.add(depth, "try_files %s" % " ".join(bq(p) for p in pages))
-            o.add(depth, "header Server-Timing %s" % bq(SERVER_TIMING))  # reason, version, Ray ID: never `templates`
+            o.add(depth, "header Server-Timing %s" % bq(server_timing()))  # reason, version, Ray ID: never `templates`
             o.add(depth, "file_server {")
             o.add(depth + 1, "status %s" % status)
             o.add(depth, "}")
@@ -1772,6 +1806,19 @@ APPLY_LOCK = threading.Lock()
 def caddy(*args, timeout=90):
     if args and args[0] == "reload" and CFG["instance"].get("dry_run"):
         return 0, ""  # test instance: configs are validated, the running Caddy is never touched
+    if args and args[0] == "reload":
+        # `caddy reload` takes the admin address from the config file and falls back to localhost:2019 when the
+        # config disables admin - which would silently replace whatever Caddy owns :2019 (the production one).
+        # So never reload a config that has `admin off` unless the target address is given explicitly.
+        cfg_path = args[args.index("--config") + 1] if "--config" in args and args.index("--config") + 1 < len(args) else CFG["caddyfile"]
+        try:
+            with open(cfg_path, encoding="utf-8-sig") as f:
+                disabled = re.search(r"^\s*admin\s+off\b", f.read(), re.M | re.I) is not None
+        except OSError:
+            disabled = False
+        explicit = any(a == "--address" or a.startswith("--address=") for a in args)
+        if disabled and not explicit:
+            return 1, "Error: refusing to reload: the Caddyfile has 'admin off', so the reload would hit the default admin address localhost:2019 (not this instance's Caddy)"
     r = subprocess.run([CFG["caddy_exe"], *args], capture_output=True, text=True, timeout=timeout, creationflags=NOWIN)
     msg = ""
     for line in (r.stderr or "").splitlines() + (r.stdout or "").splitlines():
@@ -1882,21 +1929,156 @@ def warm_previews(limit=30):
     return done
 
 
+def transform_headers(m):
+    up = ["header_up X-Strata-Mount %d" % m["id"], "header_up X-Strata-Cache %s" % bq(m["cache"]),
+          "header_up X-Strata-Client-Ip {client_ip}"]
+    if m.get("edge_cache"):
+        up.append("header_up X-Strata-Edge-Cache %s" % bq(m["edge_cache"]))
+    return up
+
+
+def render_transform_proxy(o, n, up):
+    o.add(2, "reverse_proxy @%s %s {" % (n, CFG["transform_listen"]))
+    for u in up:
+        o.add(3, u)
+    # A binned or deleted source uses the site's normal 403 / 404 page.
+    o.add(3, "@%s_missing status 404" % n)
+    o.add(3, "handle_response @%s_missing {" % n)
+    o.add(4, "error 404")
+    o.add(3, "}")
+    o.add(2, "}")
+
+
+def render_audio(o, mounts):
+    opts = CFG["media"]["transcoding"]
+    covered = media_transcode.covered_audio_sources(opts)
+    for m in mounts:
+        if not m["transforms"]:
+            continue
+        n = o.name("audio%d" % m["id"])
+        pc = ([] if m["prefix"] == "/" else ["path " + bq(m["prefix"] + "/*")]) + stack_cond(m)
+        expr = ('{query.stream} != "" || {query.f} != "" || {query.tags} == "1" || '
+                '{query.audioinfo} == "1" || {query.transco} != "" || '
+                '{http.request.header.Range}.matches("^bytes=[0-9]+-$") || '
+                '{http.request.uri.query}.matches("(^|&)nocompress(=[^&]*)?(&|$)")')
+        if opts["mode"] != "off" and covered:
+            automatic = '{query.raw} != "1" && {query.dl} != "1"'
+            if covered != "all":
+                automatic += ' && {path}.matches("(?i)\\\\.(%s)$")' % "|".join(map(re.escape, covered))
+            expr += ' || (' + automatic + ')'
+        o.matcher(2, n, [host_cond(m["hosts"])] + pc + [
+            "path_regexp %s %s" % (n, bq(r"(?i)\.(%s)$" % AUDIO_EXT)), "expression " + bq(expr)])
+        render_transform_proxy(o, n, transform_headers(m))
+
+
+def metadata_overrides(db=None):
+    """Per-file metadata/location policy overrides keyed as `<mount_id>:/<rel>`."""
+    own = db is None
+    if own:
+        db = connect()
+    try:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_meta_policy'").fetchone():
+            return {}
+        rows = db.execute("SELECT mount, path, keep_metadata, keep_location FROM file_meta_policy").fetchall()
+        out = {}
+        for mid, path, km, kl in rows:
+            out[file_metadata.override_key(mid, path)] = {
+                "keep_metadata": None if km is None else bool(km),
+                "keep_location": None if kl is None else bool(kl),
+            }
+        return out
+    finally:
+        if own:
+            db.close()
+
+
+def list_metadata_overrides(db):
+    """Per-file metadata/location policy overrides with drive names for Settings › Metadata."""
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='file_meta_policy'").fetchone():
+        return []
+    mnames = {r[0]: r[1] for r in db.execute("SELECT id, name FROM mount").fetchall()}
+    rows = db.execute(
+        "SELECT mount, path, keep_metadata, keep_location, updated FROM file_meta_policy ORDER BY mount, path"
+    ).fetchall()
+    return [
+        {
+            "mount": mid,
+            "mount_name": mnames.get(mid, "Drive %d" % mid),
+            "path": path,
+            "key": file_metadata.override_key(mid, path),
+            "keep_metadata": None if km is None else bool(km),
+            "keep_location": None if kl is None else bool(kl),
+            "updated": upd,
+        }
+        for mid, path, km, kl, upd in rows
+    ]
+
+
+def save_metadata_override(db, mount_id, rel, keep_metadata, keep_location):
+    """Insert, update, or remove a per-file metadata/location policy override."""
+    parts = [p for p in str(rel or "").replace("\\", "/").split("/") if p]
+    norm = "/" + "/".join(parts)
+    if keep_metadata is None and keep_location is None:
+        db.execute("DELETE FROM file_meta_policy WHERE mount=? AND path=?", [int(mount_id), norm])
+        return None
+    km = None if keep_metadata is None else (1 if keep_metadata else 0)
+    kl = None if keep_location is None else (1 if keep_location else 0)
+    t = now()
+    db.execute(
+        "INSERT INTO file_meta_policy(mount, path, keep_metadata, keep_location, updated) VALUES(?,?,?,?,?) "
+        "ON CONFLICT(mount, path) DO UPDATE SET keep_metadata=excluded.keep_metadata, "
+        "keep_location=excluded.keep_location, updated=excluded.updated",
+        [int(mount_id), norm, km, kl, t],
+    )
+    return {"mount": int(mount_id), "path": norm, "key": file_metadata.override_key(mount_id, norm),
+            "keep_metadata": keep_metadata, "keep_location": keep_location, "updated": t}
+
+
+def render_metadata_scrub(o, mounts, db):
+    """Step 4d: scrub unnecessary metadata and location data on served non-audio files via Transform."""
+    meta_conf = file_metadata.settings(((CFG.get("media") or {}).get("metadata")) or {})
+    ov = metadata_overrides(db)
+    if not mounts or not file_metadata.needs_scrub_route(meta_conf, ov):
+        return
+    o.add(2, "# metadata & location scrubbing (images, video, PDF, Office docs, SVG -> Transform)")
+    for m in mounts:
+        pc = ([] if m["prefix"] == "/" else ["path " + bq(m["prefix"] + "/*")]) + stack_cond(m)
+        n = o.name("meta%d" % m["id"])
+        conds = [host_cond(m["hosts"])] + pc + [
+            "method GET HEAD",
+            "path_regexp %s %s" % (n, bq(r"(?i)\.(%s)$" % file_metadata.SCRUB_RX)),
+            'expression `{query.ver} == ""`',
+        ]
+        o.matcher(2, n, conds)
+        render_transform_proxy(o, n, transform_headers(m))
+
+
 def write_transform_config(mounts, db=None):
     os.makedirs(os.path.dirname(TRANSFORM_CONFIG), exist_ok=True)
     own = db is None
     db = db or connect()
     try:
         previews = preview_rules(db)
+        meta_ov = metadata_overrides(db)
     finally:
         if own:
             db.close()
     # no sign_secret here: transform.py reads it from data/.env (STRATA_SIGN_SECRET), like every secret
+    img_cfg = (CFG.get("media") or {}).get("image") or {}
     conf = {"listen": CFG["transform_listen"],
             "cache_dir": os.path.join(core.HOME, "data", "tcache"), "cache_max_mb": 2048, "max_dim": 4096,
-            "mounts": {str(m["id"]): {"path": m["path"], "prefix": m["prefix"]} for m in mounts
+            "mounts": {str(m["id"]): {"path": m["path"], "prefix": m["prefix"], "transforms": bool(m.get("transforms"))} for m in mounts
                        if m["kind"] == "files" and m["enabled"]},
-            "previews": previews}
+            "previews": previews,
+            "transcoding": CFG["media"]["transcoding"], "tools": CFG["media"]["tools"],
+            "image": {"auto_compress": bool(img_cfg.get("auto_compress", True)),
+                      "auto_format": str(img_cfg.get("auto_format") or "webp"),
+                      "max_mp": int(img_cfg.get("max_mp") or 150)},
+            "video": (CFG.get("media") or {}).get("video") or {},
+            "audio_player": {"auto_lyrics": bool((CFG.get("audio_player") or {}).get("auto_lyrics", False))},
+            "brand": (CFG.get("instance") or {}).get("brand") or "",
+            "metadata": (CFG.get("media") or {}).get("metadata") or file_metadata.DEFAULTS,
+            "metadata_overrides": meta_ov}
     tmp = TRANSFORM_CONFIG + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(conf, f, indent=2)
@@ -2153,9 +2335,18 @@ def save_bl(user, d):
     def fn(db):
         t = now()
         if d.get("id"):
-            db.execute("UPDATE blacklist SET kind=?,value=?,action=?,scope=?,enabled=?,expires=?,note=? WHERE id=?",
-                       [c["kind"], c["value"], c["action"], c["scope"], c["enabled"], c["expires"], c["note"], int(d["id"])])
-            return int(d["id"])
+            bid = int(d["id"])
+            updated = db.execute(
+                """UPDATE blacklist SET kind=?,value=?,action=?,scope=?,enabled=coalesce(?,enabled),expires=?,note=?
+                   WHERE id=? AND ((kind=? AND value=?) OR NOT EXISTS
+                       (SELECT 1 FROM blacklist AS other WHERE other.id<>? AND other.kind=? AND other.value=?))""",
+                [c["kind"], c["value"], c["action"], c["scope"], c["enabled"] if "enabled" in d else None,
+                 c["expires"], c["note"], bid, c["kind"], c["value"], bid, c["kind"], c["value"]])
+            if not updated.rowcount:
+                if db.execute("SELECT 1 FROM blacklist WHERE id=?", [bid]).fetchone():
+                    raise files.FileError(409, "A blocklist entry already matches this value")
+                raise files.FileError(404, "Blocklist entry no longer exists")
+            return bid
         dup = db.execute("SELECT id FROM blacklist WHERE kind=? AND value=?", [c["kind"], c["value"]]).fetchone()
         if dup:
             db.execute("UPDATE blacklist SET enabled=1, expires=?, note=?, action=?, scope=? WHERE id=?",
@@ -2211,8 +2402,15 @@ def delete_bl(user, ids):
 
 
 def toggle_bl(user, bid, enabled):
-    r = mutate(user, "blacklist %s %s" % (bid, "enabled" if enabled else "disabled"),
-               lambda db: db.execute("UPDATE blacklist SET enabled=? WHERE id=?", [1 if enabled else 0, int(bid)]).rowcount)
+    def fn(db):
+        row = db.execute("UPDATE blacklist SET enabled=? WHERE id=? RETURNING scope", [int(bool(enabled)), int(bid)]).fetchone()
+        if row is None:
+            raise files.FileError(404, "Blocklist entry no longer exists")
+        if not enabled and row[0] in ("edge", "both") and get_meta(db, "cf_edge_enabled", True) and CFG["cloudflare"].get("api_token"):
+            set_meta(db, "cf_unblock_revision", get_meta(db, "cf_unblock_revision", 0) + 1)
+        return 1
+
+    r = mutate(user, "blacklist %s %s" % (bid, "enabled" if enabled else "disabled"), fn)
     EDGE_SYNC.set()
     return r
 
@@ -2292,42 +2490,6 @@ def save_site(user, d):
     return mutate(user, "site settings", fn, d.get("preview"))
 
 
-# ---------------------------------------------------------------- stock error pages
-STOCK_ERRORS = os.path.join(core.ROOT, "static", "errors")
-ERROR_SLUGS = {"404": "not-found", "403": "forbidden", "500": "server-error", "502": "bad-gateway",
-               "503": "service-unavailable", "504": "gateway-timeout", "maintenance": "maintenance"}
-
-
-def install_error_pages(mid, folder):
-    """Copies the stock error pages (static/errors: a page, its texts in info.md, shared script, style and images) into
-    `folder` on a drive. Files already there are kept, so edited texts are never overwritten. Returns the folder, the
-    files it added and the page path per status."""
-    folder = "/" + str(folder or "/_errors").strip().strip("/")
-    if folder == "/" or not PREFIX_RE.match(folder):
-        raise ServeError("assets folder must be a path like /_errors")
-    m = files.get_mount(mid)
-    created = []
-    for dirpath, _dirs, names in os.walk(STOCK_ERRORS):
-        for name in sorted(names):
-            src = os.path.join(dirpath, name)
-            rel = os.path.relpath(src, STOCK_ERRORS).replace(os.sep, "/")
-            full, _ = files.resolve(m, folder + "/" + rel)
-            if os.path.lexists(full):
-                continue
-            with open(src, "rb") as f:
-                data = f.read()
-            if name == "index.html":  # the page is served at the failed URL: its links resolve from <base>
-                data = data.replace(b'<base href="/_errors/', ('<base href="%s/' % folder).encode("ascii"))
-            os.makedirs(os.path.dirname(full), exist_ok=True)
-            tmp = full + ".part"
-            with open(tmp, "wb") as f:
-                f.write(data)
-            os.replace(tmp, full)
-            created.append(rel)
-    return {"folder": folder, "created": created,
-            "pages": {code: "%s/%s/index.html" % (folder, slug) for code, slug in ERROR_SLUGS.items()}}
-
-
 def rollback(user, hid):
     db = connect()
     try:
@@ -2390,10 +2552,13 @@ def state():
                 row = db.execute("SELECT files, dirs, bytes FROM fdir WHERE mount=? AND path='/'", [m["id"]]).fetchone()
                 m["index"] = {"files": row[0], "dirs": row[1], "bytes": row[2]} if row else None
         hist = rows_of(db.execute("SELECT id, ts, user, reason, sha, ok, error FROM confhist ORDER BY id DESC LIMIT 40"))
+        edge = get_meta(db, "cf_sync", {}) or {}
+        edge["unblock_pending"] = bool(CFG["cloudflare"].get("api_token") and get_meta(db, "cf_edge_enabled", True)
+                                       and get_meta(db, "cf_unblock_revision", 0) > edge.get("unblock_revision", 0))
         return {"mounts": D["mounts"], "rules": D["rules"], "blacklist": D["blacklist"], "links": D["links"],
                 "site": D["site"], "history": hist, "serving": get_meta(db, "serving"),
                 "actions": ACTIONS, "bl_kinds": BL_KINDS, "agent_classes": list(AGENT_CLASSES),
-                "browsers": list(BROWSER_RE), "oses": list(OS_RE), "generated": read_gen(""), "edge": get_meta(db, "cf_sync")}
+                "browsers": list(BROWSER_RE), "oses": list(OS_RE), "generated": read_gen(""), "edge": edge}
     finally:
         db.close()
 
@@ -2629,8 +2794,7 @@ class Crackdown:
     autoban.safe_domains) and the autoban.safe / never ranges are never flagged or banned."""
 
     def __init__(self):
-        self.probes = collections.defaultdict(collections.deque)  # ip -> ts of probe requests
-        self.creds = collections.defaultdict(collections.deque)   # ip -> ts of credential / secret grabs
+        self.probes = collections.defaultdict(dict)  # ip -> normalized path -> (last seen, credential probe)
         self.fakes = collections.defaultdict(collections.deque)   # ip -> ts of requests posing as a crawler
         self.recent = collections.defaultdict(lambda: collections.deque(maxlen=2000))  # ip -> (ts, err, path, ua)
         self.claims = {}      # ip -> [claimed crawler domains, requests] while its reverse DNS is pending
@@ -2642,9 +2806,9 @@ class Crackdown:
         ip, t, ua = r["ip"], r["ts"], r["ua"] or ""
         win = ab["window_minutes"] * 60
         if r["scan"]:
-            push(self.probes[ip], t, win)
-            if r.get("cred"):
-                push(self.creds[ip], t, win)
+            path = urllib.parse.unquote(urllib.parse.unquote(r["path"] or ""))
+            key = posixpath.normpath("/" + path.lstrip("/")).casefold()
+            self.probes[ip][key] = (t, bool(r.get("cred")))
             VERIFY.start(ip)  # usually answered before a ban decision has to wait for it
         claim = next((d for rx, d in CRAWLERS if rx.search(ua)), None)
         if claim:
@@ -2661,15 +2825,24 @@ class Crackdown:
         rec.append((t, err, r["path"] or "", ua))
         while rec and rec[0][0] < t - ab["spray_minutes"] * 60:
             rec.popleft()
-        return self.verdict(ip, ab, err or changed)
+        return self.verdict(ip, ab, t, err or changed)
 
-    def verdict(self, ip, ab, deep=True):
-        n_cred, n_probe = len(self.creds.get(ip) or ()), len(self.probes.get(ip) or ())
+    def verdict(self, ip, ab, t, deep=True):
+        probes = self.probes.get(ip)
+        n_cred = n_probe = 0
+        if probes:
+            cutoff = t - ab["window_minutes"] * 60
+            for path, (seen, cred) in list(probes.items()):
+                if seen < cutoff:
+                    del probes[path]
+                else:
+                    n_probe += 1
+                    n_cred += cred
         n_fake, mins = len(self.fakes.get(ip) or ()), ab["window_minutes"]
         if n_cred >= ab["credential_probes"]:
-            return "ban", "credentials", "%d requests for credentials or secrets within %d min" % (n_cred, mins)
+            return "ban", "credentials", "%d distinct credential or secret paths within %d min" % (n_cred, mins)
         if n_probe >= ab["probes"]:
-            return "ban", "scanner", "%d probe requests within %d min" % (n_probe, mins)
+            return "ban", "scanner", "%d distinct probe paths within %d min" % (n_probe, mins)
         if n_fake >= ab["fake_crawler_hits"]:
             return "ban", "fake-crawler", "%d requests posing as a search-engine crawler (reverse DNS disagrees)" % n_fake
         rec = self.recent.get(ip) or ()
@@ -2702,13 +2875,13 @@ class Crackdown:
             if not domain_in(host, claim):
                 for _ in range(n):
                     push(self.fakes[ip], now(), ab["window_minutes"] * 60)
-                v = self.verdict(ip, ab, False)
+                v = self.verdict(ip, ab, now(), False)
                 if v:
                     out[ip] = v + ("", "")
         return out
 
     def forget(self, ip):
-        for d in (self.probes, self.creds, self.fakes, self.recent, self.claims):
+        for d in (self.probes, self.fakes, self.recent, self.claims):
             d.pop(ip, None)
 
     def gc(self, ab):
@@ -2717,9 +2890,11 @@ class Crackdown:
             return
         self.last_gc = t
         edge = t - max(ab["window_minutes"], ab["spray_minutes"]) * 60
-        for d in (self.probes, self.creds, self.fakes):
-            for ip in [ip for ip, q in d.items() if not q or q[-1] < edge]:
-                del d[ip]
+        for ip in [ip for ip, paths in self.probes.items()
+                   if not any(seen >= edge for seen, _ in paths.values())]:
+            del self.probes[ip]
+        for ip in [ip for ip, q in self.fakes.items() if not q or q[-1] < edge]:
+            del self.fakes[ip]
         for ip in [ip for ip, q in self.recent.items() if not q or q[-1][0] < edge]:
             del self.recent[ip]
         for ip in [ip for ip, (until, _) in list(core.SUSPECT.items()) if until < t]:
@@ -2851,6 +3026,52 @@ def on_rows(rows):
                 h(*note)
             except Exception:
                 log("alert hook error:\n" + traceback.format_exc())
+
+
+def own_networks(user, client_ip, days=30):
+    """[(network, why)] an account would lock itself out with: the address its request came from, the addresses it
+    signed in from in the last `days` days (audit log) and the site's own public addresses. IPv6 as the /64, since
+    devices rotate the rest of the address."""
+    out, seen = [], set()
+
+    def add(ip, why):
+        try:
+            a = ipaddress.ip_address(str(ip or "").strip())
+        except ValueError:
+            return
+        if a.is_loopback or str(a) in seen:
+            return
+        seen.add(str(a))
+        out.append((ipaddress.ip_network("%s/%d" % (a, 64 if a.version == 6 else 32), strict=False), why))
+
+    add(client_ip, "the address you are using right now")
+    db = core.connect()
+    try:
+        for (ip,) in db.execute("SELECT DISTINCT ip FROM audit WHERE user=? AND ok=1 AND action IN ('login', 'login-2fa') "
+                                "AND ts>? ORDER BY ts DESC LIMIT 200", [str(user or ""), time.time() - days * 86400]):
+            add(ip, "an address you signed in from recently")
+    finally:
+        db.close()
+    for ip in core.own_ips():
+        add(ip, "this site's own public address")
+    return out
+
+
+def self_ban_hits(entries, nets):
+    """The ip / cidr entries that cover one of `nets` (own_networks()), with the reason, for the confirmation."""
+    hits = []
+    for e in entries:
+        if (e.get("kind") or "") not in ("ip", "cidr"):
+            continue
+        try:
+            n = ipaddress.ip_network(str(e.get("value") or "").strip(), strict=False)
+        except ValueError:
+            continue
+        for net, why in nets:
+            if n.version == net.version and n.overlaps(net):
+                hits.append({"value": str(e.get("value")).strip(), "why": why})
+                break
+    return hits[:20]
 
 
 def exempt_nets(ab, own):
@@ -3123,7 +3344,9 @@ def test_url(url, ip="", ua="", country="", referer=""):
     if m_hit["kind"] == "proxy":
         return {"result": "proxied to %s" % m_hit["path"], "steps": steps + ["Drive “%s”" % m_hit["name"]]}
     rel = path if m_hit["prefix"] == "/" else path[len(m_hit["prefix"]):] or "/"
-    full = os.path.normpath(os.path.join(m_hit["path"], *[p for p in rel.split("/") if p]))
+    full = drive_file(m_hit, path)
+    if full is None:
+        return {"result": "400 Bad Request", "steps": steps + ["Invalid path traversal component"]}
     steps.append("Drive “%s” → %s" % (m_hit["name"], full))
     if len(stack) > 1:
         steps.append("→ %s share this address: the first one that has the path answers, the last one otherwise"
@@ -3140,8 +3363,14 @@ def test_url(url, ip="", ua="", country="", referer=""):
                 "steps": steps + ["→ the bare URL is never cached by Cloudflare; ?raw=1 keeps the drive's edge cache"]}
     if query.get("ver"):
         steps.append("?ver=%s → served from the version store by Corium Transform" % query["ver"][0])
-    elif re.search(IMAGE_RX, path) and any(k in query for k in ("w", "h", "fm", "q", "fit")):
+    elif re.search(IMAGE_RX, path) and any(k in query for k in ("w", "h", "fm", "f", "q", "fit")):
         steps.append("image modifiers → resized/converted by Corium Transform")
+    elif re.search(r"(?i)\.(%s)$" % AUDIO_EXT, path) and (
+            query.get("f") or query.get("stream")
+            or (m_hit.get("transforms") and query.get("raw") != ["1"] and query.get("dl") != ["1"]
+                and not re.search(r"(^|&)nocompress(=[^&]*)?(&|$)", u.query)
+                and media_transcode.resolve_audio_profile(CFG["media"]["transcoding"], os.path.splitext(path)[1]))):
+        steps.append("audio modifiers → served by Corium Transform")
     if query.get("dl") == ["1"]:
         steps.append("?dl=1 → Content-Disposition: attachment")
     exists = os.path.isfile(full) if m_hit["kind"] == "files" else os.path.isfile(os.path.join(m_hit["path"], "index.html"))

@@ -1,0 +1,469 @@
+/* modern.css - the "Modern" interface style (Settings › Appearance › Themes › Interface style), loaded after themes.css.
+   Active only under <html data-ui="modern">; Classic is untouched. It is a quiet, flat layout in the spirit of Linear / Vercel:
+   one full-height sidebar, a slim top bar, bordered cards with a single hairline, sentence-case labels, regular-to-semibold
+   weights in Inter, neutral selection (colour is kept for state: the active-item marker, focus, switches, alerts).
+   Everything is built from the palette tokens (--color-*), so every palette, accent, light/dark, density and radius choice
+   still applies. Background rules are deliberately no more specific than :root[data-ui="modern"] .x, so the glass rules in
+   themes.css (which win while a page background is on) keep working.
+
+   1. tokens   2. shell (sidebar, header, footer)   3. sidebar navigation   4. controls   5. vitals and panels
+   6. tables   7. tabs, menus, dialogs   8. small screens   9. views: every ruled grid becomes cards */
+
+@font-face {
+  font-family: "Inter";
+  font-style: normal;
+  font-weight: 400 700;
+  font-display: swap;
+  src: url('/fonts/inter-latin.woff2') format('woff2');
+}
+
+/* ================================================================== 1. tokens */
+
+:root[data-ui="modern"] {
+  --gap: 12px;
+  --radius-sm: 7px; --radius-md: 10px; --radius-lg: 14px;
+  --m-hair: color-mix(in srgb, var(--color-text) 8%, transparent);        /* dividers inside a card */
+  --m-line: color-mix(in srgb, var(--color-text) 13%, transparent);       /* card and control borders */
+  --m-hover: color-mix(in srgb, var(--color-text) 5%, transparent);
+  --m-press: color-mix(in srgb, var(--color-text) 9%, transparent);
+  --m-text-2: color-mix(in srgb, var(--color-text) 78%, transparent);
+  --m-text-3: color-mix(in srgb, var(--color-text) 68%, transparent);
+  --m-pad: 20px;                                                          /* the page gutter */
+  --m-ease: cubic-bezier(.16, 1, .3, 1);
+}
+:root[data-ui="modern"][data-radius="0"] { --radius-sm: 4px; --radius-md: 6px; --radius-lg: 8px; }
+:root[data-ui="modern"][data-radius="2"] { --radius-sm: 10px; --radius-md: 14px; --radius-lg: 20px; }
+:root[data-ui="modern"][data-density="compact"] { --m-pad: 14px; --gap: 8px; }
+:root[data-ui="modern"][data-density="comfy"] { --m-pad: 26px; --gap: 16px; }
+
+/* Inter unless the user picked the system or monospace face */
+:root[data-ui="modern"]:not([data-font="system"]):not([data-font="mono"]) {
+  --font-heading: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-body: "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  font-feature-settings: "cv11", "ss01";
+}
+:root[data-ui="modern"] body { -webkit-font-smoothing: antialiased; }
+
+/* weights: the classic bold face (800) becomes semibold, labels lose their capitals */
+:root[data-ui="modern"] :is(.nav-item, .seg-row button, .tbtn, .pill, .btn, .vital .val, .ph h5, header h1, header h4, .big h5, .aside h5, .menu .mh div:last-child,
+  .pal button, .pal input, .h800, .chip b, footer .clock, .tabs button, .gauge .row b, .stats2 .v, .kpis .val, .big-num, .scale-demo, .acc, .crumbs,
+  .toast .tb, .bulk b, .lb .lbb b, .lb .lbh b, .pcard b, .set-row .h800, .net-stat b) { font-weight: 600; }
+:root[data-ui="modern"] :is(.vital .val, .kpis .val, .big-num, .stats2 .v, .scale-demo) { letter-spacing: -0.03em; }
+:root[data-ui="modern"] :is(h1, h2, h3, h4, h5) { letter-spacing: -0.015em; }
+:root[data-ui="modern"] :is(.cap, .mini-h, .thead, .fbuild label, .form > label, .form .wide > label, .net-eyebrow, .tabs button, .acc) {
+  text-transform: none; letter-spacing: 0; font-weight: 500;
+}
+:root[data-ui="modern"] .cap { font-size: 12px; color: var(--m-text-2); }
+:root[data-ui="modern"] .cap.red { color: var(--color-danger); }
+:root[data-ui="modern"] .dim { color: var(--m-text-3); }
+:root[data-ui="modern"] kbd {
+  font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; padding: 1px 5px; color: var(--m-text-2);
+  background: color-mix(in srgb, var(--color-text) 5%, transparent); border: 1px solid var(--m-line); border-radius: 5px;
+}
+:root[data-ui="modern"] ::-webkit-scrollbar-thumb { border-width: 3px; background: var(--m-line); }
+:root[data-ui="modern"] ::-webkit-scrollbar-thumb:hover { background: var(--m-text-3); }
+:root[data-ui="modern"] :focus-visible { outline: 2px solid color-mix(in srgb, var(--color-accent) 60%, transparent); outline-offset: 2px; }
+
+/* ================================================================== 2. shell */
+
+:root[data-ui="modern"] .app { gap: 0; padding: 0; background: transparent; }
+:root[data-ui="modern"] .side {
+  background: color-mix(in srgb, var(--color-bg) 55%, var(--color-surface));
+  border: 0; border-right: 1px solid var(--m-line); border-radius: 0; box-shadow: none;
+}
+:root[data-ui="modern"] .col { background: var(--color-bg); border: 0; border-radius: 0; box-shadow: none; }
+:root[data-ui="modern"] main { background: transparent; border: 0; }
+
+/* brand: a button-like switcher at the top of the sidebar */
+:root[data-ui="modern"] .brand { height: auto; margin: 10px 10px 4px; padding: 6px 8px; gap: 10px; border: 0; border-radius: var(--radius-md); }
+:root[data-ui="modern"] .brand:hover { background: var(--m-hover); }
+:root[data-ui="modern"] .brand .logo { width: 30px; height: 30px; }
+:root[data-ui="modern"] .brand .logo img { border-radius: var(--radius-sm); box-shadow: 0 0 0 1px var(--m-line); }
+:root[data-ui="modern"] .brand b { text-transform: none; font-size: 14px; font-weight: 600; letter-spacing: -0.01em; line-height: 1.2; }
+:root[data-ui="modern"] .brand span { text-transform: none; letter-spacing: 0; font-size: 11.5px; color: var(--m-text-3); line-height: 1.3; }
+:root[data-ui="modern"] .brand .site:hover span { color: var(--m-text-2); }
+
+/* the top bar: title and subtitle on the left, controls on the right */
+:root[data-ui="modern"] header {
+  height: 56px; padding: 0 var(--m-pad); gap: 8px; border-bottom: 1px solid var(--m-line);
+  background: color-mix(in srgb, var(--color-bg) 86%, transparent);
+  -webkit-backdrop-filter: blur(12px); backdrop-filter: blur(12px);
+}
+:root[data-ui="modern"] header > .min-w0 { flex: 1 1 auto; min-width: 120px; }
+:root[data-ui="modern"] header > .fill { display: none; }
+:root[data-ui="modern"] header :is(h1, h4) { font-size: 15.5px; font-weight: 600; letter-spacing: -0.015em; gap: 9px; line-height: 1.25; white-space: nowrap; }
+:root[data-ui="modern"] header :is(h1, h4) .ic { width: 17px; height: 17px; color: var(--m-text-2); }
+:root[data-ui="modern"] header .sub { font-size: 11.5px; line-height: 1.35; color: var(--m-text-3); }
+
+:root[data-ui="modern"] footer {
+  padding: 0 var(--m-pad); height: 30px; gap: 18px; font-size: 11.5px; border-top: 1px solid var(--m-line);
+  color: var(--m-text-3); background: transparent;
+}
+:root[data-ui="modern"] footer .clock { font-family: var(--font-mono); font-size: 11px; font-weight: 500; color: var(--m-text-2); }
+:root[data-ui="modern"] footer .link, :root[data-ui="modern"] .link { text-decoration-color: var(--m-line); }
+:root[data-ui="modern"] footer .link:hover, :root[data-ui="modern"] .link:hover { color: var(--color-text); }
+
+/* ================================================================== 3. sidebar navigation */
+
+:root[data-ui="modern"] nav { padding: 4px 10px 12px; }
+:root[data-ui="modern"] .nav-h { padding: 14px 10px 5px; }
+:root[data-ui="modern"] .nav-h.cap { font-size: 11px; font-weight: 500; letter-spacing: .01em; color: var(--m-text-3); }
+:root[data-ui="modern"] .nav-deep { margin-top: 0; border: 0; }
+:root[data-ui="modern"] .nav-deep:not(:has(.nav-h)) { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--m-hair); }
+:root[data-ui="modern"] .nav-group + .nav-group { margin-top: 2px; }
+
+:root[data-ui="modern"] .nav-item {
+  grid-template-columns: 17px 1fr auto; gap: 10px; min-height: 31px; padding: 0 10px; border-radius: var(--radius-sm);
+  font-size: 13px; font-weight: 500; letter-spacing: 0; color: var(--m-text-2);
+}
+:root[data-ui="modern"] .nav-item:hover { background: var(--m-hover); color: var(--color-text); }
+:root[data-ui="modern"] .nav-item .ic { width: 16px; height: 16px; opacity: .72; }
+:root[data-ui="modern"] .nav-item:hover .ic { opacity: 1; }
+:root[data-ui="modern"] .nav-item .badge {
+  font-family: var(--font-mono); font-size: 10.5px; font-weight: 500; font-variant-numeric: tabular-nums; color: var(--m-text-3);
+}
+:root[data-ui="modern"] .nav-item .badge.alert {
+  min-width: 18px; padding: 1px 6px; border-radius: 99px; text-align: center; font-weight: 600;
+  color: var(--color-danger); background: color-mix(in srgb, var(--color-danger) 14%, transparent);
+}
+:root[data-ui="modern"] .nav-item .badge:empty { display: none; }
+
+/* The opaque accent fill fades in place while the marker follows the category. */
+:root[data-ui="modern"] { --m-sel: color-mix(in srgb, var(--control-selected) 12%, var(--color-raised)); }
+:root[data-ui="modern"] .nav-item.on, :root[data-ui="modern"] .nav-group .nav-item.on { color: var(--color-accent-700); font-weight: 600; box-shadow: none; }
+:root[data-ui="modern"] .nav-item::after, :root[data-ui="modern"] .nav-group .nav-item::after {
+  background: var(--m-sel); border-radius: inherit; transform: none; transition: opacity .12s ease;
+}
+:root[data-ui="modern"] .nav-item.on::after { transition: opacity .12s ease; }
+:root[data-ui="modern"] nav .nav-item.on:hover { background: transparent; }
+:root[data-ui="modern"] .nav-item.on .ic { opacity: 1; }
+:root[data-ui="modern"] .nav-item.on .badge, :root[data-ui="modern"] .nav-group .nav-item.on .badge { color: var(--m-text-2); }
+:root[data-ui="modern"] .nav-item.on .badge.alert { color: var(--color-danger); }
+:root[data-ui="modern"] .nav-item .mark { left: var(--nav-marker-left, 0px); top: 5px; bottom: 5px; width: 2px; border-radius: 2px; }
+
+/* groups: a quiet header with a chevron, entries on a hairline guide */
+:root[data-ui="modern"] .nav-drop { grid-template-columns: 17px 1fr auto 14px; color: var(--color-text); font-weight: 600; }
+:root[data-ui="modern"] .nav-drop .chev { opacity: .45; }
+:root[data-ui="modern"] .nav-group:has(.nav-child) { padding-bottom: 2px; }
+/* entries of a group sit right of the hairline guide; their hover and selection fills start after it, so the line is never cut */
+:root[data-ui="modern"] .nav-child { --nav-marker-left: 18px; padding-left: 37px; font-size: 13px; }
+:root[data-ui="modern"] .nav-child::before { left: 18px; top: 0; bottom: 0; width: 1px; opacity: .55; }
+:root[data-ui="modern"] .nav-child:first-of-type::before, :root[data-ui="modern"] .nav-drop + .nav-child::before { top: 0; }
+:root[data-ui="modern"] .nav-child.on::before { display: block; }
+:root[data-ui="modern"] .nav-child::after, :root[data-ui="modern"] .nav-group .nav-child::after { left: 27px; }
+:root[data-ui="modern"] .nav-child:hover { background: transparent; }
+:root[data-ui="modern"] .nav-child:not(.on):hover::after { opacity: 1; background: var(--m-hover); }
+
+:root[data-ui="modern"] .side-foot { padding: 10px 12px 12px; border-top: 1px solid var(--m-line); }
+:root[data-ui="modern"] .conn, :root[data-ui="modern"] .who, :root[data-ui="modern"] .ver { font-size: 11.5px; color: var(--m-text-3); }
+:root[data-ui="modern"] .conn { color: var(--m-text-2); }
+:root[data-ui="modern"] .who { align-items: center; }
+:root[data-ui="modern"] .side-foot .btn { height: 32px; padding: 0 10px; font-size: 12.5px; font-weight: 500; }
+
+:root[data-ui="modern"] .app.navc nav { padding: 4px 8px 12px; }
+:root[data-ui="modern"] .app.navc .nav-item { grid-template-columns: 17px; justify-content: center; padding: 0; min-height: 34px; }
+:root[data-ui="modern"] .app.navc .brand { margin: 10px 6px 4px; padding: 6px 0; justify-content: center; }
+:root[data-ui="modern"] .app.navc .nav-child { --nav-marker-left: 0px; padding: 0; }
+:root[data-ui="modern"] .app.navc .nav-child::before { display: none; }
+:root[data-ui="modern"] .app.navc .nav-child::after, :root[data-ui="modern"] .app.navc .nav-group .nav-child::after { left: 0; }
+
+/* ================================================================== 4. controls */
+
+:root[data-ui="modern"] :is(.btn, .tbtn, .pill, .icbtn, .seg-row, .input, .twrap, .chip, .code, .diff, .stage, .plist) { border-radius: var(--radius-sm); }
+:root[data-ui="modern"] :is(.tbtn, .pill, .icbtn, .btn-secondary) {
+  border-color: var(--m-line); font-weight: 500; letter-spacing: 0;
+  background: color-mix(in srgb, var(--color-text) 3%, transparent);
+}
+:root[data-ui="modern"] :is(.tbtn, .btn) { font-size: 12.5px; }
+:root[data-ui="modern"] :is(.pill, .tbtn, .btn) { line-height: 1; }
+:root[data-ui="modern"] :is(.pill, .tbtn, .btn, .hubtabs button, .seg-row button) > svg.ic { display: block; vertical-align: 0; }
+:root[data-ui="modern"] :is(.tbtn, .pill, .icbtn, .btn-secondary):hover { background: var(--m-hover); border-color: color-mix(in srgb, var(--color-text) 22%, transparent); }
+:root[data-ui="modern"] .icbtn { color: var(--m-text-2); }
+:root[data-ui="modern"] .icbtn:hover { color: var(--color-text); }
+:root[data-ui="modern"] :is(.icbtn, .tbtn)[aria-pressed="true"], :root[data-ui="modern"] .tbtn.on {
+  background: color-mix(in srgb, var(--color-accent) 14%, transparent); color: var(--color-accent-700);
+  border-color: color-mix(in srgb, var(--color-accent) 38%, transparent);
+}
+:root[data-ui="modern"] .tbtn.ink, :root[data-ui="modern"] .btn-primary {
+  background: var(--color-text); color: var(--color-bg); border-color: transparent; box-shadow: none;
+}
+:root[data-ui="modern"] .btn-primary { background: var(--color-accent); color: var(--color-on-accent); }
+:root[data-ui="modern"] .tbtn.ink:hover { background: color-mix(in srgb, var(--color-text) 86%, var(--color-bg)); }
+:root[data-ui="modern"] .pill.on { background: var(--m-press); color: var(--color-text); border-color: var(--m-line); }
+:root[data-ui="modern"] .pill.acc { background: color-mix(in srgb, var(--color-accent) 14%, transparent); color: var(--color-accent-700); border-color: color-mix(in srgb, var(--color-accent) 38%, transparent); }
+:root[data-ui="modern"] .pill.danger { border-color: color-mix(in srgb, var(--color-danger) 40%, transparent); }
+:root[data-ui="modern"] .pill.danger:hover, :root[data-ui="modern"] .btn-danger:hover { background: color-mix(in srgb, var(--color-danger) 14%, transparent); color: var(--color-danger); }
+:root[data-ui="modern"] .fchip { border-color: var(--m-line); }
+:root[data-ui="modern"] .fchip.on { background: color-mix(in srgb, var(--color-accent) 14%, transparent); color: var(--color-accent-700); border-color: color-mix(in srgb, var(--color-accent) 38%, transparent); }
+
+/* segmented control: a recessed track with a raised selected segment */
+:root[data-ui="modern"] .seg-row { padding: 2px; gap: 1px; border-color: var(--m-line); background: color-mix(in srgb, var(--color-text) 4%, transparent); overflow: visible; }
+:root[data-ui="modern"] .seg-row button + button { border-left: 0; }
+:root[data-ui="modern"] .seg-row button {
+  font-size: 12px; font-weight: 500; letter-spacing: 0; padding: 4px 10px; border-radius: calc(var(--radius-sm) - 2px); color: var(--m-text-2);
+}
+:root[data-ui="modern"] .seg-row button:hover { background: var(--m-hover); color: var(--color-text); }
+:root[data-ui="modern"] .seg-row button.on {
+  background: var(--color-raised); color: var(--color-text); font-weight: 600;
+  box-shadow: 0 0 0 1px var(--m-line), 0 1px 2px color-mix(in srgb, #000 14%, transparent);
+}
+:root[data-ui="modern"] header .seg-row button { min-height: calc(var(--ctl) - 6px); }
+:root[data-ui="modern"] .set-ctl .seg-row button { min-height: calc(var(--ctl) - 6px); padding: 4px 12px; }
+
+:root[data-ui="modern"] :is(.input, select.input, textarea.input) {
+  border-color: var(--m-line); background: color-mix(in srgb, var(--color-text) 3%, transparent);
+  transition: border-color .14s var(--m-ease), box-shadow .14s var(--m-ease), background-color .14s var(--m-ease);
+}
+:root[data-ui="modern"] .input:hover { border-color: color-mix(in srgb, var(--color-text) 24%, transparent); }
+:root[data-ui="modern"] .input:focus, :root[data-ui="modern"] .input:focus-visible {
+  outline: none; border-color: color-mix(in srgb, var(--color-accent) 65%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--color-accent) 16%, transparent);
+}
+:root[data-ui="modern"] .input::placeholder { color: var(--m-text-3); }
+:root[data-ui="modern"] header .qwrap { flex: 0 1 230px; min-width: 110px; }
+:root[data-ui="modern"] #q { width: 100%; }
+:root[data-ui="modern"] .qwrap .ic { opacity: .5; }
+:root[data-ui="modern"] .sw b { background: color-mix(in srgb, var(--color-text) 22%, transparent); }
+:root[data-ui="modern"] .sw input:checked + b { background: var(--control-enabled); }
+
+/* ================================================================== 5. vitals and panels */
+
+/* the summary strip: one bordered card, cells divided by hairlines */
+:root[data-ui="modern"] .vitals, :root[data-ui="modern"] .kpis, :root[data-ui="modern"] .bigs, :root[data-ui="modern"] .stats2 {
+  gap: 1px; background: var(--m-line); border: 1px solid var(--m-line); border-radius: var(--radius-lg); overflow: hidden;
+}
+:root[data-ui="modern"] .telemetry:not([data-compact]), :root[data-ui="modern"] .kpis { margin: var(--m-pad) var(--m-pad) 0; }
+:root[data-ui="modern"] .bigs { margin: var(--gap) var(--m-pad) var(--m-pad); }
+:root[data-ui="modern"] .big { border: 0; border-radius: 0; padding: 14px 16px 15px; }
+:root[data-ui="modern"] .vital, :root[data-ui="modern"] .kpis > div, :root[data-ui="modern"] .bigs > .big, :root[data-ui="modern"] .stats2 > div {
+  background: var(--color-raised);
+}
+:root[data-ui="modern"] .vital { display: flex; flex-direction: column; padding: 14px 16px 13px; transition: background-color .16s ease; }
+:root[data-ui="modern"] .vital:hover { background: color-mix(in srgb, var(--color-text) 3%, var(--color-raised)); }
+:root[data-ui="modern"] .vital > * { order: 5; }
+:root[data-ui="modern"] .vital > .cap { order: 1; }
+:root[data-ui="modern"] .vital > .val { order: 2; }
+:root[data-ui="modern"] .vital > .small:nth-child(2) { order: 3; }
+:root[data-ui="modern"] .vital > .segs { order: 4; }
+:root[data-ui="modern"] .vital .cap { gap: 6px; font-size: 12px; font-weight: 500; }
+:root[data-ui="modern"] .vital .cap .ic { width: 14px; height: 14px; opacity: .6; }
+:root[data-ui="modern"] .vital .val { font-size: 26px; font-weight: 600; margin: 6px 0 2px; line-height: 1.1; }
+:root[data-ui="modern"] .vital .val small { font-size: 12.5px; font-weight: 500; color: var(--m-text-3); margin-left: 4px; letter-spacing: 0; }
+:root[data-ui="modern"] .vital .small { font-size: 11px; line-height: 1.4; color: var(--m-text-3); }
+:root[data-ui="modern"] .vital > .small:nth-child(2) { margin-bottom: 9px; }
+:root[data-ui="modern"] .vital > .small:last-of-type { margin-top: 2px; }
+:root[data-ui="modern"] .vital-go { top: 10px; right: 10px; }
+:root[data-ui="modern"] .telemetry-toggle.icbtn { top: 10px; right: 10px; border-color: transparent; background: transparent; }
+:root[data-ui="modern"] .telemetry-toggle.icbtn:hover,
+:root[data-ui="modern"] .telemetry-toggle.icbtn:focus-visible { background: var(--m-hover); border-color: var(--m-line); }
+:root[data-ui="modern"] #telemetry[data-collapsible]:not([data-compact]) .vitals > .vital .small:nth-child(2) { padding-right: 0; }
+:root[data-ui="modern"] #telemetry[data-compact] .telemetry-toggle.icbtn { top: 50%; right: 6px; }
+
+/* bar meters: thin rounded ticks */
+:root[data-ui="modern"] .segs { gap: 2px; height: 4px; margin-bottom: 7px; }
+:root[data-ui="modern"] .segs span { border-radius: 2px; background: color-mix(in srgb, var(--color-text) 11%, transparent); }
+:root[data-ui="modern"] .segs span.on { background: color-mix(in srgb, var(--color-text) 62%, transparent); }
+:root[data-ui="modern"] .segs span.warn { background: var(--color-danger); }
+:root[data-ui="modern"] .segs.s5 { height: 3px; margin-top: 5px; }
+:root[data-ui="modern"] .segs.s7 { height: 4px; }
+
+/* panels: bordered cards on the page, spaced by --gap; heading row inside */
+:root[data-ui="modern"] .grid2 { gap: var(--gap); padding: var(--m-pad); background: transparent; }
+:root[data-ui="modern"] .telemetry + * .grid2, :root[data-ui="modern"] .telemetry ~ .grid2 { padding-top: var(--gap); }
+:root[data-ui="modern"] .panel, :root[data-ui="modern"] .aside {
+  background: var(--color-raised); border: 1px solid var(--m-line); border-radius: var(--radius-md); box-shadow: none; overflow: hidden;
+}
+:root[data-ui="modern"] .grid2 > .panel, :root[data-ui="modern"] .grid2 > .aside,
+:root[data-ui="modern"] .settings > .panel, :root[data-ui="modern"] .upview > .panel { border: 1px solid var(--m-line); border-radius: var(--radius-md); box-shadow: none; }
+:root[data-ui="modern"] .settings { gap: var(--gap); padding: var(--m-pad); background: transparent; }
+:root[data-ui="modern"] .split { gap: var(--gap); padding: var(--m-pad); background: transparent; }
+:root[data-ui="modern"] .panel { padding: 16px 18px 18px; }
+:root[data-ui="modern"] .ph { margin-bottom: 10px; align-items: center; }
+:root[data-ui="modern"] .ph h5 { font-size: 13.5px; font-weight: 600; letter-spacing: -0.005em; gap: 8px; }
+:root[data-ui="modern"] .ph h5 .ic { width: 15px; height: 15px; color: var(--m-text-2); }
+:root[data-ui="modern"] .ph .small, :root[data-ui="modern"] .ph .dim { font-size: 11.5px; color: var(--m-text-3); }
+:root[data-ui="modern"] .ph .h800 { font-size: 13px; font-weight: 600; color: var(--m-text-2); }
+:root[data-ui="modern"] .aside h5 { font-size: 15px; }
+:root[data-ui="modern"] .aside :is(svg.spark, .duration-histogram) { border-width: 1px 0; border-color: var(--m-hair); }
+
+:root[data-ui="modern"] .legend { font-size: 11px; gap: 14px; color: var(--m-text-3); }
+:root[data-ui="modern"] .legend i { height: 2px; border-radius: 2px; }
+:root[data-ui="modern"] .chart, :root[data-ui="modern"] .big svg { border-color: var(--m-hair); border-radius: var(--radius-sm); background: color-mix(in srgb, var(--color-text) 2%, transparent); }
+:root[data-ui="modern"] .chart .ymax { font-size: 10px; color: var(--m-text-3); }
+:root[data-ui="modern"] .axis { font-size: 10.5px; color: var(--m-text-3); }
+:root[data-ui="modern"] .chart .tip { border-radius: var(--radius-sm); box-shadow: var(--shadow-md); }
+
+/* edge location chips (Summary › Edge locations band): small cards, not a ruled strip */
+:root[data-ui="modern"] .strip { gap: 6px; background: transparent; padding-bottom: 2px; }
+:root[data-ui="modern"] .chip { background: color-mix(in srgb, var(--color-text) 3%, transparent); border: 1px solid var(--m-hair); border-radius: var(--radius-sm); padding: 6px 8px 7px; width: 74px; }
+:root[data-ui="modern"] .chip b { font-size: 11px; font-weight: 600; }
+:root[data-ui="modern"] .chip span { font-size: 10px; color: var(--m-text-3); }
+:root[data-ui="modern"] .strip .rest { background: transparent; font-size: 10.5px; color: var(--m-text-3); display: flex; align-items: center; }
+/* the edge locations band is a card of its own between the panels and the health graphs */
+:root[data-ui="modern"] .locs { margin: 0 var(--m-pad); padding: 9px 14px; border: 1px solid var(--m-line); border-radius: var(--radius-md); }
+:root[data-ui="modern"] .locs .chip { padding: 4px 8px 5px; }
+:root[data-ui="modern"] #main .sum > .grid2.bb-div { border-bottom: 0; }   /* the .bb-div helper is an ID rule */
+:root[data-ui="modern"] .locs-h b { font-size: 13px; font-weight: 600; }
+:root[data-ui="modern"] .locs-h .small { color: var(--m-text-3); }
+:root[data-ui="modern"] .tc-s b { font-weight: 600; }
+:root[data-ui="modern"] .tc-s .k { color: var(--m-text-3); }
+
+:root[data-ui="modern"] .mini-h { font-size: 11.5px; color: var(--m-text-3); border-bottom: 1px solid var(--m-hair); padding-bottom: 7px; }
+:root[data-ui="modern"] .mini-h.tf-h { margin: 0; padding: 7px 18px; background: var(--color-raised); border-top: 1px solid var(--m-hair); border-bottom: 1px solid var(--m-hair); color: var(--m-text-3); }
+:root[data-ui="modern"] .mini-r { font-size: 12.5px; padding: calc(var(--rp) + 2px) 6px; margin: 0 -6px; border-bottom: 1px solid var(--m-hair); border-radius: 0; }
+:root[data-ui="modern"] .mini-r:last-child { border-bottom: 0; }
+:root[data-ui="modern"] .top-files-panel > .scroll { margin: 0 -18px -18px; padding: 0; }
+:root[data-ui="modern"] .top-files-panel button.mini-r.tf { margin: 0; padding: 8px 18px; border-bottom: 1px solid var(--m-hair); }
+:root[data-ui="modern"] .top-files-panel button.mini-r.tf:last-child { border-bottom: 0; }
+:root[data-ui="modern"] .top-files-panel .tfi { border-radius: 6px; }
+:root[data-ui="modern"] .tf-dir, :root[data-ui="modern"] .tf-meta, :root[data-ui="modern"] .tf-pct, :root[data-ui="modern"] .tf-root { color: var(--m-text-3); opacity: 1; }
+:root[data-ui="modern"] .tf-num > b { color: var(--m-text-2); }
+:root[data-ui="modern"] .tf-num.on > b { color: var(--color-text); }
+:root[data-ui="modern"] .bar { height: 5px; border-radius: 3px; background: color-mix(in srgb, var(--color-text) 62%, transparent); }
+:root[data-ui="modern"] .gauge .row { font-size: 11.5px; color: var(--m-text-2); }
+:root[data-ui="modern"] .gauge .row b { font-size: 12px; }
+:root[data-ui="modern"] .kv > span:nth-child(odd) { color: var(--m-text-3); }
+:root[data-ui="modern"] .logline { border-bottom-color: var(--m-hair); }
+
+/* settings: rows are hairline-separated lists inside the card */
+:root[data-ui="modern"] .settings > .panel, :root[data-ui="modern"] .upview > .panel { padding: 18px 20px 6px; }
+:root[data-ui="modern"] .set-row { padding: 13px 0; border-bottom-color: var(--m-hair); }
+:root[data-ui="modern"] .set-row:last-child { border-bottom: 0; }
+:root[data-ui="modern"] .set-row .h800 { font-size: 13px; }
+:root[data-ui="modern"] .set-row .small { font-size: 12px; color: var(--m-text-3); line-height: 1.5; }
+:root[data-ui="modern"] .set-cat { border-bottom: 1px solid var(--m-hair); }
+:root[data-ui="modern"] .pcard { border-color: var(--m-line); }
+
+/* ================================================================== 6. tables */
+
+:root[data-ui="modern"] .tbar { padding: 10px var(--m-pad); gap: 8px; border-bottom: 1px solid var(--m-hair); }
+:root[data-ui="modern"] .tbar .input { border-radius: var(--radius-sm); }
+:root[data-ui="modern"] .twrap { border: 0; border-radius: 0; }
+:root[data-ui="modern"] .thead {
+  padding: 8px var(--m-pad); font-size: 11.5px; color: var(--m-text-3); border-bottom: 1px solid var(--m-hair);
+  background: var(--color-raised);
+}
+:root[data-ui="modern"] :is(.twrap, .tf-list, .log-table) { --row-hover: var(--m-hover); }
+:root[data-ui="modern"] .trow { padding: var(--rp) var(--m-pad); font-size: 12.5px; border-bottom: 1px solid var(--m-hair); }
+:root[data-ui="modern"] .trow.sel { background: color-mix(in srgb, var(--color-accent) 9%, transparent) !important; box-shadow: inset 2px 0 0 var(--color-accent); }
+:root[data-ui="modern"] .trow .pill { border-radius: 99px; min-height: 21px; padding: 1px 9px; }
+:root[data-ui="modern"] .empty { color: var(--m-text-3); }
+
+/* ================================================================== 7. tabs, menus, dialogs */
+
+:root[data-ui="modern"] .tabs, :root[data-ui="modern"] .hubtabs { border-bottom: 1px solid var(--m-hair); gap: 2px; }
+:root[data-ui="modern"] .hubtabs { padding: 0 calc(var(--m-pad) - 6px); }
+:root[data-ui="modern"] .tabs button {
+  flex: 0 0 auto; padding: 10px 14px; font-size: 12.5px; font-weight: 500; color: var(--m-text-3); background: transparent;
+  box-shadow: inset 0 -2px 0 transparent; border-radius: 0; transition: color .14s ease, box-shadow .2s var(--m-ease);
+}
+:root[data-ui="modern"] .tabs button:hover { color: var(--color-text); }
+:root[data-ui="modern"] .tabs button.on { background: transparent; color: var(--color-accent-700); font-weight: 600; box-shadow: inset 0 -2px 0 var(--control-selected); }
+
+:root[data-ui="modern"] :is(.menu, .pal, .dlg) { border-color: var(--m-line); box-shadow: var(--shadow-lg), 0 0 0 1px var(--m-hair); }
+:root[data-ui="modern"] .menu { border-radius: var(--radius-md); padding: 4px 0; }
+:root[data-ui="modern"] .menu .mh { border-bottom: 1px solid var(--m-hair); }
+:root[data-ui="modern"] .menu button { margin: 0 4px; width: calc(100% - 8px); border-radius: var(--radius-sm); padding: 6px 10px; font-size: 12.5px; }
+:root[data-ui="modern"] .menu button:hover, :root[data-ui="modern"] .pal button:hover, :root[data-ui="modern"] .pal button.hi { background: var(--m-press); }
+:root[data-ui="modern"] .menu button.sep { border-top: 1px solid var(--m-hair); border-radius: 0 0 var(--radius-sm) var(--radius-sm); margin-top: 4px; }
+:root[data-ui="modern"] .menu button.danger:hover { background: color-mix(in srgb, var(--color-danger) 14%, transparent); }
+:root[data-ui="modern"] .pal .pin { border-bottom: 1px solid var(--m-hair); }
+:root[data-ui="modern"] .pal input { font-weight: 500; font-size: 15.5px; }
+:root[data-ui="modern"] .pal button { border-bottom: 0; font-weight: 500; font-size: 13px; }
+:root[data-ui="modern"] .dlg .acts { border-top: 1px solid var(--m-hair); }
+:root[data-ui="modern"] .toast { box-shadow: var(--shadow-lg); }
+
+/* ================================================================== 8. small screens */
+
+/* the sidebar becomes a horizontal strip: no guides or side markers, the selected entry gets an underline instead */
+@media (max-width: 1100px) {
+  :root[data-ui="modern"] .side { border-right: 0; border-bottom: 1px solid var(--m-line); }
+  :root[data-ui="modern"] nav { padding: 5px 10px; gap: 2px; }
+  :root[data-ui="modern"] .nav-item, :root[data-ui="modern"] .nav-child { grid-template-columns: 17px auto auto; padding: 0 11px; min-height: 34px; }
+  :root[data-ui="modern"] .nav-drop { grid-template-columns: 17px auto auto 14px; }
+  :root[data-ui="modern"] .nav-child::before, :root[data-ui="modern"] .nav-child.on::before { display: none; }
+  :root[data-ui="modern"] .nav-item .mark, :root[data-ui="modern"] .nav-child .mark {
+    left: 11px; right: 11px; top: auto; bottom: 0; width: auto; height: 2px; border-radius: 2px 2px 0 0;
+  }
+  :root[data-ui="modern"] .nav-group:has(.nav-child) { padding-bottom: 0; }
+}
+
+@media (max-width: 760px) {
+  :root[data-ui="modern"] .app { --gap: 8px; }
+  :root[data-ui="modern"] { --m-pad: 12px; }
+  :root[data-ui="modern"] header { height: auto; min-height: 52px; padding: 8px var(--m-pad); }
+  :root[data-ui="modern"] header > .min-w0 { max-width: none; }
+  :root[data-ui="modern"] .telemetry:not([data-compact]), :root[data-ui="modern"] .kpis { margin-left: var(--m-pad); margin-right: var(--m-pad); }
+  :root[data-ui="modern"] .vital .val { font-size: 22px; }
+}
+
+/* ================================================================== 9. views: every ruled grid becomes cards
+   dashboard.css ends with a "one look in every view" layer that flattens the content area into hairline-split surfaces:
+   1px gaps and no padding on every view grid, and #main ID rules (specificity 1,1,0, beyond any class rule above) that
+   square off and outline every panel. In Modern only, this section undoes that layer with :root[data-ui="modern"] #main ...
+   (1,3,0): every surface in the content area is its own rounded card on the page, with --gap between the cards and --m-pad
+   around them. Backgrounds of <main> itself are left alone, so the glass rules in themes.css still apply over a background. */
+
+/* view pages and grids: the page shows between the cards */
+:root[data-ui="modern"] :is(.ins, .upview, .admin-page, .sys-page, .account-layout, .net-content, .challenger-page, .wh-page, .fm) {
+  gap: var(--gap); padding: var(--m-pad); background: transparent;
+}
+:root[data-ui="modern"] :is(.sys-grid, .challenger-top, .antab .grid2, .net-stats, .net-overview-grid, .net-settings-grid,
+  .net-tunnel-layout, .net-expose-grid, .wh-body, .wh-col) { gap: var(--gap); padding: 0; background: transparent; }
+:root[data-ui="modern"] .antab { gap: var(--gap); padding: var(--gap) var(--m-pad) var(--m-pad); background: transparent; }
+:root[data-ui="modern"] .fgrid { gap: var(--gap); padding: var(--m-pad); background: transparent; }
+:root[data-ui="modern"] .fgrid > * { border-radius: var(--radius-md); overflow: hidden; }
+/* the analyser's top row keeps gap 0: its drag handles (.an-grip) are the gutters between the cards */
+:root[data-ui="modern"] #main .angrid { padding: var(--gap) var(--m-pad) 0; background: transparent; }
+
+/* the cards */
+:root[data-ui="modern"] #main :is(.panel, .net-stat, .net-panel, .account-list, .ide-workspace) {
+  border: 1px solid var(--m-line); border-radius: var(--radius-md); box-shadow: none;
+}
+:root[data-ui="modern"] .fm > * { border: 1px solid var(--m-line); border-radius: var(--radius-md); overflow: hidden; background: var(--color-raised); }
+:root[data-ui="modern"] .ins > .panel { min-height: 240px; }
+/* KPI cells live inside one hairline card (section 5), so they lose the outline the flat layer drew around each */
+:root[data-ui="modern"] #main .kpis > div { border: 0; border-radius: 0; box-shadow: none; }
+/* a KPI row inside a padded page (System) already has the page gutter around it */
+:root[data-ui="modern"] :is(.sys-page, .admin-page, .net-content) > .kpis { margin: 0; }
+/* tables, callouts and the analyser's tab bar get their corners back */
+:root[data-ui="modern"] #main :is(.twrap, .admin-table-wrap, .net-callout, .net-result, .admin-callout, .antab > .tbar) { border-radius: var(--radius-sm); }
+:root[data-ui="modern"] #main pre { border-radius: var(--radius-sm); }
+/* setup notes (Edge without a Cloudflare token, and the like): a card instead of loose text on the page */
+:root[data-ui="modern"] #main .setup { margin: var(--m-pad); padding: 20px 22px; border: 1px solid var(--m-line); border-radius: var(--radius-md); background: var(--color-raised); }
+:root[data-ui="modern"] .setup h5 { font-size: 15px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+:root[data-ui="modern"] .setup :is(pre, code) { border-radius: var(--radius-sm); border-color: var(--m-hair); }
+:root[data-ui="modern"] #main .wh-side { gap: var(--gap); background: transparent; } /* #main: also beats the glass veil in themes.css; here it only holds cards */
+:root[data-ui="modern"] #main .CodeMirror { border-radius: var(--radius-sm); }
+:root[data-ui="modern"] .wh-savebar { border-radius: var(--radius-md); border: 1px solid var(--m-line); }
+
+/* Challenger: the emergency card keeps its warning colour as a border instead of a heavy top bar */
+:root[data-ui="modern"] #main .challenger-emergency { box-shadow: none; border: 1px solid color-mix(in srgb, #e5483b 38%, var(--m-line)); }
+:root[data-ui="modern"] #main .challenger-emergency.is-active { box-shadow: 0 0 0 1px #e5483b; border-color: #e5483b; }
+:root[data-ui="modern"] .challenger-emergency-badge { border-radius: 99px; padding: 4px 9px; letter-spacing: .06em; }
+:root[data-ui="modern"] .challenger-emergency .challenger-emergency-button { border-radius: var(--radius-sm); }
+:root[data-ui="modern"] .challenger-duration { font-weight: 600; }
+:root[data-ui="modern"] .challenger-metrics strong { font-weight: 600; }
+:root[data-ui="modern"] .challenger-warning { border-radius: var(--radius-md); }
+
+@media (max-width: 760px) {
+  :root[data-ui="modern"] :is(.ins, .upview, .admin-page, .sys-page, .account-layout, .net-content, .challenger-page, .wh-page, .fm, .fgrid) { padding: var(--gap); }
+  :root[data-ui="modern"] #main .angrid { padding: var(--gap) var(--gap) 0; }
+}
+
+/* Loading telemetry & outline placeholders in Modern cards */
+:root[data-ui="modern"] .ld-card { border-color: var(--m-line); border-radius: var(--radius-md); background: var(--color-raised); }
+:root[data-ui="modern"] .ld-card.overlay { background: var(--glass-solid, color-mix(in srgb, var(--color-raised) 94%, var(--color-bg))); }
+:root[data-ui="modern"] .ld-chip { border-radius: 99px; padding: 2px 9px; border-color: var(--m-hair); }
+:root[data-ui="modern"] .ld-facts, :root[data-ui="modern"] .ld-trace { border-top-color: var(--m-hair); }
+:root[data-ui="modern"] .big-outline { border-radius: var(--radius-sm); border-color: var(--m-line); }
+:root[data-ui="modern"] .net-head { padding: 0 var(--m-pad); border-bottom: 1px solid var(--m-hair); }
+:root[data-ui="modern"] .loading-wrap { padding: var(--m-pad); }
+:root[data-ui="modern"] .sum > .grid2.cols-135,
+:root[data-ui="modern"] .sum > .grid2:has(.tc-loading) { min-height: 300px; }
+:root[data-ui="modern"] .tc .tc-body,
+:root[data-ui="modern"] .tc-loading .tc-body { min-height: 190px; }
+/* phones stack the chart under its figures: keep the classic tall plot (dashboard.css, max-width 720px) */
+@media (max-width: 720px) { :root[data-ui="modern"] :is(.tc, .tc-loading) .tc-body { min-height: 360px; } }
+@media (max-width: 1100px) { :root[data-ui="modern"] .side nav { min-height: 44px; } }
+@media (max-width: 760px) { :root[data-ui="modern"] #foot:empty { min-height: 31px; } }

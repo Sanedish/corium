@@ -16,7 +16,10 @@ Config: <home>/strata.json (see core.DEFAULTS). First run: `python setup.py`, or
 """
 import json
 import base64
+import collections
 import hashlib
+import hmac
+import html
 import ipaddress
 import os
 import re
@@ -30,26 +33,35 @@ import traceback
 import urllib.parse
 from http.server import BaseHTTPRequestHandler
 
+import admin_health
 import alerts
 import analyze
 import anubis
+import assets
 import backup
 import accounts
 import auth
+import automation
 import cloudflare
 import compress
 import core
+import design_api
+import design_studio
 import feed
 import files
 import instance
 import gate
+import hooks
 import mailtpl
 import media_bridge
-import usage
+import file_metadata
+import media_transcode
 import network
 import office
 import rollup
 import rules
+import usage
+import watermark
 from core import CFG, log
 
 try:  # dev-only extensions in the git-ignored local/ folder: production has none
@@ -65,15 +77,16 @@ if local is not None and getattr(local, "__file__", None) is None:
 
 STATIC = os.path.join(core.ROOT, "static")
 LOCAL_STATIC = os.path.join(core.ROOT, "local", "static")  # its .css / .js join index.html (<!--LOCAL-->)
-PUBLIC_STATIC = {"/styles.css", "/favicon.ico", "/login.js", "/boot.js", "/custom.css"}
-BRAND_FILES = ("custom.css", "brand.png")  # Settings › Branding: a copy in the instance home replaces the built-in file
-CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
-       "font-src https://fonts.gstatic.com; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
-       "frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
+PUBLIC_STATIC = {"/styles.css", "/themes.css", "/auth.css", "/favicon.ico", "/favicon.svg", "/login.js", "/boot.js",
+                 "/custom.css", "/brand.png", "/erik.webp", "/fonts/archivo-latin.woff2", "/fonts/inter-latin.woff2"}
+BRAND_FILES = ("custom.css", "brand.png", "favicon.ico")  # Settings › Branding: a copy in the instance home replaces the built-in file
+CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+       "font-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; "
+       "object-src 'none'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 RAW_CSP = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'"
 TYPES = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
          ".css": "text/css; charset=utf-8", ".svg": "image/svg+xml", ".ico": "image/x-icon", ".png": "image/png",
-         ".webp": "image/webp", ".jpg": "image/jpeg", ".json": "application/json"}
+         ".webp": "image/webp", ".jpg": "image/jpeg", ".json": "application/json", ".woff2": "font/woff2"}
 DUMMY_HASH = auth.hash_password(secrets.token_urlsafe(24))  # login timing for accounts without a password
 IDE_LOCK = threading.RLock()
 IDE_EXTS = {".py", ".js", ".mjs", ".cjs", ".css", ".html", ".htm", ".json", ".md", ".svg", ".txt", ".xml"}
@@ -86,6 +99,7 @@ SETUP_ERRORS = {"user": "Usernames are 2 to 60 letters, digits, dots, dashes or 
                 "repeat": "The two passwords don't match.",
                 "email": "Enter a valid e-mail address.",
                 "mail": "Enter a sender address and an SMTP server or a Resend API key, or use an authenticator app instead.",
+                "dashboard_url": "Enter an HTTPS dashboard URL with no path, or leave the field blank.",
                 "totp": "That code didn't match. Enter the code your app shows now.",
                 "factor": "Choose how you get your sign-in code."}
 SETUP_FACTOR = '''<fieldset class="factor"><legend>Sign-in code</legend>
@@ -119,6 +133,27 @@ def owner_mail_ready():
     return mail_configured() and bool(accounts.EMAIL_RE.fullmatch(str(owner.get("email") or "")))
 
 
+def mask_email_hint(email):
+    """Mask an e-mail address, keeping at most 2 prefix chars and a slightly off star count."""
+    local, _, domain = str(email or "").strip().lower().partition("@")
+    prefix = local[:2] if len(local) > 2 else local[:1] if len(local) > 1 else ""
+    hidden = max(1, len(local) - len(prefix))
+    offset = (-2, -1, 1, 2)[hashlib.sha256(email.encode("utf-8")).digest()[0] % 4]
+    stars = max(3, min(10, hidden + offset))
+    if stars == hidden:
+        stars = stars - 1 if stars > 3 else stars + 1
+    return "%s%s@%s" % (prefix, "*" * stars, domain)
+
+
+def _pending_email_fallback(pend):
+    """Return the normalized e-mail for a pending TOTP login when mail fallback is available."""
+    if not pend or pend.get("step") != "app" or not mail_configured():
+        return ""
+    acct = accounts.get(pend.get("user")) or {}
+    email = str(acct.get("email") or "").strip().lower()
+    return email if accounts.EMAIL_RE.fullmatch(email) else ""
+
+
 def trust_bind(acct):
     """What a trusted browser stays bound to: a new owner password or a new authenticator app ends the trust."""
     return "%s|%s" % (acct.get("password_hash") or "", CFG["auth"].get("totp_secret") or "")
@@ -142,7 +177,18 @@ def setup_factor():
 
 
 class DBSessions(auth.Sessions):
-    """Sessions that survive a restart: only sha256(token) is stored, the token itself stays in the cookie."""
+    """Sessions that survive a restart: only sha256(token) is stored, the token itself stays in the cookie.
+
+    A revocation (drop / drop_user) is only reported as done once the database has it: a failed DELETE raises, and
+    until a later one succeeds the cache refuses the affected sessions (`dead` hashes, `revoked` users), so a cache miss
+    can't load them back. Cache fills from SQLite and revocations take `fill` in turn: a fill that read its row before
+    a revocation can't publish it after."""
+
+    def __init__(self, hours):
+        super().__init__(hours)
+        self.fill = threading.RLock()
+        self.dead = set()   # token hashes whose DELETE did not reach the database
+        self.revoked = {}   # user (lower case) -> time of a drop_user whose DELETE did not reach the database
 
     def load(self):
         db = core.connect()
@@ -154,15 +200,20 @@ class DBSessions(auth.Sessions):
         finally:
             db.close()
 
-    def _write(self, sql, args):
+    def _write(self, sql, args, strict=False):
         db = core.connect()
         try:
             with db:
                 db.execute(sql, args)
         except Exception:
             log("session store error:\n" + traceback.format_exc())
+            if strict:
+                raise files.FileError(503, "the sign-out could not be saved; the sessions stay blocked until it is - try again")
         finally:
             db.close()
+
+    def _refused(self, h, user, created):
+        return h in self.dead or (created or 0) <= self.revoked.get(str(user or "").lower(), 0)
 
     def create(self, user, ip, ttl=None):
         tok = super().create(user, ip, ttl)
@@ -179,19 +230,22 @@ class DBSessions(auth.Sessions):
         if not token:
             return None
         h = auth.token_hash(token)
-        db = core.connect()
-        try:
-            row = db.execute("SELECT user, exp, ip, created, ttl FROM session WHERE hash=? AND exp > ?",
-                             [h, time.time()]).fetchone()
-            if row:
-                user, exp, ip, created, ttl = row
-                with self.lock:
-                    s = {"user": user, "exp": exp, "ip": ip, "created": created, "ttl": ttl, "attempts": 0, "saved": exp}
-                    self.by_hash[h] = s
-                return s
-        finally:
-            db.close()
-        return None
+        with self.fill:  # no revocation between reading the row and publishing it
+            db = core.connect()
+            try:
+                row = db.execute("SELECT user, exp, ip, created, ttl FROM session WHERE hash=? AND exp > ?",
+                                 [h, time.time()]).fetchone()
+            finally:
+                db.close()
+            if not row:
+                return None
+            user, exp, ip, created, ttl = row
+            if self._refused(h, user, created):
+                return None
+            with self.lock:
+                s = {"user": user, "exp": exp, "ip": ip, "created": created, "ttl": ttl, "attempts": 0, "saved": exp}
+                self.by_hash[h] = s
+            return s
 
     def check(self, token):
         user = super().check(token)
@@ -204,13 +258,24 @@ class DBSessions(auth.Sessions):
         return user
 
     def drop(self, token):
-        super().drop(token)
-        if token:
-            self._write("DELETE FROM session WHERE hash=?", [auth.token_hash(token)])
+        """End one session. Raises FileError(503) when the database keeps it (the cache refuses it meanwhile)."""
+        if not token:
+            return
+        h = auth.token_hash(token)
+        with self.fill:
+            self.dead.add(h)
+            super().drop(token)
+            self._write("DELETE FROM session WHERE hash=?", [h], strict=True)
+            self.dead.discard(h)
 
     def drop_user(self, user):
-        super().drop_user(user)
-        self._write("DELETE FROM session WHERE user=? COLLATE NOCASE", [user])
+        """End every session of `user`. Raises FileError(503) when the database keeps them (refused meanwhile)."""
+        key = str(user or "").lower()
+        with self.fill:
+            self.revoked[key] = time.time()
+            super().drop_user(user)
+            self._write("DELETE FROM session WHERE user=? COLLATE NOCASE", [user], strict=True)
+            self.revoked.pop(key, None)  # the rows are gone (an earlier failed revocation's too)
 
 
 class App:
@@ -220,6 +285,32 @@ class App:
     pending = auth.Sessions(0.1)  # half-authenticated logins waiting for the 2FA code (6 minutes)
     enrol = {}                    # user -> (secret, expires) while setting up 2FA
     limiter = auth.Limiter()
+    auth_gen = {}                 # user (lower case) -> revocation count since start (pending logins carry theirs)
+    auth_lock = threading.RLock()  # revocations vs. issuing a session from a pending login
+
+
+def first_factor(user):
+    """What a pending login's password check stood on: the account's revocation generation and password. A pending
+    login whose first_factor() no longer matches was overtaken by a revocation or a password change or reset."""
+    acct = accounts.get(user) or {}
+    with App.auth_lock:
+        gen = App.auth_gen.get(str(user or "").lower(), 0)
+    return "%d:%s" % (gen, hashlib.sha256(str(acct.get("password_hash") or "").encode()).hexdigest()[:32])
+
+
+def pending_current(pend):
+    return bool(pend) and bool(pend.get("ff")) and hmac.compare_digest(pend["ff"], first_factor(pend["user"]))
+
+
+def revoke_user(user):
+    """Sign `user` out everywhere and void what a sign-in in progress has: pending 2FA logins and e-mailed codes.
+    Raises FileError(503) when the database keeps the sessions (they are refused meanwhile)."""
+    with App.auth_lock:
+        key = str(user or "").lower()
+        App.auth_gen[key] = App.auth_gen.get(key, 0) + 1
+        App.pending.drop_user(user)
+        accounts.drop_codes(user)
+        App.sessions.drop_user(user)
 
 
 class CountingReader:
@@ -264,7 +355,8 @@ def instance_info():
             "home": core.HOME, "code": core.ROOT, "config": core.CONFIG_PATH,
             "token_env": inst.get("token_env") or "CF_API_TOKEN", "cloudflared_config": CFG["cloudflared_config"],
             "cloudflared_metrics": CFG["cloudflared_metrics"], "dry_run": bool(inst.get("dry_run")),
-            "tunnel_restart": inst.get("tunnel_restart") or {}, "version": core.VERSION, "update": newer_release()}
+            "tunnel_restart": inst.get("tunnel_restart") or {}, "version": core.VERSION,
+            "release_name": core.RELEASE_NAME, "release_theme": core.RELEASE_THEME, "update": newer_release()}
 
 
 def newer_release():
@@ -274,15 +366,18 @@ def newer_release():
         rel = core.get_meta(db, "latest_release") or {}
     finally:
         db.close()
-    newer = core.version_tuple(rel.get("tag")) > core.version_tuple(core.VERSION)
-    return {"tag": rel["tag"], "url": rel["url"]} if newer else None
+    tag = rel.get("tag") or ""
+    repo = CFG["instance"].get("update_repo") or ""
+    comparable = (rel.get("repo") == repo and re.fullmatch(r"v?\d+(?:\.\d+){1,2}", tag)
+                  and str(rel.get("url") or "").startswith("https://"))
+    newer = comparable and core.version_tuple(tag) > core.version_tuple(core.VERSION)
+    return {"tag": tag, "url": rel["url"]} if newer else None
 
 
 def icon_sprite():
     """static/icons.svg inlined into the dashboard: an external <use href="icons.svg#..."> stays blank until that file
     has been fetched again, which left icons missing from freshly rendered buttons."""
-    with open(os.path.join(STATIC, "icons.svg"), encoding="utf-8") as f:
-        return f.read().replace('style="display:none"', 'aria-hidden="true" style="position:absolute;width:0;height:0;overflow:hidden"', 1)
+    return assets.get_icon_sprite(os.path.join(STATIC, "icons.svg"))
 
 
 def local_assets():
@@ -291,18 +386,51 @@ def local_assets():
         return ""
     names = sorted(os.listdir(LOCAL_STATIC))
     return "".join(['<link rel="stylesheet" href="/%s">' % n for n in names if n.endswith(".css")] +
-                   ['<script src="/%s"></script>' % n for n in names if n.endswith(".js")])
+                   ['<script src="/%s" defer></script>' % n for n in names if n.endswith(".js")])
+
+
+def brand_logo(cls, width, size):
+    """The logo beside the name: the site's own (Settings › Branding, <home>/brand.png), else Corium's bar mark
+    (static/brand.svg) inline, so it takes the text colour and needs no background."""
+    if os.path.isfile(core.home_path("brand.png")):
+        v = assets.asset_versions(STATIC, core.HOME).get("brand.png", "1")
+        return '<img%s src="/brand.png?w=%d&v=%s" alt="" width="%d" height="%d" decoding="async">' % (
+            ' class="%s"' % cls if cls else "", width, v, size, size)
+    svg = read_file(os.path.join(STATIC, "brand.svg"), "r", "utf-8").strip()
+    return svg.replace("<svg ", '<svg class="%s" width="%d" height="%d" ' % (" ".join(filter(None, (cls, "brand-mark"))), size, size), 1)
+
+
+def favicon_links(vers):
+    """The browser icon: the site's own favicon.ico (Settings › Branding) alone, else Corium's bar mark on a transparent
+    background - favicon.svg (dark bars on light browser chrome, light ones on dark) with favicon.ico as the fallback."""
+    ico = '<link rel="icon" href="/favicon.ico?v=%s" sizes="any">' % vers.get("favicon.ico", "1")
+    if os.path.isfile(core.home_path("favicon.ico")):
+        return ico
+    return ico + '<link rel="icon" href="/favicon.svg?v=%s" type="image/svg+xml">' % vers.get("favicon.svg", "1")
 
 
 def page_vars():
     """Placeholders filled into the HTML pages (index.html carries the instance info for the scripts)."""
     import html
     info = instance_info()
+    version_label = html.escape(" · ".join(filter(None, (info["version"], info["release_name"]))))
+    vers = assets.asset_versions(STATIC, core.HOME)
+    custom_path = core.home_path("custom.css") if os.path.isfile(core.home_path("custom.css")) else os.path.join(STATIC, "custom.css")
+    custom_tag = '<link rel="stylesheet" href="/custom.css?v=%s">' % vers.get("custom.css", "1") if assets.custom_css_nonempty(custom_path) else ""
     return {"{{SITE}}": html.escape(info["name"]), "{{INSTANCE}}": html.escape(json.dumps(info), quote=True),
+            "{{ASSET_VERSIONS}}": html.escape(json.dumps(vers, separators=(",", ":")), quote=True),
+            "{{V_CORE_CSS}}": vers.get("core.css", "1"), "{{V_CORE_JS}}": vers.get("core.js", "1"),
+            "{{V_BOOT_JS}}": vers.get("boot.js", "1"), "{{V_STYLES_CSS}}": vers.get("styles.css", "1"),
+            "{{V_THEMES_CSS}}": vers.get("themes.css", "1"), "{{V_AUTH_CSS}}": vers.get("auth.css", "1"),
+            "{{V_LOGIN_JS}}": vers.get("login.js", "1"), "{{V_BRAND}}": vers.get("brand.png", "1"),
+            "{{V_FAVICON}}": vers.get("favicon.ico", "1"), "<!--FAVICON-->": favicon_links(vers),
+            "<!--BRAND_LOGO-->": brand_logo("", 64, 26), "<!--BRAND_LOGO_AUTH-->": brand_logo("brand-logo", 96, 38),
+            "<!--CUSTOM_CSS-->": custom_tag,
             "{{ACCENT}}": html.escape(info["accent"] or ""), "{{BRAND}}": html.escape(info["brand"]),
             "<!--LOCAL-->": local_assets(),
+            "<!--LOGIN_APPEARANCE-->": login_appearance(),
             "<!--LOGIN_TEXT-->": '<p class="foot">%s</p>' % html.escape(info["login_text"]) if info["login_text"] else "",
-            "<!--VERSION-->": "Corium %s%s" % (html.escape(info["version"]), ' · <a href="%s" target="_blank" rel="noopener">%s available</a>' % (
+            "<!--VERSION-->": "Corium %s%s" % (version_label, ' · <a href="%s" target="_blank" rel="noopener">%s available</a>' % (
                 html.escape(info["update"]["url"]), html.escape(info["update"]["tag"])) if info["update"] else "")}
 
 
@@ -312,18 +440,50 @@ def read_file(path, mode="rb", encoding=None):
         return f.read()
 
 
+def login_appearance():
+    """Render only validated colors into the sign-in pages; custom.css still takes precedence."""
+    inst = CFG.get("instance") or {}
+    bg = inst.get("login_background") or ""
+    accent = inst.get("login_accent") or ""
+    rules = []
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", str(bg)):
+        rules.append(".wrap{background-color:%s;background-image:none}" % bg)
+    if re.fullmatch(r"#[0-9a-fA-F]{6}", str(accent)):
+        rules.append(".wrap{--color-accent:%s}" % accent)
+    return "<style>%s</style>" % "".join(rules) if rules else ""
+
+
 def branding():
     """Settings › Branding: what the editor shows (name and sign-in text live in strata.json, files in the home)."""
     css = core.home_path("custom.css")
     return {"brand": CFG["instance"].get("brand") or "", "login_text": CFG["instance"].get("login_text") or "",
             "css": read_file(css, "r", "utf-8") if os.path.isfile(css) else "",
-            "logo": os.path.isfile(core.home_path("brand.png"))}
+            "logo": os.path.isfile(core.home_path("brand.png")),
+            "favicon": os.path.isfile(core.home_path("favicon.ico")),
+            "login_background": CFG["instance"].get("login_background") or "",
+            "login_accent": CFG["instance"].get("login_accent") or "",
+            "stats_appearance": CFG["instance"].get("stats_appearance") is not None,
+            "watermark": bool(CFG["instance"].get("watermark", True))}
 
 
-def save_branding(b):
+def save_branding(b, user=None):
     inst = {k: str(b[k] or "").strip()[:n] for k, n in (("brand", 40), ("login_text", 300)) if k in b}
-    if inst:
-        core.save_config({"instance": inst})
+    watermark_changed = False
+    if "watermark" in b:
+        wm_val = bool(b["watermark"])
+        watermark_changed = wm_val != bool(CFG["instance"].get("watermark", True))
+        inst["watermark"] = wm_val
+    if "stats_appearance" in b:
+        appearance = b["stats_appearance"]
+        if appearance is not None and not isinstance(appearance, dict):
+            raise files.FileError(400, "Choose a valid stats page appearance")
+        inst["stats_appearance"] = instance.stats_appearance(appearance) if appearance is not None else None
+    for key in ("login_background", "login_accent"):
+        if key in b:
+            color = str(b[key] or "").strip()
+            if color and not re.fullmatch(r"#[0-9a-fA-F]{6}", color):
+                raise files.FileError(400, "Choose a valid color in #RRGGBB format")
+            inst[key] = color.lower()
     files_ = {}
     if "css" in b:
         files_["custom.css"] = str(b["css"] or "").encode("utf-8")
@@ -331,11 +491,33 @@ def save_branding(b):
         files_["brand.png"] = base64.b64decode(b["logo"] or "", validate=True)
         if files_["brand.png"] and files_["brand.png"][:8] != bytes.fromhex("89504e470d0a1a0a"):  # PNG signature
             raise files.FileError(415, "the logo has to be a PNG")
+    if "favicon" in b:
+        data = base64.b64decode(b["favicon"] or "", validate=True)
+        if data:
+            count = int.from_bytes(data[4:6], "little") if len(data) >= 6 else 0
+            if data[:4] != b"\x00\x00\x01\x00" or not 1 <= count <= 64 or len(data) < 6 + 16 * count:
+                raise files.FileError(415, "the favicon has to be an ICO file")
+            for i in range(count):
+                entry = data[6 + 16 * i:22 + 16 * i]
+                size, offset = int.from_bytes(entry[8:12], "little"), int.from_bytes(entry[12:16], "little")
+                if not size or offset < 6 + 16 * count or offset + size > len(data):
+                    raise files.FileError(415, "the favicon has an invalid image entry")
+        files_["favicon.ico"] = data
     for name, data in files_.items():
         if len(data) > 256 << 10:
-            raise files.FileError(413, "%s is larger than 256 KB" % ("the logo" if name == "brand.png" else "the CSS"))
+            raise files.FileError(413, "%s is larger than 256 KB" % ({"brand.png": "the logo", "favicon.ico": "the favicon"}.get(name, "the CSS")))
+    if inst:
+        old_wm = bool(CFG["instance"].get("watermark", True))
+        core.save_config({"instance": inst})
+        if watermark_changed and CFG.get("caddyfile") and os.path.isfile(CFG["caddyfile"]):
+            try:
+                rules.mutate(user or "admin", "public page watermark", lambda db: None)
+            except Exception:
+                core.save_config({"instance": {"watermark": old_wm}})
+                raise
+    for name, data in files_.items():
         full = core.home_path(name)
-        if not data:  # empty: back to the built-in logo / no custom CSS
+        if not data:  # empty: use the built-in asset
             if os.path.isfile(full):
                 os.remove(full)
             continue
@@ -343,6 +525,99 @@ def save_branding(b):
             f.write(data)
         os.replace(full + ".tmp", full)
     return branding()
+
+
+def audio_player_settings():
+    """Settings > Audio Player: administrator-controlled site-wide defaults for player/player.html."""
+    ap = CFG.get("audio_player") or {}
+    return {"auto_lyrics": bool(ap.get("auto_lyrics", False))}
+
+
+def transcoding_settings():
+    gpu_info = {"available": False}
+    try:
+        m_dir = os.path.join(core.ROOT, "media")
+        if m_dir not in sys.path:
+            sys.path.insert(0, m_dir)
+        import gpu_compute
+        gpu_info = gpu_compute.status()
+    except Exception:
+        pass
+    img_cfg = (CFG.get("media") or {}).get("image") or {}
+    return {"settings": CFG["media"]["transcoding"], "sources": media_transcode.AUDIO_INPUTS,
+            "audio": media_transcode.AUDIO_OUTPUTS, "images": media_transcode.IMAGE_OUTPUTS,
+            "bitrates": media_transcode.BITRATES, "gpu": gpu_info,
+            "image_compress": bool(img_cfg.get("auto_compress", True)),
+            "image_format": str(img_cfg.get("auto_format") or "webp"),
+            "image_max_mp": int(img_cfg.get("max_mp") or 150)}
+
+
+def metadata_settings():
+    """Settings > Metadata: global scrub/location policy, CDN replacement fields, and per-file overrides."""
+    raw = (CFG.get("media") or {}).get("metadata") or file_metadata.DEFAULTS
+    try:
+        cur = file_metadata.settings(raw)
+    except ValueError:
+        cur = json.loads(json.dumps(file_metadata.DEFAULTS))
+    db = core.connect()
+    try:
+        overrides = rules.list_metadata_overrides(db)
+    finally:
+        db.close()
+    return {
+        "settings": cur,
+        "overrides": overrides,
+        "brand": (CFG.get("instance") or {}).get("brand") or "Corium",
+        "hosts": list((CFG.get("public") or {}).get("hosts") or []),
+        "placeholders": list(file_metadata.PLACEHOLDERS),
+        "standard_fields": list(file_metadata.STANDARD_FIELDS),
+        "scrub_extensions": list(file_metadata.SCRUB_EXT),
+    }
+
+
+def file_metadata_view(mid, rel):
+    """Files > Inspector > Metadata: extracted metadata/location, album art info, and effective policy."""
+    m = files.get_mount(mid)
+    full, parts = files.resolve(m, rel)
+    if not parts or not os.path.isfile(full):
+        raise files.FileError(404, "file not found")
+    norm = files.rel_of(parts)
+    tools = (CFG.get("media") or {}).get("tools") or {}
+    info = file_metadata.inspect_file(full, tools=tools)
+    raw = (CFG.get("media") or {}).get("metadata") or file_metadata.DEFAULTS
+    try:
+        meta_conf = file_metadata.settings(raw)
+    except ValueError:
+        meta_conf = json.loads(json.dumps(file_metadata.DEFAULTS))
+    ov = rules.metadata_overrides()
+    policy = file_metadata.resolve_policy(meta_conf, m["id"], norm, ov)
+    sample_host = (m.get("hosts") or [None])[0] or ((CFG.get("public") or {}).get("hosts") or [""])[0] or ""
+    url_path = ("" if (m.get("prefix") or "/") == "/" else m["prefix"].rstrip("/")) + norm
+    stamp = file_metadata.render_stamp(
+        meta_conf, host=sample_host, rel=url_path, brand=(CFG.get("instance") or {}).get("brand") or ""
+    )
+    return dict(info, mount=m["id"], path=norm, policy=policy, stamp_preview=stamp)
+
+
+def _apply_metadata_configs(user, reason, db_fn=None):
+    """Persist optional DB change and refresh Caddy/Transform/Media configs safely."""
+    if CFG.get("caddyfile") and os.path.isfile(CFG["caddyfile"]):
+        rules.mutate(user, reason, db_fn or (lambda db: None))
+        return
+    if db_fn is not None:
+        db = core.connect()
+        try:
+            with db:
+                db_fn(db)
+            mounts = core.mounts(refresh=True)
+            rules.write_transform_config(mounts, db)
+            rules.media("config", mounts, db)
+        finally:
+            db.close()
+    else:
+        mounts = core.mounts(refresh=True)
+        rules.write_transform_config(mounts)
+        rules.media("config", mounts)
 
 
 def smart_home(user):
@@ -370,16 +645,100 @@ def purge_now(result):
     return result
 
 
+# Short-lived progress for active statistics requests, isolated by account and unpredictable request id.
+_stats_progress = {}
+_stats_progress_lock = threading.Lock()
+
+
+def run_with_progress(user, q, kind, fn):
+    token = q.get("progress", "")
+    if not re.fullmatch(r"[a-f0-9]{32}", token):
+        return fn(None)
+    key = (user, token)
+    now = time.monotonic()
+    with _stats_progress_lock:
+        for k, v in list(_stats_progress.items()):
+            if now - v["updated"] > 300:
+                _stats_progress.pop(k, None)
+        if len(_stats_progress) < 256:
+            _stats_progress[key] = {
+                "started": now, "updated": now, "step_started": now,
+                "kind": kind, "range": q.get("range", ""), "host": q.get("host", ""),
+                "nobots": q.get("nobots") == "1",
+                "done": 0, "total": None, "engine": None, "engine_reason": "",
+                "est_rows": None, "db_rows": None, "tiers": None,
+                "bucket_s": None, "span_s": None,
+                "stage": "init", "label": "Selecting query plan",
+                "detail": "Checking retention bounds and estimating request volume",
+                "source": "strata.db", "recent": [], "upcoming": [],
+            }
+    def update(step=0, finished=None, **fields):
+        t = time.monotonic()
+        with _stats_progress_lock:
+            state = _stats_progress.get(key)
+            if state is not None:
+                if finished:
+                    rec = list(state["recent"])
+                    rec.append(finished)
+                    state["recent"] = rec[-6:]
+                if "stage" in fields and fields["stage"] != state.get("stage"):
+                    state["step_started"] = t
+                state.update(fields, updated=t)
+                state["done"] += step
+    try:
+        return fn(update)
+    finally:
+        with _stats_progress_lock:
+            _stats_progress.pop(key, None)
+
+
+def stats_with_progress(user, q):
+    return run_with_progress(user, q, "stats", lambda p: core.q_stats(q, p))
+
+
+def stats_progress(user, token):
+    with _stats_progress_lock:
+        state = _stats_progress.get((user, token))
+        if not state:
+            return {"available": False}
+        now = time.monotonic()
+        return {
+            "available": True,
+            "kind": state["kind"],
+            "range": state["range"],
+            "host": state["host"],
+            "nobots": state["nobots"],
+            "done": state["done"],
+            "total": state["total"],
+            "engine": state["engine"],
+            "engine_reason": state["engine_reason"],
+            "est_rows": state["est_rows"],
+            "db_rows": state["db_rows"],
+            "tiers": state["tiers"],
+            "bucket_s": state["bucket_s"],
+            "span_s": state["span_s"],
+            "stage": state["stage"],
+            "label": state["label"],
+            "detail": state["detail"],
+            "source": state["source"],
+            "elapsed": max(0, now - state["started"]),
+            "step_elapsed": max(0, now - state["step_started"]),
+            "recent": list(state["recent"]),
+            "upcoming": list(state["upcoming"]),
+        }
+
+
 # ---------------------------------------------------------------- which capability each API route needs
 # Deny by default: a route missing here needs "*" (administrators only). Pseudo-capabilities: "account.self" (any
 # signed-in account), "files.any" (some file capability + a zone), "serving.view" (serving.read or files.share).
 ROUTE_CAPS = {
+    "/api/settings/transcoding": "media.manage",
     # analytics and monitoring
-    "/api/live": "analytics.read", "/api/stats": "analytics.read", "/api/insights": "analytics.read",
+    "/api/live": "analytics.read", "/api/stats": "analytics.read", "/api/stats/progress": "analytics.read", "/api/insights": "analytics.read",
     "/api/history": "analytics.read", "/api/edge": "analytics.read", "/api/compression": "analytics.read",
     "/api/requests": "analytics.visitors", "/api/ip": "analytics.visitors",
-    "/api/alerts": "alerts.read", "/api/alerts/ack": "alerts.ack", "/api/alerts/test": "alerts.config",
-    "/api/system": "system.read", "/api/settings/retention": "system.retention", "/api/system/optimize": "system.optimize",
+    "/api/alerts": "alerts.read", "/api/alerts/ack": "alerts.ack", "/api/alerts/silence": "alerts.config", "/api/alerts/test": "alerts.config",
+    "/api/system": "system.read", "/api/system/health": "system.read", "/api/settings/retention": "system.retention", "/api/system/optimize": "system.optimize",
     "/api/settings/links": "system.settings", "/api/settings/smartsort": "system.settings",
     "/api/settings/upload": "system.settings", "/api/compress/run": "system.compression",
     "/api/settings/autoban": "security.autoban",
@@ -388,7 +747,7 @@ ROUTE_CAPS = {
     "/api/bots/install": "security.bots", "/api/bots/setup": "security.bots",  # the last two download from github.com
     "/api/bots/under-attack": "security.bots", "/api/bots/auto-downloads": "security.bots",
     "/api/backup": "system.backup", "/api/backup/restore": "system.backup",  # the whole database: owner only
-    "/api/usage": "system.usage", "/api/usage/preview": "system.usage",    # usage statistics consent: owner only
+    "/api/usage": "system.usage", "/api/usage/preview": "system.usage",
     # own account
     "/api/me": "account.self", "/api/instance": "account.self", "/api/prefs": "account.self", "/api/password": "account.self",
     "/api/privacy/accept": "account.self", "/api/audit": "account.self", "/api/audit/events": "account.self",
@@ -396,7 +755,10 @@ ROUTE_CAPS = {
     # files
     "/api/drives": "files.any", "/api/jobs": "files.any", "/api/uploads": "files.upload",
     "/api/files/mkdir": "files.mkdir", "/api/files/rename": "files.rename", "/api/files/move": "files.move",
-    "/api/files/copy": "files.copy", "/api/files/version/restore": "files.edit", "/api/files/delete": "files.delete",
+    "/api/files/copy": "files.copy", "/api/files/version/restore": "files.edit",
+    "/api/files/metadata/policy": "files.edit", "/api/files/metadata/edit": "files.edit",
+    "/api/files/delete": "files.delete",
+    "/api/settings/metadata": "media.manage", "/api/settings/metadata/override-delete": "media.manage",
     "/api/files/restore": "files.restore", "/api/files/empty-trash": "files.purge", "/api/files/trash/delete": "files.purge",
     "/api/files/version/delete": "files.purge", "/api/files/purge": "files.purge", "/api/files/hash": "files.read",
     "/api/files/zip": "files.download", "/api/files/upload": "files.upload",
@@ -409,8 +771,7 @@ ROUTE_CAPS = {
     "/api/serving/rule": "serving.rules", "/api/serving/rule/delete": "serving.rules", "/api/serving/rule/move": "serving.rules",
     "/api/serving/bl": "serving.blacklist", "/api/serving/bl/bulk": "serving.blacklist",
     "/api/serving/bl/delete": "serving.blacklist", "/api/serving/bl/toggle": "serving.blacklist",
-    "/api/serving/site": "serving.site", "/api/serving/errors/install": "serving.site",
-    "/api/serving/rollback": "serving.apply", "/api/serving/apply": "serving.apply",
+    "/api/serving/site": "serving.site", "/api/serving/rollback": "serving.apply", "/api/serving/apply": "serving.apply",
     # network and CDN
     "/api/cloudflare": "network.read", "/api/network/setting": "network.zone", "/api/network/dns/delete": "network.dns",
     "/api/network/ingress/add": "network.ingress", "/api/network/ingress/delete": "network.ingress",
@@ -435,11 +796,15 @@ def route_cap(path, method, q, body):
         return "code.write" if write and path.endswith("/save") else "code.read"
     if path == "/api/alerts/config":  # the sender that delivers sign-in codes: whoever controls it can read them
         # webhooks too: a URL of the owner's choosing receives every security alert
-        return "mail.manage" if any(k in body for k in ("resend_api_key", "clear_key", "from", "webhooks", "smtp", "provider")) else "alerts.config"
+        return "mail.manage" if any(k in body for k in ("resend_api_key", "clear_key", "from", "alert_from", "webhooks", "smtp", "provider")) else "alerts.config"
     if path.startswith("/api/emails"):  # a template sees the sign-in codes and reset links it carries
+        return "mail.manage"
+    if path.startswith("/api/webhooks"):  # where security alerts go, and what they say
         return "mail.manage"
     if path == "/api/logs":
         return {"access": "logs.access", "activity": "audit.read"}.get(q.get("source"), "logs.runtime")
+    if path == "/api/audit/events":  # writing one's own dashboard activity is not reading the audit log
+        return "account.self"
     if path.startswith("/api/audit/"):
         return "audit.read"
     if path.startswith("/api/account/"):
@@ -476,7 +841,8 @@ def route_cap(path, method, q, body):
 
 # settings fields as the forms label them, for "<field>: enter a number from <lo> to <hi>"
 FIELD_LABELS = {"raw_retention_days": "Raw request days", "retention_days": "Aggregate days", "digest_hour": "Summary hour",
-                "max_per_hour": "Alerts per hour", "default_days": "Link lifetime in days", "seconds": "Link lifetime",
+                "max_per_hour": "E-mails per hour", "max_per_alert_per_hour": "Notifications per alert per hour",
+                "default_days": "Link lifetime in days", "seconds": "Link lifetime",
                 "per_ip_10m": "Clicks per address in 10 minutes", "clicks_10m": "Clicks in 10 minutes",
                 "countries_1h": "Countries in an hour", "bot_min": "Minimum bot clicks", "bot_share": "Bot share",
                 "chunk_mb": "Chunk size in MB", "parallel": "Parallel uploads", "versions_keep": "Versions to keep"}
@@ -511,9 +877,27 @@ class Handler(BaseHTTPRequestHandler):
     # -- helpers
     def client_ip(self):
         peer = self.client_address[0]
+        try:
+            peer_ip = ipaddress.ip_address(peer)
+        except ValueError:
+            return peer
         xff = self.headers.get("X-Forwarded-For")
-        if peer in ("127.0.0.1", "::1") and xff:  # set by Caddy (it discards client-supplied values)
-            return xff.split(",")[-1].strip()
+        if peer_ip.is_loopback and xff:
+            # Walk right-to-left: skip loopback hops (e.g. local Caddy proxy) and return the rightmost real visitor IP.
+            valid = []
+            for part in reversed(xff.split(",")):
+                cand = part.strip()
+                if not cand:
+                    continue
+                try:
+                    ip_obj = ipaddress.ip_address(cand)
+                except ValueError:
+                    continue
+                valid.append(cand)
+                if not ip_obj.is_loopback:
+                    return cand
+            if valid:
+                return valid[0]
         return peer
 
     via_key = False
@@ -524,7 +908,12 @@ class Handler(BaseHTTPRequestHandler):
         if bearer[:7].lower() == "bearer ":  # API key: acts as "api:<name>"; a bad key is never a cookie fallback
             if App.limiter.blocked(self.client_ip()):
                 return None
-            name = auth.api_key_name(CFG["auth"].get("api_keys"), bearer[7:].strip())
+            token = bearer[7:].strip()
+            name = auth.api_key_name(CFG["auth"].get("api_keys"), token)
+            # the CORS password: never through Cloudflare (a public tunnel would otherwise look like the LAN)
+            if not name and not self.headers.get("Cf-Ray") and not self.headers.get("Cf-Connecting-IP") and \
+                    auth.cors_password_ok(CFG["auth"].get("cors_password_hash"), token):
+                name = "cors"
             self.via_key = bool(name)
             return "api:" + name if name else None
         cv = auth.cookie_value(self.headers.get("Cookie"))
@@ -546,6 +935,9 @@ class Handler(BaseHTTPRequestHandler):
     def csrf_ok(self, path=""):
         if self.via_key:  # no ambient credential: a browser cannot attach the Authorization header cross-site
             return True
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            return False
         if path in ("/privacy/accept", "/enroll"):  # plain form posts: no X-Strata header, so the origin is the check
             return self.form_origin_ok()
         if self.headers.get("X-Strata") != "1":
@@ -557,6 +949,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def form_origin_ok(self):
         """Sign-in forms carry no session yet, so SameSite cannot protect them: refuse cross-site posts (login CSRF)."""
+        sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sfs and sfs not in ("same-origin", "none"):
+            return False
         host = (self.headers.get("Host") or "").lower()
         src = self.headers.get("Origin") or self.headers.get("Referer")
         if not src:
@@ -567,23 +962,67 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "same-origin")
-        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        secure = self.secure()
+        if secure or self.loopback_host():
+            self.send_header("Cross-Origin-Opener-Policy", "same-origin")
         self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=(), usb=()")
+        if secure:
+            self.send_header("Strict-Transport-Security", "max-age=31536000")
 
-    def json(self, obj, code=200):
-        body = json.dumps(obj, separators=(",", ":"), default=str).encode()
+    # -- CORS: on while a CORS password is set (python auth.py --cors-password). Only the Authorization header can
+    # authenticate a cross-origin call - no Allow-Credentials, so browsers never attach the session cookie.
+    CORS_HEADERS = "Authorization, Content-Type, X-Strata, Range"
+
+    def cors_on(self):
+        return bool(CFG["auth"].get("cors_password_hash")) and urllib.parse.urlsplit(self.path).path.startswith("/api/")
+
+    def end_headers(self):
+        if self.cors_on():
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Expose-Headers", "Content-Disposition, Content-Range, Content-Length")
+        super().end_headers()
+
+    def do_OPTIONS(self):
+        """CORS preflight. It carries no credentials, so it is answered for any origin; the real call still needs the
+        password (or an API key) and comes from the local network only (guard)."""
+        if not self.cors_on():
+            return self.json({"error": "method not allowed"}, 405)
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", self.CORS_HEADERS)
+        self.send_header("Access-Control-Max-Age", "600")
+        if self.headers.get("Access-Control-Request-Private-Network") == "true":
+            self.send_header("Access-Control-Allow-Private-Network", "true")  # Chrome: public page -> LAN address
+        self.send_header("Content-Length", "0")
+        self.common_headers()
+        self.end_headers()
+
+    def send_bytes(self, code, body, ctype, headers=(), compress=True, static=False):
+        enc = None
+        if compress:
+            body, enc = assets.compress_body(body, self.headers.get("Accept-Encoding"), ctype, static=static)
         self.send_response(code)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", ctype)
+        if enc:
+            self.send_header("Content-Encoding", enc)
+        if compress:
+            self.send_header("Vary", "Accept-Encoding")
+        for k, v in headers:
+            self.send_header(k, v)
         self.send_header("Content-Length", str(len(body)))
         self.common_headers()
         self.end_headers()
         self.wfile.write(body)
 
+    def json(self, obj, code=200):
+        body = json.dumps(obj, separators=(",", ":"), default=str).encode()
+        self.send_bytes(code, body, "application/json", (("Cache-Control", "no-store"),), compress=True, static=False)
+
     def redirect(self, to, cookies=()):
         self.send_response(303)
         self.send_header("Location", to)
+        self.send_header("Cache-Control", "no-store")
         for c in cookies:
             self.send_header("Set-Cookie", c)
         self.send_header("Content-Length", "0")
@@ -595,17 +1034,57 @@ class Handler(BaseHTTPRequestHandler):
             page = f.read()
         for k, v in (replace or {}).items():
             page = page.replace(k, v)
+        if name in ("login.html", "login2fa.html", "login2fa_email.html", "loginotp.html", "signup.html", "enroll.html") and CFG["instance"].get("watermark", True):
+            page = page.replace("</body>", watermark.html_snippet(inline_img=True) + "\n</body>", 1)
         body = page.encode("utf-8")
+        self.send_bytes(200, body, "text/html; charset=utf-8",
+                        (("Content-Security-Policy", CSP), ("Cache-Control", "no-store")), compress=True, static=False)
+
+    def _send_static_asset(self, cache_id, ctype, raw, etag, q, is_public=False, extra_headers=()):
+        quoted_etag = '"%s"' % etag
+        cc = ("%s, max-age=31536000, immutable" % ("public" if is_public else "private")
+              if q.get("v") == etag else ("public, max-age=60" if is_public else "no-cache"))
+        inm = self.headers.get("If-None-Match") or ""
+        if quoted_etag in inm or inm.strip() == etag:
+            self.send_response(304)
+            self.send_header("ETag", quoted_etag)
+            self.send_header("Cache-Control", cc)
+            self.send_header("Content-Security-Policy", CSP)
+            for k, v in extra_headers:
+                self.send_header(k, v)
+            self.common_headers()
+            self.end_headers()
+            return
+        body, enc = assets.get_compressed(cache_id, raw, etag, ctype, self.headers.get("Accept-Encoding"), static=True)
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", ctype)
+        if enc:
+            self.send_header("Content-Encoding", enc)
+        base_ct = ctype.split(";", 1)[0].strip().lower()
+        vary = ["Accept-Encoding"] if base_ct in assets.COMPRESSIBLE else []
+        for k, v in extra_headers:
+            if k.lower() == "vary":
+                vary.append(v)
+            else:
+                self.send_header(k, v)
+        if vary:
+            self.send_header("Vary", ", ".join(dict.fromkeys(vary)))
         self.send_header("Content-Security-Policy", CSP)
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("ETag", quoted_etag)
+        self.send_header("Cache-Control", cc)
         self.send_header("Content-Length", str(len(body)))
         self.common_headers()
         self.end_headers()
         self.wfile.write(body)
 
-    def static(self, path):
+    def static(self, path, q=None):
+        q = q or {}
+        if path.startswith("/_bundle/"):
+            bundle = assets.get_bundle(STATIC, path[len("/_bundle/"):])
+            if not bundle:
+                return self.json({"error": "not found"}, 404)
+            ctype, raw, etag = bundle
+            return self._send_static_asset("bundle:" + path, ctype, raw, etag, q, is_public=False)
         name = "index.html" if path in ("/", "/index.html") else path.lstrip("/")
         if not path.startswith("/api/") and "." not in name.rsplit("/", 1)[-1] and not os.path.isfile(os.path.join(STATIC, name)):
             name = "index.html"   # a view's address (/truenas/connection): app.js opens that view
@@ -618,16 +1097,27 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({"error": "not found"}, 404)
         if name == "index.html":
             return self.html_page(name, dict(page_vars(), **{"<!--ICONS-->": icon_sprite()}))
-        with open(full, "rb") as f:
-            body = f.read()
-        self.send_response(200)
-        self.send_header("Content-Type", TYPES.get(os.path.splitext(full)[1], "application/octet-stream"))
-        self.send_header("Content-Security-Policy", CSP)
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Content-Length", str(len(body)))
-        self.common_headers()
-        self.end_headers()
-        self.wfile.write(body)
+        if name == "brand.png":
+            accept = self.headers.get("Accept") or ""
+            w_param = str(q.get("w") or "")
+            if w_param.isdigit():
+                resized = assets.resize_brand(full, int(w_param), accept)
+                if resized:
+                    ctype, raw, etag = resized
+                    return self._send_static_asset("brand:" + full + ":" + ctype + ":" + w_param, ctype, raw, etag, q,
+                                                   is_public=True, extra_headers=(("Vary", "Accept"),))
+            elif "image/webp" in accept.lower():
+                resized = assets.resize_brand(full, 96, accept)
+                if resized:
+                    ctype, raw, etag = resized
+                    return self._send_static_asset("brand:" + full + ":" + ctype + ":96", ctype, raw, etag, q,
+                                                   is_public=True, extra_headers=(("Vary", "Accept"),))
+            raw, etag = assets.get_single_asset(full)
+            return self._send_static_asset("file:" + full, "image/png", raw, etag, q,
+                                           is_public=(path in PUBLIC_STATIC), extra_headers=(("Vary", "Accept"),))
+        raw, etag = assets.get_single_asset(full)
+        ctype = TYPES.get(os.path.splitext(full)[1].lower(), "application/octet-stream")
+        return self._send_static_asset("file:" + full, ctype, raw, etag, q, is_public=(path in PUBLIC_STATIC))
 
     def query(self):
         u = urllib.parse.urlsplit(self.path)
@@ -686,9 +1176,20 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def administrative_account(acct):
-        """Accounts that can change anything beyond files sign in only from the local network."""
+        """Accounts that can change anything beyond files."""
         operate = {p for p, _, g, _ in accounts.PERMISSIONS if g == "operate"}
         return bool(acct and (acct.get("role") in ("root", "admin") or accounts.capabilities(acct) & operate))
+
+    def public_dashboard_host(self):
+        origin = instance.public_dashboard_origin(CFG.get("public_dashboard_url"))
+        if not origin:
+            return False
+        authority = origin.removeprefix("https://")
+        host = (self.headers.get("Host") or "").lower()
+        return host == authority or (":" not in authority and host == authority + ":443")
+
+    def administrative_session_allowed(self):
+        return self.secure() if self.public_dashboard_host() else self.local_network()
 
     def guard(self, path=""):
         if not CFG["auth"].get("password_hash"):
@@ -713,7 +1214,7 @@ class Handler(BaseHTTPRequestHandler):
                 self.redirect("/login")
             return None
         if user.startswith("api:"):
-            if not self.local_network():
+            if self.public_dashboard_host() or not self.local_network():
                 self.drain()
                 core.audit(self.client_ip(), user, "admin-network-denied", path[:200], ok=False)
                 self.json({"error": "administrative access is available only from the local network"}, 403)
@@ -721,10 +1222,10 @@ class Handler(BaseHTTPRequestHandler):
             return user
         acct = accounts.get(user)
         if acct:
-            if self.administrative_account(acct) and not self.local_network():
+            if self.administrative_account(acct) and not self.administrative_session_allowed():
                 self.drain()
                 core.audit(self.client_ip(), user, "admin-network-denied", path[:200], ok=False)
-                self.json({"error": "administrative access is available only from the local network"}, 403)
+                self.json({"error": "administrative access requires the local network or the configured HTTPS dashboard URL"}, 403)
                 return None
             if acct.get("privacy_version") != accounts.PRIVACY_VERSION:
                 if path == "/api/me" or path == "/api/privacy/accept" or path in ("/privacy", "/privacy/accept") or path.startswith("/") and path.rsplit("/", 1)[-1] in (
@@ -741,6 +1242,11 @@ class Handler(BaseHTTPRequestHandler):
     def authorize(self, user, path, method, q=None, body=None):
         """Enforce capability permissions on every API route before dispatch (deny by default)."""
         q, body = q or {}, body or {}
+        if user.startswith("api:") and ROUTE_CAPS.get(path) == "system.usage":
+            return False  # usage consent requires an owner session
+        if user == "api:cors":  # a typed password, not a generated key: everything except the root-only powers
+            cap = route_cap(path, method, q, body)
+            return cap is not None and cap not in accounts.ROOT_ONLY
         if user.startswith("api:"):
             return True
         acct = accounts.get(user)
@@ -825,9 +1331,33 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return False
 
+    def self_ban_guard(self, user, path, b):
+        """409 + self_ban: [...] when an ip / cidr block would cover an address this account uses (the one this request
+        came from, one it signed in from lately, or the site's own public address). The dashboard asks and resends with
+        confirm_self: true. Disabling or removing entries is never stopped."""
+        if path.endswith("/toggle"):
+            if not b.get("enabled"):
+                return
+            db = core.connect()
+            try:
+                row = db.execute("SELECT kind, value FROM blacklist WHERE id=?", [int(b.get("id") or 0)]).fetchone()
+            finally:
+                db.close()
+            entries = [{"kind": row[0], "value": row[1]}] if row else []
+        elif path.endswith("/bulk"):
+            entries = [{"kind": b.get("kind"), "value": line.split("#", 1)[0].strip()}
+                       for line in str(b.get("text") or "").splitlines()[:5000]]
+        else:
+            if "enabled" in b and not b.get("enabled"):
+                return
+            entries = [b]
+        hits = rules.self_ban_hits(entries, rules.own_networks(user, self.client_ip()))
+        if hits:
+            raise files.FileError(409, "This would block your own address (%s)" % hits[0]["value"], {"self_ban": hits})
+
     def fail(self, e):
         if isinstance(e, files.FileError):
-            return self.json({"error": str(e)}, e.code)
+            return self.json(dict(getattr(e, "extra", None) or {}, error=str(e)), e.code)
         if isinstance(e, network.NetError):
             return self.json({"error": str(e)}, 400)
         if isinstance(e, (rules.ServeError, anubis.BotError)):
@@ -844,13 +1374,15 @@ class Handler(BaseHTTPRequestHandler):
         return self.json({"error": str(e)[:300]}, 500)
 
     def secure(self):
-        return (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+        try:
+            is_local = ipaddress.ip_address(self.client_address[0]).is_loopback
+        except ValueError:
+            is_local = False
+        return is_local and (self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
 
     def dashboard_base(self):
-        """Where activation / reset links point: strata.json "dashboard_url" if set, else the address root is using
-        right now (that request already passed the Origin == Host check). Not public_base_url - that is the CDN, which
-        does not serve the dashboard."""
-        base = str(CFG.get("dashboard_url") or "").rstrip("/")
+        """Base for activation and reset links: the public dashboard, a legacy override, or the current origin."""
+        base = core.dashboard_url()
         if base:
             return base
         host = (self.headers.get("Host") or "").strip()
@@ -867,13 +1399,20 @@ class Handler(BaseHTTPRequestHandler):
             name, value, path, max_age, "; Secure" if self.secure() else "")
 
     # -- GET
-    def loopback(self):
+    def loopback_host(self):
         try:
             host = urllib.parse.urlsplit("//" + (self.headers.get("Host") or ""))
             if host.username or host.password or host.path or host.query or host.fragment:
                 return False
-            local_host = host.hostname == "localhost" or ipaddress.ip_address(host.hostname or "").is_loopback
-            return local_host and ipaddress.ip_address(self.client_ip()).is_loopback
+            return host.hostname == "localhost" or ipaddress.ip_address(host.hostname or "").is_loopback
+        except ValueError:
+            return False
+
+    def loopback(self):
+        if not self.loopback_host():
+            return False
+        try:
+            return ipaddress.ip_address(self.client_ip()).is_loopback
         except ValueError:
             return False
 
@@ -885,8 +1424,10 @@ class Handler(BaseHTTPRequestHandler):
             if not self.loopback():
                 return self.redirect("/login?e=setup_local")
             msg = SETUP_ERRORS.get(q.get("e"))
+            dashboard_url = instance.public_dashboard_origin(CFG.get("public_dashboard_url")) or ""
             return self.html_page("setup.html", dict(page_vars(), **{
-                "<!--ERROR-->": '<div class="err">%s</div>' % msg if msg else "", "<!--FACTOR-->": setup_factor()}))
+                "<!--ERROR-->": '<div class="err">%s</div>' % msg if msg else "", "<!--FACTOR-->": setup_factor(),
+                "{{PUBLIC_DASHBOARD_URL}}": dashboard_url}))
         if path == "/login":
             if not CFG["auth"].get("password_hash") and q.get("e") != "setup_local":
                 return self.redirect("/setup" if self.loopback() else "/login?e=setup_local")
@@ -894,7 +1435,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.redirect("/")
             msg = {"1": "Wrong username or password.", "locked": "Too many attempts. Try again in 15 minutes.",
                    "expired": "That took too long. Sign in again.",
-                   "local": "Administrators can sign in only from the local network.",
+                   "local": "Sign in from the local network or use the configured HTTPS dashboard URL.",
                    "email": "Couldn't send your sign-in code. Ask the owner to check the e-mail setup.",
                    "setup_required": "The owner has no way to get a sign-in code. On the server, run: python auth.py --totp",
                    "signups_disabled": "Sign-ups are turned off on this site.",
@@ -904,13 +1445,31 @@ class Handler(BaseHTTPRequestHandler):
                                   "or run python setup.py there.",
                    "acct_expired": "Your access has ended. Ask an administrator to extend it.",
                    "acct_network": "This account can't sign in from this network."}.get(q.get("e"))
-            return self.html_page("login.html", dict(page_vars(), **{"<!--ERROR-->": '<div class="err">%s</div>' % msg if msg else ""}))
+            return self.html_page("login.html", dict(page_vars(), **{"<!--LOGIN_DESIGN-->": "",
+                                  "<!--ERROR-->": '<div class="err">%s</div>' % msg if msg else ""}))
         if path == "/login/2fa":
-            if (App.pending.get(auth.cookie_value(self.headers.get("Cookie"), auth.PENDING_COOKIE)) or {}).get("step") != "app":
+            pend = App.pending.get(auth.cookie_value(self.headers.get("Cookie"), auth.PENDING_COOKIE))
+            if (pend or {}).get("step") != "app":
                 return self.redirect("/login?e=expired")
             msg = {"1": "That code didn't match. Codes change every 30 seconds.",
                    "locked": "Too many attempts. Try again in 15 minutes."}.get(q.get("e"))
-            return self.html_page("login2fa.html", dict(page_vars(), **{"<!--ERROR-->": '<div class="err">%s</div>' % msg if msg else ""}))
+            fallback = '<p class="note"><a href="/login/2fa/email">Use E-Mail instead</a></p>' if _pending_email_fallback(pend) else ""
+            return self.html_page("login2fa.html", dict(page_vars(), **{
+                "<!--ERROR-->": '<div class="err">%s</div>' % msg if msg else "",
+                "<!--EMAIL_FALLBACK-->": fallback}))
+        if path == "/login/2fa/email":
+            pend = App.pending.get(auth.cookie_value(self.headers.get("Cookie"), auth.PENDING_COOKIE))
+            if (pend or {}).get("step") != "app":
+                return self.redirect("/login?e=expired")
+            email = _pending_email_fallback(pend)
+            if not email:
+                return self.redirect("/login/2fa")
+            msg = {"1": "That e-mail address didn't match.",
+                   "send": "Couldn't send the verification e-mail. Try again or use your authenticator app.",
+                   "locked": "Too many attempts. Try again in 15 minutes."}.get(q.get("e"))
+            return self.html_page("login2fa_email.html", dict(page_vars(), **{
+                "<!--ERROR-->": '<div class="err">%s</div>' % msg if msg else "",
+                "{{EMAIL_HINT}}": html.escape(mask_email_hint(email))}))
         if path == "/login/otp":
             if (App.pending.get(auth.cookie_value(self.headers.get("Cookie"), auth.PENDING_COOKIE)) or {}).get("step") != "email":
                 return self.redirect("/login?e=expired")
@@ -930,10 +1489,13 @@ class Handler(BaseHTTPRequestHandler):
             if not tok and not accounts.signups_allowed():
                 return self.redirect("/login?e=signups_disabled")
             return self.html_page("enroll.html", dict(page_vars(), **{"{{INVITE}}": urllib.parse.quote(tok)}))
-        if path in ("/login.html", "/login2fa.html", "/loginsetup.html", "/login/setup"):
+        if path in ("/login.html", "/login2fa.html", "/login2fa_email.html", "/loginsetup.html", "/login/setup"):
             return self.redirect("/login")
+        if path == "/robots.txt":
+            return self.send_bytes(200, b"User-agent: *\nDisallow: /\n", "text/plain; charset=utf-8",
+                                   (("Cache-Control", "public, max-age=86400"),), compress=False, static=True)
         if path in PUBLIC_STATIC:
-            return self.static(path)
+            return self.static(path, q)
         user = self.guard(path)
         if not user:
             return
@@ -968,6 +1530,12 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def get_routes(self, user, path, q):
+        if path.startswith("/api/design"):
+            return design_api.get(self, user, path, q)
+        if path == "/api/automation":
+            if user.startswith("api:"):
+                raise files.FileError(403, "automation history requires an administrator session")
+            return self.json(automation.history())
         if path == "/api/analyze/folders" and not accounts.has(user, "analytics.read"):
             # origin traffic per folder is traffic statistics (rollup has no drive, only URL paths of every host)
             raise files.FileError(403, "folder traffic needs the 'Traffic statistics' capability")
@@ -1038,13 +1606,14 @@ class Handler(BaseHTTPRequestHandler):
                 db.close()
             return self.json({"content": row[0] if row else ""})
         routes = {
-            "/api/stats": lambda: self.analytics(user, core.q_stats(q)),
-            "/api/insights": lambda: self.analytics(user, core.q_insights(q)),
+            "/api/stats": lambda: self.analytics(user, stats_with_progress(user, q)),
+            "/api/stats/progress": lambda: stats_progress(user, q.get("id", "")),
+            "/api/insights": lambda: self.analytics(user, run_with_progress(user, q, "insights", lambda p: core.q_insights(q, p))),
             "/api/requests": lambda: core.q_requests(q),
             "/api/ip": lambda: core.q_ip(q),
-            "/api/history": lambda: core.q_history(q),
-            "/api/edge": lambda: core.q_edge(q),
-            "/api/compression": lambda: compress.q_compression(q, App.compressor),
+            "/api/history": lambda: run_with_progress(user, q, "history", lambda p: core.q_history(q, p)),
+            "/api/edge": lambda: run_with_progress(user, q, "edge", lambda p: core.q_edge(q, p)),
+            "/api/compression": lambda: run_with_progress(user, q, "compression", lambda p: compress.q_compression(q, App.compressor, p)),
             "/api/audit": lambda: self.account_activity(user, q),
             "/api/files": lambda: files.listdir(q.get("mount"), q.get("path", "/"), q.get("sort", "name"),
                                                 q.get("desc") == "1", q.get("q", ""), q.get("cat", ""),
@@ -1061,9 +1630,13 @@ class Handler(BaseHTTPRequestHandler):
             "/api/network/ingress": network.ingress,
             "/api/network/listening": lambda: {"ports": network.listening(), "reserved": sorted(network.reserved_ports())},
             "/api/system": self.system,
+            "/api/system/health": self.admin_health,
+            "/api/usage": usage.status,
+            "/api/usage/preview": usage.build,
             "/api/logs": lambda: self.logs(q),
             "/api/files/search": lambda: files.search(q.get("mount"), q.get("q"), q.get("within", "/")),
             "/api/files/info": lambda: files.info(q.get("mount"), q.get("path", ""), self.dup_filter(user)),
+            "/api/files/metadata": lambda: file_metadata_view(q.get("mount"), q.get("path", "")),
             "/api/files/versions": lambda: files.versions(q.get("mount"), q.get("path", "")),
             "/api/files/text": lambda: files.read_text(q.get("mount"), q.get("path", "")),
             "/api/files/trash": lambda: dict(files.trash_list(q.get("mount"), sync=True), cdn=cloudflare.purge_status()),
@@ -1085,9 +1658,11 @@ class Handler(BaseHTTPRequestHandler):
             "/api/me": lambda: self.me(user),
             "/api/instance": instance_info,
             "/api/branding": branding,  # not in ROUTE_CAPS: administrators only
-            "/api/usage": usage.status,
-            "/api/usage/preview": usage.build,  # exactly what would be sent: computed, nothing leaves the machine
+            "/api/settings/audio-player": audio_player_settings,  # not in ROUTE_CAPS: administrators only
+            "/api/settings/transcoding": transcoding_settings,
+            "/api/settings/metadata": metadata_settings,
             "/api/emails": lambda: self.emails_state(user),
+            "/api/webhooks": hooks.state,
             "/api/settings/signups": lambda: {"allowed": accounts.signups_allowed(), "locked_by_env": bool(__import__("os").environ.get("ALLOW_SIGNUPS") is not None or __import__("os").environ.get("STRATA_ALLOW_SIGNUPS") is not None)},
             "/api/accounts": lambda: self.accounts_list(user),
             "/api/office": lambda: self.office_state(user),
@@ -1100,7 +1675,7 @@ class Handler(BaseHTTPRequestHandler):
             routes.update(local.get_routes(q))
         if path in routes:
             return self.json(routes[path]())
-        return self.static(path)
+        return self.static(path, q)
 
     def analytics(self, user, data):
         if not accounts.has(user, "analytics.visitors"):
@@ -1163,9 +1738,39 @@ class Handler(BaseHTTPRequestHandler):
                 "recovery_left": len(a.get("recovery") or []) if acct.get("role") == "root" else 0,
                 "sessions": App.sessions.count(), "autoban": CFG["autoban"], "bots": bool(CFG["anubis"]["enabled"]), "upload": CFG["upload"],
                 "versions_keep": CFG.get("versions_keep"), "links": CFG["links"],
-                # the owner hasn't answered the usage statistics question yet (the dashboard asks once)
-                "usage_ask": acct.get("role") == "root" and not CFG["usage"].get("asked") and not usage.env_blocked(),
+                "usage_ask": acct.get("role") == "root" and not usage.conf().get("asked")
+                              and not usage.conf().get("enabled") and not usage.env_blocked(),
+                "image_compress": bool(((CFG.get("media") or {}).get("image") or {}).get("auto_compress", True)),
+                "image_format": str(((CFG.get("media") or {}).get("image") or {}).get("auto_format") or "webp"),
                 "smartsort": dict(CFG["smartsort"], home=smart_home(user))}
+
+    def admin_health(self):
+        db = core.connect()
+        try:
+            release = core.get_meta(db, "latest_release") or {}
+            integrity = core.get_meta(db, "admin_integrity") or {}
+            vulnerabilities = core.get_meta(db, "admin_vulnerabilities") or {}
+        finally:
+            db.close()
+        repo = CFG["instance"].get("update_repo") or ""
+        release["comparable"] = bool(repo and release.get("repo") == repo and
+                                     re.fullmatch(r"v?\d+(?:\.\d+){1,2}", release.get("tag") or ""))
+        packages = admin_health.packages()
+        editor_installed = design_studio.installed()
+        current = [{"name": p["name"], "version": p["version"]} for p in packages if p["version"]]
+        vulnerabilities["stale"] = vulnerabilities.get("packages") != current
+        return {"version": core.VERSION, "release_name": core.RELEASE_NAME, "release_theme": core.RELEASE_THEME,
+                "release": release, "update": newer_release(),
+                "update_repo": CFG["instance"].get("update_repo") or "", "packages": packages,
+                "integrity": integrity, "vulnerabilities": vulnerabilities,
+                "externals": [{"name": "Python", "version": sys.version.split()[0], "kind": "system runtime"},
+                              {"name": "Caddy", "kind": "system-managed", "path": CFG.get("caddy_exe") or "not configured"},
+                              {"name": "cloudflared", "kind": "system-managed", "path": CFG.get("cloudflared_exe") or "not configured"},
+                              {"name": "Anubis", "kind": "optional; managed separately", "version": anubis.VERSION if hasattr(anubis, "VERSION") else None},
+                              {"name": "CodeMirror", "kind": "bundled with Corium", "version": "5.65.21"},
+                              {"name": "GrapesJS", "kind": "optional editor; local pinned-file checks" if editor_installed
+                               else "optional editor; not installed or failed file verification",
+                               "version": design_studio.VERSION if editor_installed else None}]}
 
     def system(self):
         """Health of this instance: its processes / ports, database tables, rollups, retention."""
@@ -1289,6 +1894,90 @@ class Handler(BaseHTTPRequestHandler):
             db.close()
         return bool(row and row[0] and row[0].lower() == user.lower())
 
+    # -- Settings › Webhooks (hooks.py): owner only, see route_cap
+    hook_tests = collections.deque()
+
+    def webhooks_post(self, path, b, user):
+        hid = str(b.get("id") or "")
+        try:
+            if path == "/api/webhooks/add":  # one more URL, without re-typing the others (they never leave the server)
+                url = str(b.get("url") or "").strip()
+                if not re.match(r"^https?://[^\s/]+", url) or len(url) > 500 or re.search(r"\s", url):
+                    raise ValueError("a webhook is an http:// or https:// address")
+                have = hooks.urls()
+                if url in have:
+                    raise ValueError("that webhook is already set up")
+                if len(have) >= 5:
+                    raise ValueError("five webhooks at most")
+                core.save_config({"alerts": {"webhooks": have + [url]}})
+                if b.get("profile"):
+                    hooks.save(hooks.hook_id(url), b["profile"])
+                return hooks.state()
+            url = hooks.url_of(hid)
+            if not url and path == "/api/webhooks/preview" and not hid:  # a new webhook, before it is added: nothing is sent
+                url = str(b.get("url") or "").strip()
+                if not re.match(r"^https?://[^\s/]+", url) or len(url) > 500:
+                    raise ValueError("a webhook is an http:// or https:// address")
+            if not url:
+                raise ValueError("no such webhook")
+            if path == "/api/webhooks/remove":
+                core.save_config({"alerts": {"webhooks": [u for u in hooks.urls() if u != url]}, "webhook_profiles": {hid: None}})
+                return hooks.state()
+            if path == "/api/webhooks/save":
+                hooks.save(hid, b.get("profile"))
+                return hooks.state()
+            if path == "/api/webhooks/reset":
+                hooks.reset(hid)
+                return hooks.state()
+            p = hooks.clean_profile(b["profile"]) if isinstance(b.get("profile"), dict) else hooks.profile(hid)
+            fmt = hooks.fmt_of(url, p)
+            event = str(b.get("event") or "test")
+            if event not in hooks.EVENTS:
+                raise ValueError("unknown event")
+            draft = (b.get("template") if isinstance(b.get("template"), str) else None)
+            if path == "/api/webhooks/preview":
+                unknown = set()
+                vals = hooks.sample_vars(p, fmt, event, str(b.get("variant") or "down"), user)
+                try:
+                    body = hooks.render(fmt, event, vals, draft if draft is not None else p["templates"][event], unknown, p)
+                    err = ""
+                except ValueError as e:
+                    body, err = None, str(e)
+                known = {n for n, _ in hooks.VARS[event]} | set(vals)
+                return {"format": fmt, "event": event, "body": body, "error": err,
+                        "unknown": sorted(unknown - known), "default": hooks.default_template(fmt, event, p)}
+            # tests and board posts: at most 20 an hour, they reach a channel other people may read
+            now = time.time()
+            while self.hook_tests and self.hook_tests[0] < now - 3600:
+                self.hook_tests.popleft()
+            if len(self.hook_tests) >= 20:
+                raise files.FileError(429, "enough webhook tests for this hour")
+            self.hook_tests.append(now)
+            if path == "/api/webhooks/test":
+                vals = hooks.sample_vars(p, fmt, event, str(b.get("variant") or "down"), user)
+                body = hooks.render(fmt, event, vals, draft if draft is not None else p["templates"][event], None, p)
+                hooks.post(url, fmt, body)
+                return {"sent": True}
+            if path == "/api/webhooks/board":
+                r = hooks.update_board(url, None, bool(b.get("repost")))
+                hooks.BOARD.last[hid] = time.time()
+                return dict(hooks.state(), done=r)
+            if path == "/api/webhooks/deploy":  # save, then show it in the channel: the board, else a confirmation
+                p = hooks.save(hid, b.get("profile"))
+                if p["events"]["live"] and hooks.fmt_of(url, p) == "discord":
+                    r = hooks.update_board(url, p, bool(b.get("repost")))
+                    hooks.BOARD.last[hid] = time.time()
+                    return dict(hooks.state(), done="board " + r)
+                hooks.deliver_test(url, user)
+                return dict(hooks.state(), done="sent")
+        except ValueError as e:
+            raise files.FileError(400, str(e))
+        except RuntimeError as e:  # the service refused (hooks.HookError) or was unreachable
+            raise files.FileError(502, str(e))
+        except OSError as e:
+            raise files.FileError(502, "the webhook can't be reached: %s" % e)
+        raise files.FileError(404, "not found")
+
     # -- Settings › Emails (mailtpl.py): owner only, see route_cap
     def emails_test_to(self, user):
         """Test e-mails go to the editor's own address (else the first alert recipient), never one typed in."""
@@ -1321,6 +2010,11 @@ class Handler(BaseHTTPRequestHandler):
                     raise files.FileError(400, "set up e-mail delivery first (Alerts › Delivery)")
                 if not to:
                     raise files.FileError(400, "add an e-mail address to your account first")
+                # demos share the hourly e-mail limit with sign-in codes: keep half of it for those
+                budget = int(CFG["alerts"].get("max_per_hour") or 12)
+                if sum(1 for t in list(App.alerts.sent) if t > time.time() - 3600) >= max(1, budget // 2):
+                    raise files.FileError(429, "enough demo e-mails for this hour: the rest of the hourly limit (%d) "
+                                               "is kept for sign-in codes and alerts" % budget)
                 m = mailtpl.render(kind, mailtpl.sample(kind), draft, self.mail_base())
                 App.alerts.send_to([to], "[Test] " + m["subject"], m["text"], m["html"])
                 return {"sent": True, "to": to}
@@ -1522,13 +2216,13 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_response(416)
                 self.send_header("Content-Range", "bytes */%d" % size)
                 self.send_header("Content-Length", "0")
+                self.common_headers()
                 self.end_headers()
                 return
             code = 206
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Security-Policy", RAW_CSP)
-        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Cache-Control", "private, max-age=60")
         self.send_header("Content-Length", str(end - start + 1 if size else 0))
@@ -1561,7 +2255,7 @@ class Handler(BaseHTTPRequestHandler):
     def _do_POST(self):
         self.rfile = CountingReader(self.rfile)
         path, q = self.query()
-        if path in ("/login", "/login/otp", "/enroll", "/login/2fa", "/setup") and not self.form_origin_ok():
+        if path in ("/login", "/login/otp", "/enroll", "/login/2fa", "/login/2fa/email", "/setup") and not self.form_origin_ok():
             self.drain()
             return self.json({"error": "cross-site request refused"}, 403)
         if path == "/login":
@@ -1574,6 +2268,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.enroll()
         if path == "/login/2fa":
             return self.login_2fa()
+        if path == "/login/2fa/email":
+            return self.login_2fa_email()
         user = self.guard(path)
         if not user:
             return
@@ -1587,7 +2283,9 @@ class Handler(BaseHTTPRequestHandler):
                 core.audit(ip, user, "logout", "")
                 self.send_response(204)
                 self.send_header("Set-Cookie", self.cookie(auth.COOKIE, "", 0))
+                self.send_header("Cache-Control", "no-store")
                 self.send_header("Content-Length", "0")
+                self.common_headers()
                 self.end_headers()
                 return
             if path == "/api/account/avatar":  # raw image body; decoded and re-encoded by accounts.set_avatar
@@ -1616,29 +2314,27 @@ class Handler(BaseHTTPRequestHandler):
                                 raise files.FileError(400, "the upload stopped early")
                             f.write(buf)
                             left -= len(buf)
-                    backup.restore(tmp)
+                    # one sign-in state transition: no login finishes, no session is read back from SQLite and
+                    # none is revoked while the database is swapped. The restore empties the session, code and
+                    # invite tables; the caches follow, every pending login ends, and everyone signs in again
+                    # (the owner too, against the restored accounts)
+                    with App.auth_lock, App.sessions.fill:
+                        backup.restore(tmp)
+                        with App.sessions.lock:
+                            App.sessions.by_hash.clear()
+                        App.sessions.dead.clear()
+                        App.sessions.revoked.clear()
+                        with App.pending.lock:
+                            App.pending.by_hash.clear()
+                        for k in list(App.auth_gen):
+                            App.auth_gen[k] += 1
                 except ValueError as e:
                     raise files.FileError(400, str(e))
                 finally:
                     os.remove(tmp)
                 rules.APPLY_SOON.set()  # Caddy config from the restored drives and rules
-                # sessions come from the restored database: one revoked since the backup must not live on in memory.
-                # The owner doing the restore stays signed in.
-                cv = auth.cookie_value(self.headers.get("Cookie"))
-                keep = dict(App.sessions.get(cv) or {}) if cv else {}
-                with App.sessions.lock:
-                    App.sessions.by_hash.clear()
-                App.sessions.load()
-                with App.pending.lock:
-                    App.pending.by_hash.clear()
-                if keep and accounts.get(keep.get("user")):
-                    h = auth.token_hash(cv)
-                    with App.sessions.lock:
-                        App.sessions.by_hash[h] = keep
-                    App.sessions._write("INSERT OR REPLACE INTO session VALUES(?,?,?,?,?,?)",
-                                        [h, keep["user"], keep["exp"], keep["ip"], keep["created"], keep["ttl"]])
-                core.audit(ip, user, "backup.restore", "")
-                return self.json({"restored": True})
+                core.audit(ip, user, "backup.restore", "", note="all sessions ended")
+                return self.json({"restored": True, "signin": True})  # the session cookie no longer opens anything
             m = re.fullmatch(r"/api/upload/([0-9a-f]{24})/(complete|abort)", path)
             if m:
                 if not self.authorize(user, path, "POST", q):
@@ -1739,6 +2435,55 @@ class Handler(BaseHTTPRequestHandler):
         A = lambda action, target, note="": core.audit(ip, user, action, target, note=note)
         if local and path in local.POST:
             return local.POST[path](user, b, A)
+        if path in ("/api/system/check-release", "/api/system/check-vulnerabilities", "/api/system/check-integrity") and user.startswith("api:"):
+            raise files.FileError(403, "system checks require an administrator session")
+        if path == "/api/system/check-release":
+            if not re.fullmatch(r"[\w.-]+/[\w.-]+", CFG["instance"].get("update_repo") or ""):
+                raise files.FileError(400, "No valid GitHub update repository is configured")
+            try:
+                core.check_update()
+            except Exception as e:
+                raise files.FileError(502, "GitHub release check failed: " + str(e)[:160])
+            A("system.release-check", "GitHub")
+            return self.admin_health()
+        if path == "/api/system/check-vulnerabilities":
+            try:
+                result = admin_health.vulnerabilities(admin_health.packages())
+            except Exception as e:
+                raise files.FileError(502, "OSV check failed: " + str(e)[:160])
+            db = core.connect()
+            try:
+                with db:
+                    core.set_meta(db, "admin_vulnerabilities", result)
+            finally:
+                db.close()
+            A("system.vulnerability-check", "OSV", note="%d findings" % len(result["findings"]))
+            return self.admin_health()
+        if path == "/api/system/check-integrity":
+            result = admin_health.integrity(core.ROOT, os.path.join(core.HOME, "data", "integrity-baseline.json"))
+            result["checked_at"] = time.time()
+            db = core.connect()
+            try:
+                with db:
+                    core.set_meta(db, "admin_integrity", result)
+            finally:
+                db.close()
+            A("system.integrity-check", "local baseline", note=result["status"])
+            return self.admin_health()
+        if path == "/api/automation/destination":
+            if user.startswith("api:"):
+                raise files.FileError(403, "automation settings require an administrator session")
+            result = automation.configure(b.get("destination"), b.get("paused"), b.get("max_attempts"))
+            A("automation.destination", b.get("destination"), note="paused=%s attempts=%s" % (b.get("paused"), b.get("max_attempts")))
+            return result
+        if path == "/api/automation/retry":
+            if user.startswith("api:"):
+                raise files.FileError(403, "retry requires an administrator session")
+            automation.retry(b.get("id"))
+            A("automation.retry", "delivery %s" % b.get("id"))
+            return automation.history()
+        if path.startswith("/api/design/"):
+            return design_api.post(user, ip, path, b)
         mid = b.get("mount")
         if path == "/api/ide/save":
             return self.ide_save(user, ip, b)
@@ -1755,13 +2500,13 @@ class Handler(BaseHTTPRequestHandler):
                 target = str(evt.get("target") or "")
                 if not re.fullmatch(r"[A-Za-z0-9:_./-]{1,120}", target):
                     continue
-                action = "ui." + evt["kind"]
-                note = ""
+                action = "ui." + evt["kind"]  # ui.*: reported by the browser, attributed to the signed-in account
+                note = "client-reported"
                 if evt["kind"] == "view-duration":
                     try:
-                        note = "seconds=%d" % max(0, min(86400, int(evt.get("seconds") or 0)))
+                        note += " seconds=%d" % max(0, min(86400, int(evt.get("seconds") or 0)))
                     except (TypeError, ValueError):
-                        note = ""
+                        pass
                 core.audit_event(ip, user, action, target, note=note)
             return {"accepted": True}
         if path == "/api/prefs":  # dashboard preferences synced to the account (Settings > Sync to my account)
@@ -1859,7 +2604,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise files.FileError(403, "you may only delegate permissions already assigned to your account")
             accounts.set_permissions(target, target_role, grants, preset=preset)
             A("account.permissions", target, str(target_role))
-            App.sessions.drop_user(target)
+            revoke_user(target)
             return {"account": accounts.public(accounts.get(target))}
         if path == "/api/accounts/status":
             target, enabled = str(b.get("user") or b.get("username") or ""), bool(b.get("enabled"))
@@ -1886,7 +2631,7 @@ class Handler(BaseHTTPRequestHandler):
             finally:
                 db.close()
             if not enabled:
-                App.sessions.drop_user(target)
+                revoke_user(target)
             A("account." + ("enabled" if enabled else "disabled"), target)
             return {"user": target, "enabled": enabled}
         if path == "/api/accounts/sessions/revoke":
@@ -1895,7 +2640,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise files.FileError(400, "username required")
             if target.lower() != user.lower() and not accounts.has(user, "accounts.manage"):
                 raise files.FileError(403, "account management requires administrator access")
-            App.sessions.drop_user(target)
+            revoke_user(target)
             A("account.sessions.revoke", target, "by " + user)
             return {"user": target, "revoked": True}
         if path == "/api/accounts/password-reset":
@@ -1929,7 +2674,7 @@ class Handler(BaseHTTPRequestHandler):
             if storage_action not in ("retain", "delete", "archive"):
                 storage_action = "retain"
             accounts.delete_account(target, storage_action=storage_action)
-            App.sessions.drop_user(target)
+            revoke_user(target)
             A("account.delete", target, "storage=" + storage_action)
             return {"user": target, "deleted": True, "storage_action": storage_action}
         if path == "/api/accounts/zone":
@@ -1942,7 +2687,7 @@ class Handler(BaseHTTPRequestHandler):
                 caps = sorted(accounts.FILE_CAPS) if b.get("access") == "write" else sorted(accounts.ZONE_READ)
             zones = accounts.zone_save(target, b.get("mount"), b.get("path", "/"), caps, b.get("expires"), user)
             A("account.zone.assign", "%s %s:%s" % (target, b.get("mount"), b.get("path")), note=",".join(caps)[:280])
-            App.sessions.drop_user(target)
+            revoke_user(target)
             return {"zones": zones}
         if path == "/api/accounts/zone/update":
             zid = int(b.get("id") or 0)
@@ -1955,14 +2700,14 @@ class Handler(BaseHTTPRequestHandler):
                 raise files.FileError(404, "storage zone not found")
             accounts.zone_update(zid, b.get("caps") or [], b.get("expires"))
             A("account.zone.update", "%s %s:%s" % (row[0], row[1], row[2]), note=",".join(b.get("caps") or [])[:280])
-            App.sessions.drop_user(row[0])
+            revoke_user(row[0])
             return {"zones": accounts.zones(row[0], include_expired=True)}
         if path == "/api/accounts/constraints":
             target = str(b.get("user") or "")
             accounts.set_constraints(target, b.get("expires"), b.get("allowed_ips") or "", b.get("session_hours"), b.get("note") or "")
             A("account.constraints", target, "expires=%s ips=%s session_h=%s" % (b.get("expires"), str(b.get("allowed_ips") or "")[:120],
                                                                              b.get("session_hours")))
-            App.sessions.drop_user(target)  # new limits apply from the next sign-in
+            revoke_user(target)  # new limits apply from the next sign-in
             return {"account": accounts.public(accounts.get(target))}
         if path == "/api/accounts/avatar/delete":
             target = str(b.get("user") or "")
@@ -2031,6 +2776,27 @@ class Handler(BaseHTTPRequestHandler):
             core.save_config(upd)
             A("retention", json.dumps(upd))
             return self.system()
+        if path == "/api/usage":
+            action = b.get("action")
+            warning = None
+            if action == "enable":
+                blocked = usage.env_blocked()
+                if blocked:
+                    raise files.FileError(409, "%s is set on this machine, so Corium Pulse stays off" % blocked)
+                if not usage.endpoint():
+                    raise files.FileError(409, "Configure an HTTPS Corium Pulse collector endpoint (usage.endpoint) before opting in")
+                usage.enable()
+                threading.Thread(target=usage.send, name="usage-report", daemon=True).start()
+            elif action in ("disable", "delete"):
+                result = usage.disable(delete=action == "delete")
+                if result is not None and not result.get("ok"):
+                    warning = "Reporting is off. Deletion failed (%s). Try ‘Delete sent data’ again." % result["error"]
+            elif action == "dismiss":
+                usage.dismiss()
+            else:
+                raise files.FileError(400, "unknown action")
+            A("usage-" + action, "", note=warning or "")
+            return dict(usage.status(), warning=warning)
         if path == "/api/system/optimize":
             db = core.connect()
             try:
@@ -2092,12 +2858,50 @@ class Handler(BaseHTTPRequestHandler):
                     purge_later(x)
             return r
         if path == "/api/files/text":
-            r = files.write_text(user, mid, b.get("path", ""), b.get("text", ""), b.get("expect_mtime"), b.get("create"))
+            r = files.write_text(user, mid, b.get("path", ""), b.get("text", ""), b.get("expect_mtime"), b.get("create"),
+                                 bool(b.get("exclusive_create")))
             full = r.pop("full")
             A("edit", "%s:%s" % (mid, r["path"]), "%d bytes" % r["size"])
             App.compressor.enqueue(full)
             purge_later(r)
             return r
+        if path == "/api/files/metadata/policy":
+            m = files.get_mount(mid)
+            full, parts = files.resolve(m, b.get("path", ""))
+            if not parts or not os.path.isfile(full):
+                raise files.FileError(404, "file not found")
+            norm = files.rel_of(parts)
+            ov_cur = rules.metadata_overrides().get(file_metadata.override_key(m["id"], norm)) or {}
+            if b.get("reset"):
+                km, kl = None, None
+            else:
+                km = b["keep_metadata"] if "keep_metadata" in b else ov_cur.get("keep_metadata")
+                kl = b["keep_location"] if "keep_location" in b else ov_cur.get("keep_location")
+                for val, name in ((km, "keep_metadata"), (kl, "keep_location")):
+                    if val is not None and type(val) is not bool:
+                        raise files.FileError(400, "%s must be a boolean or null" % name)
+            _apply_metadata_configs(user, "file metadata policy", lambda db: rules.save_metadata_override(db, m["id"], norm, km, kl))
+            purge_later({"purge": files.purge_targets(m, [(norm, False)])})
+            A("file-metadata-policy", "%s:%s" % (m["id"], norm),
+              "reset" if b.get("reset") else "meta=%s loc=%s" % (km, kl))
+            return file_metadata_view(m["id"], norm)
+        if path == "/api/files/metadata/edit":
+            if "fields" in b and b["fields"] is not None and not isinstance(b["fields"], dict):
+                raise files.FileError(400, "fields must be an object")
+            r = files.edit_metadata(
+                user, mid, b.get("path", ""),
+                fields=b.get("fields"),
+                strip_all=bool(b.get("strip_all")),
+                strip_location=bool(b.get("strip_location")),
+                tools=(CFG.get("media") or {}).get("tools") or {},
+            )
+            full = r.pop("full")
+            A("file-metadata-edit", "%s:%s" % (mid, r["path"]),
+              "scrub-all" if b.get("strip_all") else ("strip-location" if b.get("strip_location") else "updated"))
+            self.reindex(mid, r["path"])
+            App.compressor.enqueue(full)
+            purge_later(r)
+            return dict(r, metadata=file_metadata_view(mid, r["path"]))
         if path == "/api/files/version/restore":
             r = files.restore_version(user, mid, b.get("path", ""), b.get("n"))
             A("version-restore", "%s:%s v%s" % (mid, r["path"], r["restored"]))
@@ -2155,8 +2959,10 @@ class Handler(BaseHTTPRequestHandler):
             return rules.delete_rule(user, b.get("id"))
         if path == "/api/serving/rule/move":
             return rules.move_rule(user, b.get("id"), b.get("delta"))
+        if path in ("/api/serving/bl", "/api/serving/bl/bulk", "/api/serving/bl/toggle") and not b.get("confirm_self"):
+            self.self_ban_guard(user, path, b)
         if path == "/api/serving/bl":
-            A("blacklist-add", "%s %s" % (b.get("kind"), b.get("value")), b.get("note", ""))
+            A("blacklist-edit" if b.get("id") else "blacklist-add", "%s %s" % (b.get("kind"), b.get("value")), b.get("note", ""))
             return rules.save_bl(user, b)
         if path == "/api/serving/bl/bulk":
             A("blacklist-import", b.get("kind", ""))
@@ -2195,10 +3001,6 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/serving/site":
             A("site-save", "")
             return rules.save_site(user, b)
-        if path == "/api/serving/errors/install":
-            r = rules.install_error_pages(mid, b.get("folder"))
-            A("error-pages-install", "%s:%s" % (mid, r["folder"]), "%d files added" % len(r["created"]))
-            return r
         if path == "/api/serving/rollback":
             A("config-rollback", str(b.get("id")))
             return rules.rollback(user, b.get("id"))
@@ -2244,6 +3046,24 @@ class Handler(BaseHTTPRequestHandler):
         # alerts
         if path == "/api/alerts/ack":
             return alerts.ack(b.get("ids") or "all")
+        if path == "/api/alerts/silence":
+            key = b.get("key")
+            if not isinstance(key, str) or not key or len(key) > 200 or not isinstance(b.get("silenced"), bool):
+                raise files.FileError(400, "choose an alert and whether to silence it")
+            db = core.connect()
+            try:
+                known = db.execute("SELECT 1 FROM alert WHERE key=? LIMIT 1", (key,)).fetchone()
+            finally:
+                db.close()
+            current = CFG["alerts"].get("silenced_alerts") or []
+            if not known and key not in current:
+                raise files.FileError(400, "alert not found")
+            updated = ([*current, key] if key not in current else current) if b["silenced"] else [k for k in current if k != key]
+            if len(updated) > 200:
+                raise files.FileError(400, "restore an alert before silencing another")
+            core.save_config({"alerts": {"silenced_alerts": updated}})
+            A("alerts-silence", "silenced" if b["silenced"] else "restored")
+            return alerts.q_alerts({})
         if path == "/api/alerts/config":
             upd = {}
             if b.get("resend_api_key"):
@@ -2254,6 +3074,11 @@ class Handler(BaseHTTPRequestHandler):
                 upd["resend_api_key"] = ""
             if "from" in b:
                 upd["from"] = str(b["from"]).strip()[:120]
+            if "alert_from" in b:
+                alias = b["alert_from"].strip() if isinstance(b["alert_from"], str) else b["alert_from"]
+                if not isinstance(alias, str) or len(alias) > 120 or (alias and not accounts.EMAIL_RE.fullmatch(alias)):
+                    raise files.FileError(400, "alert alias must be an e-mail address")
+                upd["alert_from"] = alias.strip()
             if "provider" in b:
                 if b["provider"] not in ("smtp", "resend"):
                     raise files.FileError(400, "provider is smtp or resend")
@@ -2283,14 +3108,18 @@ class Handler(BaseHTTPRequestHandler):
                     raise files.FileError(400, "invalid e-mail address")
                 upd["to"] = to[:10]
             if "webhooks" in b:  # the owner's own LAN (a self-hosted ntfy) is a fine target, so no public-address check
-                hooks = [u.strip() for u in re.split(r"[\s,]+", str(b["webhooks"] or "")) if u.strip()]
-                if any(not re.match(r"^https?://[^\s/]+", u) or len(u) > 500 for u in hooks):
+                new_hooks = [u.strip() for u in re.split(r"[\s,]+", str(b["webhooks"] or "")) if u.strip()]
+                if any(not re.match(r"^https?://[^\s/]+", u) or len(u) > 500 for u in new_hooks):
                     raise files.FileError(400, "webhooks must be http:// or https:// addresses")
-                upd["webhooks"] = hooks[:5]
+                upd["webhooks"] = new_hooks[:5]
             for k in ("min_severity", "digest"):
                 if k in b:
                     upd[k] = str(b[k])
-            for k, lo, hi in (("digest_hour", 0, 23), ("max_per_hour", 1, 10000)):
+            if "mail_silenced" in b:
+                if not isinstance(b["mail_silenced"], bool):
+                    raise files.FileError(400, "mail_silenced must be on or off")
+                upd["mail_silenced"] = b["mail_silenced"]
+            for k, lo, hi in (("digest_hour", 0, 23), ("max_per_hour", 1, 10000), ("max_per_alert_per_hour", 1, 100)):
                 if k in b:
                     upd[k] = num(b, k, lo, hi)
             core.save_config({"alerts": upd})
@@ -2301,10 +3130,15 @@ class Handler(BaseHTTPRequestHandler):
             if not path.endswith("/preview"):
                 A("emails." + path.rsplit("/", 1)[1], str(b.get("kind") or ""))
             return r
+        if path.startswith("/api/webhooks/"):
+            r = self.webhooks_post(path, b, user)
+            if not path.endswith("/preview"):
+                A("webhooks." + path.rsplit("/", 1)[1], str(b.get("id") or ""))
+            return r
         if path == "/api/alerts/test":
             try:
                 m = mailtpl.build("test", {"requested_by": user}, self.mail_base())
-                n = App.alerts.notify(m["subject"], m["text"], m["html"], "info")
+                n = App.alerts.notify(m["subject"], m["text"], m["html"], "info", ("test", {"requested_by": user}))
             except RuntimeError as e:
                 raise files.FileError(502, str(e))
             if not n:
@@ -2317,11 +3151,14 @@ class Handler(BaseHTTPRequestHandler):
             uri = auth.totp_uri(secret, user)
             return {"secret": secret, "uri": uri, "qr": auth.qr_svg(uri)}
         if path == "/api/2fa/enable":
+            if App.limiter.blocked(ip):
+                raise files.FileError(429, "Too many attempts. Try again in 15 minutes.")
             secret, exp = App.enrol.get(user, (None, 0))
             if not secret or exp < time.time():
                 raise files.FileError(400, "start the setup again")
             step = auth.totp_verify(secret, b.get("code"))
             if not step:
+                App.limiter.fail(ip)
                 raise files.FileError(400, "code did not match - check the time on your phone")
             codes, hashes = auth.recovery_codes()
             core.save_config({"auth": {"totp_secret": secret, "totp_last": step, "recovery": hashes}})
@@ -2329,11 +3166,14 @@ class Handler(BaseHTTPRequestHandler):
             A("2fa-enable", user)
             return {"enabled": True, "recovery": codes}
         if path in ("/api/2fa/disable", "/api/2fa/recovery"):
+            if App.limiter.blocked(ip):
+                raise files.FileError(429, "Too many attempts. Try again in 15 minutes.")
             # checked before the code, so a recovery code isn't used up by a request that is refused anyway
             if path.endswith("disable") and not owner_mail_ready():
                 raise files.FileError(400, "Can't turn off the app: e-mail isn't set up, so you couldn't sign in. "
                                            "Set up e-mail in Settings first.")
             if not self.second_factor_ok(b.get("code")):
+                App.limiter.fail(ip)
                 raise files.FileError(400, "That code didn't match. Enter the current code or a recovery code.")
             if path.endswith("disable"):
                 core.save_config({"auth": {"totp_secret": "", "recovery": [], "totp_last": 0}})
@@ -2344,8 +3184,11 @@ class Handler(BaseHTTPRequestHandler):
             A("2fa-recovery-regenerated", user)
             return {"recovery": codes}
         if path == "/api/password":
+            if App.limiter.blocked(ip):
+                raise files.FileError(429, "Too many attempts. Try again in 15 minutes.")
             acct = accounts.get(user) or {}
             if not auth.verify_password(b.get("current", ""), acct.get("password_hash") or ""):
+                App.limiter.fail(ip)
                 raise files.FileError(400, "current password is wrong")
             new = b.get("new", "")
             if len(new) < 12:
@@ -2360,13 +3203,111 @@ class Handler(BaseHTTPRequestHandler):
                 db.close()
             if acct.get("role") == "root":
                 core.save_config({"auth": {"password_hash": hashed}})
-            App.sessions.drop_user(user)
+            revoke_user(user)
             A("password-change", user)
             return {"changed": True, "note": "all sessions were signed out"}
         if path == "/api/branding":
-            r = save_branding(b)
+            r = save_branding(b, user=user)
             A("branding", ", ".join(sorted(b))[:200])
             return r
+        if path == "/api/settings/transcoding":
+            old = json.loads(json.dumps(CFG["media"]["transcoding"]))
+            old_img = json.loads(json.dumps((CFG["media"].get("image") or {})))
+            tc_payload = {k: v for k, v in b.items() if k not in ("image_compress", "image_format", "image_max_mp")}
+            try:
+                updated = media_transcode.settings(dict(old, **tc_payload))
+            except ValueError as e:
+                raise files.FileError(400, str(e)) from e
+            img_patch = {}
+            if "image_compress" in b:
+                img_patch["auto_compress"] = bool(b["image_compress"])
+            if "image_format" in b:
+                fmt = str(b["image_format"] or "webp").strip().lower()
+                if fmt not in ("webp", "avif", "jpeg", "png"):
+                    raise files.FileError(400, "image_format must be webp, avif, jpeg, or png")
+                img_patch["auto_format"] = fmt
+            if "image_max_mp" in b:
+                try:
+                    mp_val = int(b["image_max_mp"])
+                except (TypeError, ValueError) as e:
+                    raise files.FileError(400, "image_max_mp must be a whole number") from e
+                if not 1 <= mp_val <= 1000:
+                    raise files.FileError(400, "image_max_mp must be between 1 and 1000 MP")
+                img_patch["max_mp"] = mp_val
+                if mp_val > int(old_img.get("bg_max_mp") or 280):
+                    img_patch["bg_max_mp"] = mp_val
+            save_media = {"transcoding": updated}
+            if img_patch:
+                save_media["image"] = dict(old_img, **img_patch)
+            core.save_config({"media": save_media})
+            try:
+                if CFG.get("caddyfile") and os.path.isfile(CFG["caddyfile"]):
+                    rules.mutate(user, "transcoding settings", lambda db: None)
+                else:
+                    mounts = core.mounts(refresh=True)
+                    rules.write_transform_config(mounts)
+                    rules.media("config", mounts)
+            except Exception:
+                restore_media = {"transcoding": old}
+                if img_patch:
+                    restore_media["image"] = old_img
+                core.save_config({"media": restore_media})
+                mounts = core.mounts(refresh=True)
+                rules.write_transform_config(mounts)
+                rules.media("config", mounts)
+                raise
+            A("transcoding-settings", updated["mode"])
+            return transcoding_settings()
+        if path == "/api/settings/metadata":
+            old = json.loads(json.dumps((CFG.get("media") or {}).get("metadata") or file_metadata.DEFAULTS))
+            merged = dict(old, **b)
+            if "fields" in b and isinstance(b["fields"], dict):
+                merged["fields"] = dict(old.get("fields") or {}, **b["fields"])
+            try:
+                updated = file_metadata.settings(merged)
+            except ValueError as e:
+                raise files.FileError(400, str(e)) from e
+            core.save_config({"media": {"metadata": updated}})
+            try:
+                _apply_metadata_configs(user, "metadata settings")
+            except Exception:
+                core.save_config({"media": {"metadata": old}})
+                _apply_metadata_configs(user, "metadata settings rollback")
+                raise
+            A("metadata-settings", "meta=%s loc=%s replace=%s" % (
+                updated["keep_metadata"], updated["keep_location"], updated["replace_enabled"]
+            ))
+            return metadata_settings()
+        if path == "/api/settings/metadata/override-delete":
+            try:
+                omid = int(b.get("mount"))
+            except (TypeError, ValueError):
+                raise files.FileError(400, "invalid mount id")
+            oparts = [p for p in str(b.get("path") or "").replace("\\", "/").split("/") if p]
+            if not oparts:
+                raise files.FileError(400, "missing file path")
+            onorm = "/" + "/".join(oparts)
+            _apply_metadata_configs(user, "metadata policy reset",
+                                    lambda db: rules.save_metadata_override(db, omid, onorm, None, None))
+            m = core.mount(omid)
+            if m and m["kind"] == "files":
+                purge_later({"purge": files.purge_targets(m, [(onorm, False)])})
+            A("metadata-override-delete", "%s:%s" % (omid, onorm))
+            return metadata_settings()
+        if path == "/api/settings/audio-player":
+            old = dict(CFG.get("audio_player") or {"auto_lyrics": False})
+            val = bool(b.get("auto_lyrics", False))
+            core.save_config({"audio_player": {"auto_lyrics": val}})
+            try:
+                if CFG.get("caddyfile") and os.path.isfile(CFG["caddyfile"]):
+                    rules.mutate(user, "audio player settings", lambda db: None)
+                else:
+                    rules.write_transform_config(core.mounts(refresh=True))
+            except Exception:
+                core.save_config({"audio_player": old})
+                raise
+            A("audio-player-settings", json.dumps({"auto_lyrics": val}))
+            return audio_player_settings()
         if path == "/api/settings/bots":
             old = dict(CFG["anubis"])
             try:
@@ -2465,27 +3406,6 @@ class Handler(BaseHTTPRequestHandler):
             core.save_config({"links": lk})
             A("link-settings", json.dumps(lk))
             return self.me(user)
-        if path == "/api/usage":  # owner only (system.usage is ROOT_ONLY)
-            act = str(b.get("action") or "")
-            if act == "enable":
-                if usage.env_blocked():
-                    raise files.FileError(409, "%s is set on this machine, so usage statistics stay off" % usage.env_blocked())
-                usage.enable()
-                threading.Thread(target=usage.send, daemon=True).start()  # the first report goes out now
-            elif act in ("disable", "delete"):
-                res = usage.disable(delete=act == "delete")
-                if act == "delete" and res is not None and not res.get("ok"):
-                    A("usage-" + act, "", note="collector unreachable")
-                    st = usage.status()
-                    st["warning"] = ("Switched off, but the collector could not be reached to delete the data (%s). "
-                                     "Try “Delete sent data” again later." % ((res or {}).get("error") or "no answer"))
-                    return st
-            elif act == "dismiss":
-                usage.dismiss()
-            else:
-                raise files.FileError(400, "unknown action")
-            A("usage-" + act, "")
-            return usage.status()
         if path == "/api/settings/upload":
             up = {}
             if "chunk_mb" in b:
@@ -2583,6 +3503,7 @@ class Handler(BaseHTTPRequestHandler):
         form = self.body_form(4096)
         user = str(form.get("user") or "").strip()
         password = form.get("password") or ""
+        dashboard_url = instance.public_dashboard_origin(form.get("public_dashboard_url", CFG.get("public_dashboard_url")))
         factor = form.get("factor")
         email = str(form.get("email") or "").strip().lower()
         key, sender = str(form.get("resend_key") or "").strip(), str(form.get("mail_from") or "").strip()
@@ -2595,6 +3516,7 @@ class Handler(BaseHTTPRequestHandler):
         problem = ("user" if not accounts.USER_RE.fullmatch(user) else
                    "password" if len(password) < 12 else
                    "repeat" if password != form.get("password2") else
+                   "dashboard_url" if dashboard_url is None else
                    "factor" if factor not in ("app", "email") else
                    "totp" if factor == "app" and not step else
                    "email" if factor == "email" and not accounts.EMAIL_RE.fullmatch(email) else
@@ -2605,7 +3527,8 @@ class Handler(BaseHTTPRequestHandler):
         with SETUP_LOCK:
             if CFG["auth"].get("password_hash"):  # someone finished first
                 return self.redirect("/login")
-            update = {"auth": {"user": user, "password_hash": auth.hash_password(password)}}
+            update = {"auth": {"user": user, "password_hash": auth.hash_password(password)},
+                      "public_dashboard_url": dashboard_url}
             codes = []
             if factor == "app":
                 codes, hashes = auth.recovery_codes()
@@ -2648,7 +3571,7 @@ class Handler(BaseHTTPRequestHandler):
             time.sleep(0.5)
             return self.redirect("/login?e=1")
         username = acct["user"]  # account and session identities use the same spelling
-        if self.administrative_account(acct) and not self.local_network():
+        if self.administrative_account(acct) and not self.administrative_session_allowed():
             App.limiter.fail(ip)
             core.audit(ip, username, "admin-network-denied", "login", ok=False)
             return self.redirect("/login?e=local")
@@ -2663,7 +3586,7 @@ class Handler(BaseHTTPRequestHandler):
             if trusted and auth.trust_ok(CFG["auth"]["cookie_secret"], trusted, username, trust_bind(acct)):
                 core.audit(ip, username, "login-2fa", "", note="trusted browser")
                 return self.finish_login(ip, username, [])
-            tok = App.pending.create(username, ip, ttl=600, step="app")
+            tok = App.pending.create(username, ip, ttl=600, step="app", ff=first_factor(username))
             cookies = [self.cookie(auth.PENDING_COOKIE, tok, 600)]
             if trusted:  # expired, or ended by a new password or a new authenticator app
                 cookies.append(self.cookie(auth.TRUST_COOKIE, "", 0, "/login"))
@@ -2678,7 +3601,7 @@ class Handler(BaseHTTPRequestHandler):
             App.limiter.fail(ip)
             core.audit(ip, username, "email-otp.unavailable", "login", ok=False)
             return self.redirect("/login?e=email")
-        tok = App.pending.create(username, ip, ttl=600, step="email")
+        tok = App.pending.create(username, ip, ttl=600, step="email", ff=first_factor(username))
         pending_cookie = self.cookie(auth.PENDING_COOKIE, tok, 600)
         try:
             accounts.send_code(username, email, App.alerts, ip, "login", self.mail_base())
@@ -2693,7 +3616,7 @@ class Handler(BaseHTTPRequestHandler):
         ip = self.client_ip()
         tok = auth.cookie_value(self.headers.get("Cookie"), auth.PENDING_COOKIE)
         pending = App.pending.get(tok)
-        if not pending or pending.get("step") != "email":
+        if not pending or pending.get("step") != "email" or not pending_current(pending):
             return self.redirect("/login?e=expired")
         if App.limiter.blocked(ip):
             return self.redirect("/login/otp?e=locked")
@@ -2702,21 +3625,24 @@ class Handler(BaseHTTPRequestHandler):
         email = accounts.verify_code(user, form.get("code"), "login")
         if not email:
             App.limiter.fail(ip)
+            spent = App.pending.fail_attempt(tok)
             core.audit(ip, user, "email-otp.verify", "login", ok=False)
             App.alerts.raise_("login", "warning", "Wrong e-mail code for %s from %s" % (user, ip),
                               "The password was correct. Ignore if this was expected.", "emailotp:%s" % ip)
             time.sleep(0.4)
+            if spent:
+                return self.redirect("/login?e=expired", [self.cookie(auth.PENDING_COOKIE, "", 0)])
             return self.redirect("/login/otp?e=1")
         accounts.confirm_email(user, email)
         core.audit(ip, user, "email-otp.verify", "login")
         App.pending.drop(tok)
-        return self.finish_login(ip, user, [self.cookie(auth.PENDING_COOKIE, "", 0)])
+        return self.finish_login(ip, user, [self.cookie(auth.PENDING_COOKIE, "", 0)], pending)
 
     def login_2fa(self):
         ip = self.client_ip()
         ptok = auth.cookie_value(self.headers.get("Cookie"), auth.PENDING_COOKIE)
         pend = App.pending.get(ptok)
-        if not pend or pend.get("step") != "app":
+        if not pend or pend.get("step") != "app" or not pending_current(pend):
             return self.redirect("/login?e=expired")
         if App.limiter.blocked(ip):
             return self.redirect("/login/2fa?e=locked")
@@ -2738,13 +3664,50 @@ class Handler(BaseHTTPRequestHandler):
             trust = auth.trust_token(CFG["auth"]["cookie_secret"], pend["user"], trust_bind(accounts.get(pend["user"]) or {}))
             cookies.append(self.cookie(auth.TRUST_COOKIE, trust, auth.TRUST_DAYS * 86400, "/login"))
             core.audit(ip, pend["user"], "trust-browser", "", note="%d days" % auth.TRUST_DAYS)
-        return self.finish_login(ip, pend["user"], cookies)
+        return self.finish_login(ip, pend["user"], cookies, pend)
 
-    def finish_login(self, ip, user, cookies):
+    def login_2fa_email(self):
+        ip = self.client_ip()
+        ptok = auth.cookie_value(self.headers.get("Cookie"), auth.PENDING_COOKIE)
+        pend = App.pending.get(ptok)
+        if not pend or pend.get("step") != "app" or not pending_current(pend):
+            return self.redirect("/login?e=expired")
+        if App.limiter.blocked(ip):
+            return self.redirect("/login/2fa/email?e=locked")
+        stored_email = _pending_email_fallback(pend)
+        if not stored_email:
+            return self.redirect("/login/2fa")
+        form = self.body_form(2048)
+        typed = str(form.get("email") or "").strip().lower()
+        if not hmac.compare_digest(typed, stored_email):
+            App.limiter.fail(ip)
+            spent = App.pending.fail_attempt(ptok)
+            core.audit(ip, pend["user"], "login-2fa-email", "", ok=False)
+            time.sleep(0.4)
+            if spent:
+                return self.redirect("/login?e=expired", [self.cookie(auth.PENDING_COOKIE, "", 0)])
+            return self.redirect("/login/2fa/email?e=1")
+        ntok = App.pending.create(pend["user"], ip, ttl=600, step="email", ff=pend["ff"])
+        try:
+            accounts.send_code(pend["user"], stored_email, App.alerts, ip, "login", self.mail_base())
+        except Exception:
+            App.pending.drop(ntok)
+            App.limiter.fail(ip)
+            core.audit(ip, pend["user"], "login-2fa-email", "", ok=False, note="delivery failed")
+            return self.redirect("/login/2fa/email?e=send")
+        App.pending.drop(ptok)
+        core.audit(ip, pend["user"], "login-2fa-email", "sent")
+        return self.redirect("/login/otp", [self.cookie(auth.PENDING_COOKIE, ntok, 600)])
+
+    def finish_login(self, ip, user, cookies, pend=None):
         # failures are NOT cleared by a success (as in gate.py): signing in to one's own account must not reset the
         # guessing budget an address has for other accounts, invite tokens and API keys
         ttl = accounts.session_seconds(accounts.get(user), CFG["auth"]["session_hours"])
-        tok = App.sessions.create(user, ip, ttl)
+        with App.auth_lock:  # a pending login overtaken by a revocation or a new password issues nothing
+            if pend is not None and not pending_current(pend):
+                core.audit(ip, user, "login", "", ok=False, note="pending login revoked")
+                return self.redirect("/login?e=expired", [self.cookie(auth.PENDING_COOKIE, "", 0)])
+            tok = App.sessions.create(user, ip, ttl)
         core.audit(ip, user, "login", "")
         App.alerts.login_ok(ip, user)
         db = core.connect()
@@ -2770,7 +3733,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.json({"error": "cross-site request refused"}, 403)
         try:
             user = accounts.use_invite(tok, form.get("password"), form.get("privacy") == "yes", ip)
-            App.sessions.drop_user(user)  # a reset link signs out every existing session of that account
+            revoke_user(user)  # a reset link signs out every existing session of that account
             return self.redirect("/login?e=enrolled")
         except Exception as e:
             App.limiter.fail(ip)  # invite tokens are guessable by brute force otherwise
@@ -2796,9 +3759,9 @@ class Housekeeping(threading.Thread):
                 except Exception as e:
                     log("update check failed: %s" % e)
             try:
-                usage.send()  # opt-in only; a no-op until the owner said yes, at most once a day
+                usage.send()
             except Exception as e:
-                log("usage statistics failed: %s" % e)
+                log("Corium Pulse report failed: %s" % e)
             try:
                 rules.warm_previews()  # link-preview cards of popular files, drawn ahead of time (skipped when busy)
             except Exception:
@@ -2830,9 +3793,6 @@ def main():
         with db:
             if rules.seed(db):
                 log("serving: imported drives and rules from the old Caddyfile")
-            if rules.ensure_stats_mount(db):
-                log("serving: added the \"Public statistics\" drive for %s (Corium Telemetry)" % rules.stats_host())
-                rules.APPLY_SOON.set()
             if rules.upgrade_cache_policy(db):
                 rules.APPLY_SOON.set()
     finally:
@@ -2856,6 +3816,7 @@ def main():
         t.start()
     media_bridge.start()  # Corium Media: supervisor, discovery, purges, alerts; no-op while media.enabled is off
     feed.serve(App.live, App.metrics, App.probes)
+    hooks.start(App.live, App.metrics, App.probes)  # the Discord live boards (hooks.py)
     with open(rules.CFG["caddyfile"], encoding="utf-8-sig") as f:
         if rules.IMPORT_LINE not in f.read():
             log("WARNING: the Caddyfile does not import %s yet - serving changes are validated but cannot apply" % rules.GEN_FILE)

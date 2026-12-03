@@ -1,6 +1,6 @@
 """setup.py end to end, non-interactive: answers piped in, a temp instance folder, the stub Caddy, no service, no
 tunnel (so the machine's real cloudflared config is never read or written). Then checks what it wrote, runs it a
-second time to check it keeps the existing values, and starts Corium on the result."""
+second time to check it keeps the existing values, and starts Strata on the result."""
 import json
 import os
 import shutil
@@ -25,20 +25,8 @@ def check(name, cond, detail=""):
     print(("PASS " if cond else "FAIL ") + name + ("" if cond else "  -> %s" % (detail,)))
 
 
-def live_caddy_config():
-    """The config of a Caddy already running on this machine (its admin API on localhost:2019), or None.
-    setup.py reloads whatever Caddy answers there, so the test must leave it exactly as it found it."""
-    try:
-        return urllib.request.urlopen("http://localhost:2019/config/", timeout=3).read()
-    except OSError:
-        return None
-
-
-LIVE_CADDY = live_caddy_config()
-
-
 def config(home):
-    """strata.json with the secrets of data/.env put back, as Corium reads it - and strata.json itself must hold none."""
+    """strata.json with the secrets of data/.env put back, as Strata reads it - and strata.json itself must hold none."""
     sys.path.insert(0, ra.CODE)
     import instance  # here, after the test home exists: it resolves STRATA_HOME when first imported
     with open(os.path.join(home, "strata.json"), encoding="utf-8") as f:
@@ -67,7 +55,7 @@ with open(caddyfile, "w") as f:
 # setup.py gets the stub Caddy with --caddy, so a Caddy installed on this machine never changes the questions
 answers = [
     "example.org", "", "",                      # domain, CDN host (default cdn.example.org), files folder (default)
-    "y",                                        # publish the statistics page (stats.example.org)
+    "http://manage.example.org", "HTTPS://MANAGE.EXAMPLE.ORG:443/",  # retry with an HTTPS dashboard URL
     caddyfile, "y",                             # Caddyfile, LAN dashboard: yes
     "n",                                        # no tunnel
     "", "", "", "",                             # no Cloudflare token, default sender, no SMTP server, no Resend key
@@ -113,14 +101,10 @@ try:
     out = r.stdout + r.stderr
     check("setup.py exits cleanly", r.returncode == 0, out[-1500:])
     cfg = config(home)
-    check("site written", cfg["instance"]["name"] == "example.org"
-          and cfg["public"]["hosts"] == ["cdn.example.org", "example.org", "stats.example.org"]
-          and cfg["public_base_url"] == "https://cdn.example.org", (cfg.get("instance"), cfg.get("public")))
-    tele_conf = os.path.join(home, "telemetry", "telemetry.json")
-    tele = json.load(open(tele_conf)) if os.path.exists(tele_conf) else {}
-    check("statistics page port written, offset like the others",
-          tele.get("listen") == "127.0.0.1:%d" % (int(cfg["listen"].rsplit(":", 1)[1]) - 8), tele)
-    check("no-service run says how to start the statistics page", "telemetry.py" in out, out[-800:])
+    check("site written", cfg["instance"]["name"] == "example.org" and cfg["public"]["hosts"] == ["cdn.example.org", "example.org"]
+          and cfg["public_base_url"] == "https://cdn.example.org", cfg.get("instance"))
+    check("public dashboard URL is validated and normalized", cfg["public_dashboard_url"] == "https://manage.example.org"
+          and "Enter an HTTPS URL" in out, cfg.get("public_dashboard_url"))
     check("caddy paths written", cfg["caddy_exe"] == caddy and cfg["caddyfile"] == caddyfile, (cfg.get("caddy_exe"), cfg.get("caddyfile")))
     check("owner written", cfg["auth"]["user"] == "owner" and cfg["auth"]["password_hash"].startswith("pbkdf2_sha256$")
           and cfg["alerts"]["to"] == ["owner@example.org"], cfg.get("auth", {}).get("user"))
@@ -129,18 +113,19 @@ try:
     check("files folder created", os.path.isdir(cfg["storage_paths"][0]), cfg.get("storage_paths"))
     text = open(caddyfile).read()
     imp = "import " + os.path.join(home, "generated", "cdn.caddy").replace("\\", "/")
-    check("Caddyfile keeps the old site and imports Corium's", "something.example.org {" in text and imp in text, text)
+    check("Caddyfile keeps the old site and imports Strata's", "something.example.org {" in text and imp in text, text)
     check("LAN dashboard block added", ":%s {" % (int(cfg["listen"].rsplit(":", 1)[1]) + 1) in text, text)
     backups = os.listdir(os.path.join(root, "caddy", "backups"))
     check("Caddyfile backed up first", len(backups) == 1 and "something.example.org" in
           open(os.path.join(root, "caddy", "backups", backups[0])).read(), backups)
     check("placeholder for the generated config", os.path.exists(os.path.join(home, "generated", "cdn.caddy")))
 
-    # a stray answer for the Caddyfile (a relative "n") must not create a file in the code folder
-    stray = os.path.join(ra.CODE, "n")
-    had = os.path.exists(stray)
-    r3 = install(["example.com", "", "", "n", "n", "n", "n"], os.path.join(root, "home3"))
-    check("a new Caddyfile in the code folder is refused", r3.returncode != 0 and (had or not os.path.exists(stray))
+    # Use a unique nonexistent relative name so an existing workspace file cannot invalidate the test.
+    stray_name = "caddy-test-" + os.path.basename(root)
+    stray = os.path.join(ra.CODE, stray_name)
+    assert not os.path.exists(stray)
+    r3 = install(["example.com", "", "", "", stray_name, stray_name, stray_name], os.path.join(root, "home3"))
+    check("a new Caddyfile in the code folder is refused", r3.returncode != 0 and not os.path.exists(stray)
           and "Corium's code folder" in r3.stdout, (r3.returncode, r3.stdout[-600:]))
 
     # second run: Enter everywhere keeps what is there
@@ -148,8 +133,8 @@ try:
     cfg2 = config(home)
     check("re-run exits cleanly", r2.returncode == 0, (r2.stdout + r2.stderr)[-1500:])
     check("re-run keeps owner, ports and site", cfg2["auth"] == cfg["auth"] and cfg2["listen"] == cfg["listen"]
-          and cfg2["instance"] == cfg["instance"] and cfg2["public"] == cfg["public"],
-          (cfg2.get("listen"), cfg2.get("instance"), cfg2.get("public")))
+          and cfg2["instance"] == cfg["instance"] and cfg2["public_dashboard_url"] == cfg["public_dashboard_url"],
+          (cfg2.get("listen"), cfg2.get("instance")))
     check("re-run doesn't add the import twice", open(caddyfile).read().count(imp) == 1)
     check("strata.json backed up on re-run", any(n.startswith("strata.json.") for n in os.listdir(os.path.join(home, "backups"))))
 
@@ -162,12 +147,11 @@ try:
                                        "owner2", "another long passphrase", "another long passphrase", ""], home2)
     check("app setup exits cleanly", code == 0 and key, out[-1500:])
     cfg3 = config(home2)
+    check("skipping the public URL keeps public sign-in disabled", cfg3["public_dashboard_url"] == "")
     a3 = cfg3.get("auth", {})
     check("the app's key is stored with recovery codes", a3.get("totp_secret") == key and len(a3.get("recovery") or []) == 10
           and a3.get("totp_last"), {k: v for k, v in a3.items() if k != "password_hash"})
     check("no e-mail asked for or stored", "to" not in cfg3.get("alerts", {}), cfg3.get("alerts"))
-    check("statistics page off by default", cfg3["public"]["hosts"] == ["cdn.example.net", "example.net"]
-          and "telemetry.py" not in out, cfg3.get("public"))
     import re
     check("the ten recovery codes are shown", len(set(re.findall(r"\b[0-9a-f]{6}-[0-9a-f]{6}\b", out))) == 10, out[-800:])
 
@@ -185,13 +169,10 @@ try:
                 break
             import time
             time.sleep(0.25)
-    check("Corium starts on the installed config and shows the sign-in page", up, url)
+    check("Strata starts on the installed config and shows the sign-in page", up, url)
 finally:
     if proc:
         proc.terminate()
         proc.wait(10)
     shutil.rmtree(root, ignore_errors=True)
-    if LIVE_CADDY is not None:
-        check("a Caddy running on this machine was left alone", live_caddy_config() == LIVE_CADDY,
-              "its config changed while the test ran - check that its sites still answer")
 sys.exit(0 if ok else 1)

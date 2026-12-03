@@ -717,14 +717,18 @@ _qc_lock = threading.Lock()
 def cached(fn):
     """Rollup answers change slowly compared with how often the dashboard asks: keep each one for a while
     (15 s for a day, a minute for a week, 3 min beyond), per range and host filter."""
-    def wrap(q, rng, span, *a):
+    def wrap(q, rng, span, *a, **kw):
         key = (fn.__name__, rng, q.get("host") or "", q.get("nobots") or "")
         ttl = 15 if span <= 86400 else 60 if span <= 7 * 86400 else 180
         with _qc_lock:
             hit = _qc.get(key)
             if hit and time.time() - hit[0] < ttl and q.get("force") != "1":
+                p = kw.get("progress")
+                if p:
+                    p(stage="cache", label="Serving cached rollup snapshot",
+                      detail="Returning cached %s rollups (TTL %d s)" % (rng, ttl), source="rollup cache")
                 return hit[1]
-        v = fn(q, rng, span, *a)
+        v = fn(q, rng, span, *a, **kw)
         with _qc_lock:
             _qc[key] = (time.time(), v)
             if len(_qc) > 200:
@@ -740,29 +744,88 @@ def _x(r):
     return x
 
 
+def _tier_info(sp, b=None):
+    days = max(0, int(round((sp.d1 - sp.d0) / 86400))) if sp.d0 is not None else 0
+    now_h = hour(time.time())
+    if sp.d0 is None:
+        hours = max(1, int((now_h - sp.h0) // 3600) + 1)
+    else:
+        hours = max(0, int((sp.d0 - sp.h0) // 3600)) + max(1, int((now_h - sp.d1) // 3600) + 1)
+    info = {"days": days, "hours": hours, "has_daily": sp.d0 is not None}
+    if b is not None:
+        info["series_table"] = "agg_m" if b < 3600 else ("agg_h" if b < 86400 else "agg_d + agg_h")
+    return info
+
+
+_ROLLUP_STATS_STEPS = [
+    ("totals", "Summing rollup totals", "Reading host counters across daily (agg_d) and hourly (agg_h) tiers", "agg_d + agg_h"),
+    ("hll_totals", "Merging HyperLogLog sketches", "Merging agg_u sketches for unique visitors, distinct paths and suspects", "agg_u"),
+    ("statuses", "Aggregating HTTP status codes", "Summing status code counts and error totals", "agg_d + agg_h"),
+    ("latency", "Merging latency histograms", "Combining agg_lat buckets to compute p50, p95 and p99", "agg_lat"),
+    ("paths", "Ranking top 40 requested paths", "Scanning path dimension by hits, bandwidth and average latency", "agg_d + agg_h"),
+    ("heavy", "Finding heaviest 15 paths", "Scanning path dimension sorted by bytes sent", "agg_d + agg_h"),
+    ("notfound", "Scanning 404 & probed paths", "Grouping missing paths and scanner hits (top 30)", "agg_d + agg_h"),
+    ("agents", "Grouping clients & merging HLLs", "Aggregating user-agent families and merging per-agent visitor sketches", "agg_d + agg_h"),
+    ("ips", "Ranking top 30 client addresses", "Scanning ip dimension by request count and errors", "agg_d + agg_h"),
+    ("scanners", "Scanning flagged & probing clients", "Filtering ip dimension for scanner signatures and flagged clients", "agg_d + agg_h"),
+    ("hosts", "Aggregating per-host metrics & HLLs", "Computing per-hostname totals, latency and visitor sketches", "agg_d + agg_h + agg_u"),
+    ("slowest", "Finding slowest paths", "Ranking paths with >= 2 hits by mean origin response time", "agg_d + agg_h"),
+    ("series", "Bucketing traffic time series", "Reading bucketed time series and merging per-bucket visitor sketches", "agg_m / agg_h / agg_d"),
+    ("countries", "Aggregating countries & HLLs", "Grouping country counters and merging per-country visitor sketches", "agg_d + agg_h"),
+    ("referrers", "Aggregating referrers & HLLs", "Grouping HTTP referrers and merging visitor sketches", "agg_d + agg_h"),
+    ("kinds", "Classifying client types", "Grouping browsers, players, embeds and bots with visitor sketches", "agg_d + agg_h"),
+    ("os", "Aggregating operating systems", "Grouping OS counters and merging visitor sketches", "agg_d + agg_h"),
+    ("ctypes", "Ranking content types", "Grouping successful bytes by MIME type with visitor sketches", "agg_d + agg_h"),
+    ("colos", "Mapping Cloudflare edge colos", "Grouping edge colos and merging visitor sketches", "agg_d + agg_h"),
+    ("methods_enc", "Counting HTTP methods & encodings", "Aggregating request methods and compression variants", "agg_d + agg_h"),
+]
+
+_ROLLUP_INSIGHTS_STEPS = [
+    ("heat", "Building weekday x hour heatmap", "Grouping hourly host rows in agg_h by local weekday and hour", "agg_h"),
+    ("daily", "Aggregating daily totals & HLLs", "Summing daily traffic and merging per-day visitor sketches in agg_u", "agg_d + agg_h + agg_u"),
+    ("busiest", "Finding busiest hours", "Ranking peak hours and reading hourly visitor sketches", "agg_h + agg_u"),
+    ("clients", "Ranking heaviest clients", "Scanning ip dimension sorted by bytes sent (top 15)", "agg_d + agg_h"),
+    ("returning", "Counting new vs returning visitors", "Scanning visitor table first-seen timestamps against range start", "visitor"),
+    ("classes", "Grouping HTTP status classes", "Summing status dimension into 2xx..5xx buckets", "agg_d + agg_h"),
+    ("sizes_exts_cats", "Aggregating sizes, extensions & categories", "Reading size, ext and cat dimensions across rollup tiers", "agg_d + agg_h"),
+    ("protos", "Counting origin protocols & inventory", "Reading proto dimension and stored file inventory metadata", "agg_d + agg_h"),
+]
+
+
 @cached
-def stats(q, rng, span, b):
+def stats(q, rng, span, b, progress=None):
     """core.q_stats from the rollups (same shape; per-path / per-client 'u' are unavailable -> None)."""
     since = time.time() - span
     db = connect()
     try:
         sp = Span(db, since)
+        tiers = _tier_info(sp, b)
+        src_tier = "%dd agg_d + %dh agg_h" % (tiers["days"], tiers["hours"]) if tiers["has_daily"] else "%dh agg_h" % tiers["hours"]
+        if progress:
+            progress(tiers=tiers)
+        steps = core.ProgressSteps(progress, _ROLLUP_STATS_STEPS)
         hw, ha = _hw(q)
         inner, args = sp.union("*", "host", hw, ha)
-        T = rows_of(db.execute(
+        T = steps.run("totals", lambda: rows_of(db.execute(
             "SELECT coalesce(sum(c),0) reqs, coalesce(sum(b),0) bytes, coalesce(sum(e4),0) e4, coalesce(sum(e5),0) e5,"
             " coalesce(sum(sus),0) sus, coalesce(sum(bots),0) bots, coalesce(sum(scan),0) scans,"
             " coalesce(sum(ok),0) ok, coalesce(sum(okb),0) ok_bytes, coalesce(sum(saved),0) saved,"
-            " coalesce(sum(enc),0) encoded, coalesce(sum(dur),0) dsum FROM (%s)" % inner, args))[0]
+            " coalesce(sum(enc),0) encoded, coalesce(sum(dur),0) dsum FROM (%s)" % inner, args))[0],
+            row_count=lambda r: r.get("reqs") or 0, detail="Summing host counters across " + src_tier)
         T["clean"] = T["reqs"] - T["sus"]
         T["avg_dur"] = T.pop("dsum") / T["ok"] if T["ok"] else 0
-        T["uniq"] = hll_count(sp.hll(db, q.get("host") or "*"))
-        T["paths"] = hll_count(sp.hll(db, "#path"))
-        T["sus_ips"] = hll_count(sp.hll(db, "#sus"))
-        st = {r["k"]: r for r in top(db, sp, "status", q, 100)}
+
+        def _hll_totals():
+            T["uniq"] = hll_count(sp.hll(db, q.get("host") or "*"))
+            T["paths"] = hll_count(sp.hll(db, "#path"))
+            T["sus_ips"] = hll_count(sp.hll(db, "#sus"))
+        steps.run("hll_totals", _hll_totals, row_count=lambda _: 3)
+
+        st = steps.run("statuses", lambda: {r["k"]: r for r in top(db, sp, "status", q, 100)},
+                       row_count=len, detail="Summing status dimension across " + src_tier)
         T["e4_all"] = sum(r["c"] for k, r in st.items() if k.isdigit() and 400 <= int(k) < 500)
         T["e5_all"] = sum(r["c"] for k, r in st.items() if k.isdigit() and int(k) >= 500)
-        hist = sp.lat(db, q.get("host"))
+        hist = steps.run("latency", lambda: sp.lat(db, q.get("host")), row_count=len)
         T.update(p50=percentile(hist, .5), p95=percentile(hist, .95), p99=percentile(hist, .99))
 
         def withu(dim, rows, key="k"):
@@ -770,52 +833,86 @@ def stats(q, rng, span, b):
             for r in rows:
                 r["u"] = us.get(r[key])
             return rows
-        paths = top(db, sp, "path", q, 40, "c", " AND ok > 0",
-                    "sum(ok) c, sum(okb) b, sum(dur)/max(sum(ok),1) d, max(last) last, max(x) x, sum(saved) saved",
-                    group_host=True)
-        for p in paths:
-            p["u"], p["ctype"] = None, _x(p).get("ctype", "")
-        heavy = top(db, sp, "path", q, 15, "b", " AND ok > 0", "sum(ok) c, sum(okb) b, max(x) x", group_host=True)
-        for p in heavy:
-            p["u"], p["ctype"] = None, _x(p).get("ctype", "")
-        notfound = top(db, sp, "path", q, 30, "c", " AND nf > 0", "sum(nf) c, max(scan) scan, max(last) last")
-        for p in notfound:
-            p["u"] = None
-        agents = []
-        for r in top(db, sp, "agent", q, 30):
-            kind, _, agent = r["k"].partition("\x1f")
-            agents.append({"kind": kind, "k": agent, "c": r["c"], "b": r["b"], "_k": r["k"]})
-        us = u_of(db, sp, "agent", [a["_k"] for a in agents], q)
-        for a in agents:
-            a["u"] = us.get(a.pop("_k"))
+
+        def _paths():
+            rows = top(db, sp, "path", q, 40, "c", " AND ok > 0",
+                       "sum(ok) c, sum(okb) b, sum(dur)/max(sum(ok),1) d, max(last) last, max(x) x, sum(saved) saved",
+                       group_host=True)
+            for p in rows:
+                p["u"], p["ctype"] = None, _x(p).get("ctype", "")
+            return rows
+        paths = steps.run("paths", _paths, detail="Scanning dim='path' (top 40 hits) across " + src_tier)
+
+        def _heavy():
+            rows = top(db, sp, "path", q, 15, "b", " AND ok > 0", "sum(ok) c, sum(okb) b, max(x) x", group_host=True)
+            for p in rows:
+                p["u"], p["ctype"] = None, _x(p).get("ctype", "")
+            return rows
+        heavy = steps.run("heavy", _heavy, detail="Scanning dim='path' (top 15 bytes) across " + src_tier)
+
+        def _notfound():
+            rows = top(db, sp, "path", q, 30, "c", " AND nf > 0", "sum(nf) c, max(scan) scan, max(last) last")
+            for p in rows:
+                p["u"] = None
+            return rows
+        notfound = steps.run("notfound", _notfound, detail="Scanning 404 paths across " + src_tier)
+
+        def _agents():
+            out = []
+            for r in top(db, sp, "agent", q, 30):
+                kind, _, agent = r["k"].partition("\x1f")
+                out.append({"kind": kind, "k": agent, "c": r["c"], "b": r["b"], "_k": r["k"]})
+            us = u_of(db, sp, "agent", [a["_k"] for a in out], q)
+            for a in out:
+                a["u"] = us.get(a.pop("_k"))
+            return out
+        agents = steps.run("agents", _agents, detail="Aggregating agents + HLLs across " + src_tier)
+
         ipcols = ("sum(c) c, sum(b) b, sum(e4)+sum(e5)+sum(nf) err, sum(scan) scan, sum(sus) sus, max(x) x, "
                   "min(last) first, max(last) last")
-        ips = top(db, sp, "ip", q, 30, "c", " AND k != '(other)'", ipcols)
-        scanners = top(db, sp, "ip", q, 30, "scan", " AND (scan > 0 OR sus > 0) AND k != '(other)'", ipcols)
-        for r in ips + scanners:
-            x = _x(r)
-            r.update(country=x.get("cc", ""), kind=x.get("kind", ""), agent=x.get("agent", ""),
-                     why=x.get("why") or None, sample=x.get("sample"))
-        hinner, hargs = sp.union("*", "host", hw, ha)
-        hostrows = rows_of(db.execute("SELECT host k, sum(c) c, sum(b) b, sum(dur)/max(sum(ok),1) avg, max(dmax) max "
-                                      "FROM (%s) GROUP BY host ORDER BY c DESC" % hinner, hargs))
-        slowest = [s for s in top(db, sp, "path", q, 15, "avg", " AND ok > 1",
+        def _ip_rows(rows):
+            for r in rows:
+                x = _x(r)
+                r.update(country=x.get("cc", ""), kind=x.get("kind", ""), agent=x.get("agent", ""),
+                         why=x.get("why") or None, sample=x.get("sample"))
+            return rows
+        ips = steps.run("ips", lambda: _ip_rows(top(db, sp, "ip", q, 30, "c", " AND k != '(other)'", ipcols)),
+                        detail="Scanning dim='ip' (top 30 clients) across " + src_tier)
+        scanners = steps.run("scanners", lambda: _ip_rows(top(db, sp, "ip", q, 30, "scan", " AND (scan > 0 OR sus > 0) AND k != '(other)'", ipcols)),
+                             detail="Scanning dim='ip' (scanners & suspects) across " + src_tier)
+
+        def _hosts():
+            hinner, hargs = sp.union("*", "host", hw, ha)
+            hrows = rows_of(db.execute("SELECT host k, sum(c) c, sum(b) b, sum(dur)/max(sum(ok),1) avg, max(dmax) max "
+                                       "FROM (%s) GROUP BY host ORDER BY c DESC" % hinner, hargs))
+            return hrows, [dict(k=r["k"], c=r["c"], b=r["b"], u=hll_count(sp.hll(db, r["k"]))) for r in hrows[:10]]
+        hostrows, hosts_top = steps.run("hosts", _hosts, row_count=lambda r: len(r[0]))
+
+        slowest = steps.run("slowest", lambda: [s for s in top(db, sp, "path", q, 15, "avg", " AND ok > 1",
                                   "sum(ok) c, sum(dur)/max(sum(ok),1) avg, max(dmax) max, sum(okb) b", group_host=True)
-                   if s["c"] >= 2]
+                   if s["c"] >= 2], detail="Scanning slowest paths across " + src_tier)
+        ser = steps.run("series", lambda: series(db, since, span, b, q),
+                        detail="Bucketing %s (%d s steps) from %s" % (rng, b, tiers["series_table"]))
+        countries = steps.run("countries", lambda: withu("country", top(db, sp, "country", q, 40)))
+        referrers = steps.run("referrers", lambda: withu("ref", top(db, sp, "ref", q, 20, "c", " AND k != '(other)'")))
+        kinds = steps.run("kinds", lambda: withu("kind", top(db, sp, "kind", q, 6)))
+        os_rows = steps.run("os", lambda: withu("os", top(db, sp, "os", q, 10, "c", " AND k != '-'")))
+        ctypes = steps.run("ctypes", lambda: withu("ctype", top(db, sp, "ctype", q, 12, "b", " AND k != ''", "sum(ok) c, sum(okb) b")))
+        colos = steps.run("colos", lambda: withu("colo", top(db, sp, "colo", q, 20)))
+        def _methods_enc():
+            m = withu("method", top(db, sp, "method", q, 8))
+            e = [dict(r, u=None) for r in top(db, sp, "enc", q, 6, "b", "", "sum(ok) c, sum(okb) b")]
+            return m, e
+        methods, encodings = steps.run("methods_enc", _methods_enc, row_count=lambda r: len(r[0]) + len(r[1]))
+
         res = {
-            "range": rng, "engine": "rollup", "totals": T, "series": series(db, since, span, b, q),
+            "range": rng, "engine": "rollup", "totals": T, "series": ser,
             "paths": paths, "heavy": heavy, "notfound": notfound,
-            "countries": withu("country", top(db, sp, "country", q, 40)),
-            "referrers": withu("ref", top(db, sp, "ref", q, 20, "c", " AND k != '(other)'")),
-            "agents": agents, "kinds": withu("kind", top(db, sp, "kind", q, 6)),
-            "os": withu("os", top(db, sp, "os", q, 10, "c", " AND k != '-'")),
-            "ctypes": withu("ctype", top(db, sp, "ctype", q, 12, "b", " AND k != ''", "sum(ok) c, sum(okb) b")),
+            "countries": countries, "referrers": referrers,
+            "agents": agents, "kinds": kinds, "os": os_rows, "ctypes": ctypes,
             "statuses": [dict(r, k=int(r["k"]) if str(r["k"]).isdigit() else r["k"]) for r in
                          withu("status", top(db, sp, "status", q, 20))],
-            "hosts": [dict(k=r["k"], c=r["c"], b=r["b"], u=hll_count(sp.hll(db, r["k"]))) for r in hostrows[:10]],
-            "colos": withu("colo", top(db, sp, "colo", q, 20)),
-            "methods": withu("method", top(db, sp, "method", q, 8)),
-            "encodings": [dict(r, u=None) for r in top(db, sp, "enc", q, 6, "b", "", "sum(ok) c, sum(okb) b")],
+            "hosts": hosts_top, "colos": colos, "methods": methods, "encodings": encodings,
             "ips": ips, "scanners": scanners, "latency_hist": ui_hist(hist),
             "latency_hosts": [{"k": r["k"], "c": r["c"], "avg": r["avg"], "max": r["max"]} for r in hostrows],
             "slowest": slowest,
@@ -829,76 +926,122 @@ SIZE_LABELS = ["0", "<1 KB", "1–10 KB", "10–100 KB", "0.1–1 MB", "1–10 M
 
 
 @cached
-def insights(q, rng, span):
+def insights(q, rng, span, progress=None):
     since = time.time() - span
     db = connect()
     try:
         sp = Span(db, since)
+        tiers = _tier_info(sp)
+        if progress:
+            progress(tiers=tiers)
+        steps = core.ProgressSteps(progress, _ROLLUP_INSIGHTS_STEPS)
         hw, ha = _hw(q)
-        heat = collections.defaultdict(lambda: [0, 0])
-        byday = collections.defaultdict(lambda: [0, 0, 0])
-        hours = []
-        # the heat map needs hours: agg_h covers raw_retention_days (beyond that the busiest days stand in)
-        for t, c, b, e4, e5 in db.execute("SELECT t, sum(c), sum(b), sum(e4), sum(e5) FROM agg_h WHERE dim='host' AND "
-                                          "t >= ?%s GROUP BY t" % hw, [hour(since)] + ha):
-            lt = time.localtime(t)
-            k = ((lt.tm_wday + 1) % 7, lt.tm_hour)  # strftime('%w'): Sunday = 0
-            heat[k][0] += c; heat[k][1] += b
-            hours.append((t, c, b))
-        inner, args = sp.union("t, c, b, e4, e5", "host", hw, ha)
-        for t, c, b, e4, e5 in db.execute(inner, args):
-            dk = time.strftime("%Y-%m-%d", time.localtime(t))
-            byday[dk][0] += c; byday[dk][1] += b; byday[dk][2] += e4 + e5
-        uregs = {}
-        host = q.get("host") or "*"
-        for t, h in db.execute("SELECT t, hll FROM agg_u WHERE t >= ? AND host IN (?, ?)", [hour(since), host, "d:" + host]):
-            dk = time.strftime("%Y-%m-%d", time.localtime(t))
-            uregs[dk] = hll_merge(uregs.get(dk), h)
-        busiest = sorted(hours, key=lambda x: -x[1])[:8]
-        hu = {t: hll_count(h) for t, h in db.execute("SELECT t, hll FROM agg_u WHERE host=? AND t IN (%s)" % (
-            ",".join(str(int(x[0])) for x in busiest) or "0"), [host])}
-        clients = top(db, sp, "ip", q, 15, "b", " AND k != '(other)'", "sum(c) c, sum(b) b, max(x) x")
-        for r in clients:
-            x = _x(r)
-            r.update(country=x.get("cc", ""), agent=x.get("agent", ""), kind=x.get("kind", ""))
-        ret = db.execute("SELECT coalesce(sum(first < ?),0), count(*) FROM visitor WHERE last >= ?", [since, since]).fetchone()
-        classes = collections.defaultdict(lambda: [0, 0])
-        for r in top(db, sp, "status", q, 200):
-            if str(r["k"]).isdigit():
-                v = classes[int(r["k"]) // 100]
-                v[0] += r["c"]; v[1] += r["b"]
+
+        def _heat():
+            heat = collections.defaultdict(lambda: [0, 0])
+            hours = []
+            # the heat map needs hours: agg_h covers raw_retention_days (beyond that the busiest days stand in)
+            for t, c, b, e4, e5 in db.execute("SELECT t, sum(c), sum(b), sum(e4), sum(e5) FROM agg_h WHERE dim='host' AND "
+                                              "t >= ?%s GROUP BY t" % hw, [hour(since)] + ha):
+                lt = time.localtime(t)
+                k = ((lt.tm_wday + 1) % 7, lt.tm_hour)  # strftime('%w'): Sunday = 0
+                heat[k][0] += c; heat[k][1] += b
+                hours.append((t, c, b))
+            return heat, hours
+        heat, hours = steps.run("heat", _heat, row_count=lambda r: len(r[0]))
+
+        def _daily():
+            byday = collections.defaultdict(lambda: [0, 0, 0])
+            inner, args = sp.union("t, c, b, e4, e5", "host", hw, ha)
+            for t, c, b, e4, e5 in db.execute(inner, args):
+                dk = time.strftime("%Y-%m-%d", time.localtime(t))
+                byday[dk][0] += c; byday[dk][1] += b; byday[dk][2] += e4 + e5
+            uregs = {}
+            host = q.get("host") or "*"
+            for t, h in db.execute("SELECT t, hll FROM agg_u WHERE t >= ? AND host IN (?, ?)", [hour(since), host, "d:" + host]):
+                dk = time.strftime("%Y-%m-%d", time.localtime(t))
+                uregs[dk] = hll_merge(uregs.get(dk), h)
+            return byday, uregs
+        byday, uregs = steps.run("daily", _daily, row_count=lambda r: len(r[0]))
+
+        def _busiest():
+            bus = sorted(hours, key=lambda x: -x[1])[:8]
+            host = q.get("host") or "*"
+            hu = {t: hll_count(h) for t, h in db.execute("SELECT t, hll FROM agg_u WHERE host=? AND t IN (%s)" % (
+                ",".join(str(int(x[0])) for x in bus) or "0"), [host])}
+            return bus, hu
+        busiest, hu = steps.run("busiest", _busiest, row_count=lambda r: len(r[0]))
+
+        def _clients():
+            cl = top(db, sp, "ip", q, 15, "b", " AND k != '(other)'", "sum(c) c, sum(b) b, max(x) x")
+            for r in cl:
+                x = _x(r)
+                r.update(country=x.get("cc", ""), agent=x.get("agent", ""), kind=x.get("kind", ""))
+            return cl
+        clients = steps.run("clients", _clients)
+
+        ret = steps.run("returning", lambda: db.execute("SELECT coalesce(sum(first < ?),0), count(*) FROM visitor WHERE last >= ?",
+                                                        [since, since]).fetchone(), row_count=lambda r: r[1] or 0)
+
+        def _classes():
+            cl = collections.defaultdict(lambda: [0, 0])
+            for r in top(db, sp, "status", q, 200):
+                if str(r["k"]).isdigit():
+                    v = cl[int(r["k"]) // 100]
+                    v[0] += r["c"]; v[1] += r["b"]
+            return [{"k": k, "c": v[0], "b": v[1]} for k, v in cl.items()]
+        classes = steps.run("classes", _classes)
+
+        def _sizes_exts_cats():
+            sz = [{"k": int(r["k"]), "c": r["c"], "b": r["b"]} for r in top(db, sp, "size", q, 20)]
+            ex = top(db, sp, "ext", q, 25, "c", " AND ok > 0", "sum(ok) c, sum(okb) b")
+            ca = top(db, sp, "cat", q, 20, "b", " AND ok > 0", "sum(ok) c, sum(okb) b")
+            return sz, ex, ca
+        sizes, exts, cats = steps.run("sizes_exts_cats", _sizes_exts_cats, row_count=lambda r: len(r[0]) + len(r[1]) + len(r[2]))
+
+        protos, inv = steps.run("protos", lambda: (top(db, sp, "proto", q, 10), get_meta(db, "inventory")),
+                                row_count=lambda r: len(r[0]))
         return {
             "range": rng, "engine": "rollup",
             "heat": [{"d": d, "h": h, "c": v[0], "b": v[1], "u": None} for (d, h), v in heat.items()],
-            "sizes": [{"k": int(r["k"]), "c": r["c"], "b": r["b"]} for r in top(db, sp, "size", q, 20)],
+            "sizes": sizes,
             "size_labels": SIZE_LABELS,
-            "classes": [{"k": k, "c": v[0], "b": v[1]} for k, v in classes.items()],
-            "exts": top(db, sp, "ext", q, 25, "c", " AND ok > 0", "sum(ok) c, sum(okb) b"),
-            "cats": top(db, sp, "cat", q, 20, "b", " AND ok > 0", "sum(ok) c, sum(okb) b"),
+            "classes": classes,
+            "exts": exts,
+            "cats": cats,
             "returning": ret[0], "visitors": ret[1],
             "daily": [{"k": k, "c": v[0], "b": v[1], "u": hll_count(uregs.get(k)), "e": v[2]} for k, v in sorted(byday.items())],
             "busiest": [{"t": t, "c": c, "b": b, "u": hu.get(t, 0)} for t, c, b in busiest],
-            "clients": clients, "protos": top(db, sp, "proto", q, 10),
-            "inventory": get_meta(db, "inventory"),
+            "clients": clients, "protos": protos,
+            "inventory": inv,
         }
     finally:
         db.close()
 
 
-def history():
+def history(progress=None):
     """core.q_history from the rollups."""
+    steps = core.ProgressSteps(progress, [
+        ("agg_hours", "Reading 24 hourly rollup buckets", "Aggregating agg_h host counters across the last 24 hours", "agg_h"),
+        ("agg_uniq", "Merging hourly visitor sketches", "Computing unique IPs per hour from agg_u", "agg_u"),
+        ("metrics", "Averaging minute system vitals", "Reading hourly means from metric table", "metric"),
+    ])
     end = int(time.time() // 3600 * 3600) + 3600
     start = end - 24 * 3600
     db = connect()
     try:
-        req = {r["t"]: r for r in rows_of(db.execute(
+        req = steps.run("agg_hours", lambda: {r["t"]: r for r in rows_of(db.execute(
             "SELECT t, sum(c) reqs, sum(b) bytes, sum(e4)+sum(e5) err, sum(dur)/max(sum(ok),1) dur, sum(bots) bots, "
-            "sum(saved) saved FROM agg_h WHERE dim='host' AND t >= ? GROUP BY t", [start]))}
-        uq = {t: hll_count(h) for t, h in db.execute("SELECT t, hll FROM agg_u WHERE host='*' AND t >= ?", [start])}
-        met = collections.defaultdict(dict)
-        for k, t, v in db.execute("SELECT key, CAST(ts/3600 AS INTEGER)*3600 t, avg(val) FROM metric WHERE ts >= ? "
-                                  "GROUP BY key, t", [start]):
-            met[k][t] = v
+            "sum(saved) saved FROM agg_h WHERE dim='host' AND t >= ? GROUP BY t", [start]))}, row_count=len)
+        uq = steps.run("agg_uniq", lambda: {t: hll_count(h) for t, h in db.execute(
+            "SELECT t, hll FROM agg_u WHERE host='*' AND t >= ?", [start])}, row_count=len)
+        def _metrics():
+            met = collections.defaultdict(dict)
+            for k, t, v in db.execute("SELECT key, CAST(ts/3600 AS INTEGER)*3600 t, avg(val) FROM metric WHERE ts >= ? "
+                                      "GROUP BY key, t", [start]):
+                met[k][t] = v
+            return met
+        met = steps.run("metrics", _metrics, row_count=lambda m: sum(len(v) for v in m.values()))
         hours = list(range(start, end, 3600))
         col = lambda k: [(req.get(h) or {}).get(k) or 0 for h in hours]
         mcol = lambda k: [met[k].get(h) for h in hours]

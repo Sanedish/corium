@@ -4,14 +4,15 @@
     pythonw telemetry.py --home <instance home>     (config: <home>/telemetry/telemetry.json, see instance.py)
 
 What this process can do, by construction:
-  * read its own four static files once at start-up (kept in memory; no file access afterwards)
-  * make GET requests to exactly two fixed URLs on the loopback feed (feed_url/feed/{stats,live})
+  * read its own static files once at start-up (kept in memory; no file access afterwards)
+  * make GET requests to fixed routes on the loopback feed (feed_url/feed/{stats,live,appearance})
   * answer GET/HEAD for a fixed set of routes
 What it cannot do: it has no database handle, no storage path, no Caddy/cloudflared access, no upload or
 download route, and it never forwards a client-controlled URL, header or path to the feed.
 Everything received from the feed is re-validated against SCHEMA below; unknown keys are dropped and any
 string that looks like an IP address, a filesystem path or a URL is replaced before it is served.
 """
+import html
 import ipaddress
 import json
 import os
@@ -26,6 +27,7 @@ from http.server import BaseHTTPRequestHandler
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.dirname(HERE))
 import instance  # noqa: E402  (the instance home: --home / STRATA_HOME)
+import watermark  # noqa: E402
 with open(instance.home("telemetry", "telemetry.json"), encoding="utf-8-sig") as _f:
     CONF = json.load(_f)
 SITE_NAME = re.sub(r"[^A-Za-z0-9.\- ]", "", str(CONF.get("site_name") or "Corium"))[:60]
@@ -41,9 +43,14 @@ RANGES = ("24h", "7d", "30d")
 # the build (site/build.py) are listed in static/manifest.json. That is still a fixed list, read once at start-up:
 # names must match ASSET_NAME (no "..", no absolute paths, at most one "fonts/" folder), and nothing else in static/
 # is ever reachable.
-STATIC_FILES = {"/": ("index.html", "text/html; charset=utf-8"), "/favicon.ico": ("favicon.ico", "image/x-icon")}
-ASSET_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".woff2": "font/woff2"}
-ASSET_NAME = re.compile(r"^(?:fonts/)?[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*\.(?:js|css|woff2)$")
+STATIC_FILES = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/favicon.ico": ("favicon.ico", "image/x-icon"),
+    "/erik.webp": ("erik.webp", "image/webp"),
+}
+ASSET_TYPES = {".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8",
+               ".woff2": "font/woff2", ".svg": "image/svg+xml"}
+ASSET_NAME = re.compile(r"^(?:fonts/)?[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*\.(?:js|css|woff2|svg)$")
 IMMUTABLE = set()  # hashed names never change content, so they can be cached for a year
 with open(os.path.join(HERE, "static", "manifest.json"), encoding="utf-8") as _f:
     for _name in json.load(_f)["assets"]:
@@ -55,7 +62,7 @@ STATIC = {}
 for route, (name, ctype) in STATIC_FILES.items():
     with open(os.path.join(HERE, "static", name), "rb") as _f:
         _body = _f.read()
-    if name == "index.html":  # the page is shared by every instance; only the site's name differs
+    if name == "index.html":
         _body = _body.replace(b"{{SITE}}", SITE_NAME.encode())
     STATIC[route] = (_body, ctype)
 STATIC["/robots.txt"] = (b"User-agent: *\nAllow: /\n", "text/plain; charset=utf-8")
@@ -158,13 +165,33 @@ class Cache:
 
 
 CACHE = Cache()
+APPEARANCE_CACHE = Cache()
+
+
+def pull_json(endpoint, timeout=15):
+    req = urllib.request.Request(FEED_BASE + endpoint, headers={"Authorization": "Bearer " + TOKEN})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read(4 * 1024 * 1024))
 
 
 def pull(endpoint, schema):
-    req = urllib.request.Request(FEED_BASE + endpoint, headers={"Authorization": "Bearer " + TOKEN})
-    with urllib.request.urlopen(req, timeout=15) as r:
-        raw = json.loads(r.read(4 * 1024 * 1024))
-    return json.dumps(validate(raw, schema), separators=(",", ":")).encode()
+    return json.dumps(validate(pull_json(endpoint), schema), separators=(",", ":")).encode()
+
+
+def page():
+    def appearance():
+        try:
+            return instance.stats_appearance(pull_json("/feed/appearance", timeout=2))
+        except (OSError, ValueError):
+            return instance.stats_appearance(None)
+
+    settings = APPEARANCE_CACHE.get("appearance", 15, appearance)
+    encoded = html.escape(json.dumps(settings, separators=(",", ":")), quote=True)
+    html_bytes = STATIC["/"][0].replace(b"{{STATS_APPEARANCE}}", encoded.encode())
+    if settings.get("watermark", True):
+        wm = watermark.html_snippet(inline_img=False, include_css=False, img_src="/erik.webp").encode("utf-8")
+        html_bytes = html_bytes.replace(b"</body>", wm + b"\n</body>", 1)
+    return html_bytes
 
 
 def stats(rng):
@@ -226,6 +253,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, b"", "text/plain", "no-store")
         u = urllib.parse.urlsplit(self.path)
         try:
+            if u.path == "/":
+                return self.send(200, page(), STATIC["/"][1], "public, max-age=15")
             if u.path in STATIC:
                 body, ctype = STATIC[u.path]
                 return self.send(200, body, ctype,

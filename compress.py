@@ -573,34 +573,60 @@ def like(sub):
     return p.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 
-def q_compression(q, worker):
+_COMP_STEPS = [
+    ("store", "Reading compressed variant store", "Summing file counts, original bytes and compressed sizes in cfile", "cfile"),
+    ("originals", "Computing net storage savings", "Comparing best variant per file and counting skipped files in cfile", "cfile"),
+    ("files", "Ranking top compressed files", "Finding files with the largest byte reduction (top 60)", "cfile"),
+    ("served", "Measuring served encodings", "Comparing identity vs Brotli / zstd / gzip responses in req", "req"),
+    ("by_type", "Grouping savings by content type", "Aggregating compressed responses and bytes saved per MIME type & path", "req"),
+    ("series", "Bucketing savings time series & run log", "Reading compression savings over time and recent crun scan history", "req + crun"),
+]
+
+
+def q_compression(q, worker, progress=None):
     where, args, rng, span = core.where_clause(q)
+    if progress:
+        progress(engine="raw", engine_reason="Scanning precompressed variant store (cfile) and served req log",
+                 span_s=span, bucket_s=core.BUCKETS.get(rng, 900))
+    steps = core.ProgressSteps(progress, _COMP_STEPS)
     db = connect()
     try:
         x = lambda sql, a=(): rows_of(db.execute(sql, list(a)))
-        store = x("SELECT variant k, count(*) files, sum(orig) orig, sum(size) size, sum(secs) secs FROM cfile "
-                  "WHERE size IS NOT NULL GROUP BY variant")
-        originals = x("SELECT count(*) files, coalesce(sum(o),0) orig, coalesce(sum(best),0) best FROM "
-                      "(SELECT path, max(orig) o, min(size) best FROM cfile WHERE size IS NOT NULL GROUP BY path)")[0]
-        skipped = db.execute("SELECT count(DISTINCT path) FROM cfile WHERE size IS NULL").fetchone()[0]
-        files = x("""SELECT path, max(orig) orig, min(size) best,
-                     max(CASE WHEN variant='br' THEN size END) br, max(CASE WHEN variant='zstd' THEN size END) zstd,
-                     max(CASE WHEN variant='gzip' THEN size END) gzip, max(created) created FROM cfile
-                     WHERE size IS NOT NULL GROUP BY path ORDER BY max(orig) - min(size) DESC LIMIT 60""")
-        for f in files:
-            f["k"] = url_for(f.pop("path")) or "(in trash / versions)"
-        served = x("""SELECT CASE WHEN enc IS NULL OR enc='' THEN 'identity' ELSE enc END k, count(*) c,
+        store = steps.run("store", lambda: x("SELECT variant k, count(*) files, sum(orig) orig, sum(size) size, sum(secs) secs FROM cfile "
+                  "WHERE size IS NOT NULL GROUP BY variant"))
+        def _originals():
+            orig = x("SELECT count(*) files, coalesce(sum(o),0) orig, coalesce(sum(best),0) best FROM "
+                     "(SELECT path, max(orig) o, min(size) best FROM cfile WHERE size IS NOT NULL GROUP BY path)")[0]
+            sk = db.execute("SELECT count(DISTINCT path) FROM cfile WHERE size IS NULL").fetchone()[0]
+            return orig, sk
+        originals, skipped = steps.run("originals", _originals, row_count=lambda r: r[0].get("files") or 0)
+        def _files():
+            rows = x("""SELECT path, max(orig) orig, min(size) best,
+                         max(CASE WHEN variant='br' THEN size END) br, max(CASE WHEN variant='zstd' THEN size END) zstd,
+                         max(CASE WHEN variant='gzip' THEN size END) gzip, max(created) created FROM cfile
+                         WHERE size IS NOT NULL GROUP BY path ORDER BY max(orig) - min(size) DESC LIMIT 60""")
+            for f in rows:
+                f["k"] = url_for(f.pop("path")) or "(in trash / versions)"
+            return rows
+        files = steps.run("files", _files)
+        served = steps.run("served", lambda: x("""SELECT CASE WHEN enc IS NULL OR enc='' THEN 'identity' ELSE enc END k, count(*) c,
                       sum(bytes) b, sum(saved) saved FROM req WHERE %s AND status<400 GROUP BY k ORDER BY c DESC"""
-                   % where, args)
-        by_type = x("""SELECT ctype k, count(*) c, sum(enc != '' AND enc IS NOT NULL) enc, sum(bytes) b,
-                       sum(saved) saved FROM req WHERE %s AND status<400 AND ctype != '' GROUP BY k
-                       ORDER BY c DESC LIMIT 14""" % where, args)
-        savers = x("""SELECT path k, count(*) c, sum(saved) saved, sum(bytes) b FROM req WHERE %s AND saved > 0
+                   % where, args))
+        def _by_type_savers():
+            bt = x("""SELECT ctype k, count(*) c, sum(enc != '' AND enc IS NOT NULL) enc, sum(bytes) b,
+                      sum(saved) saved FROM req WHERE %s AND status<400 AND ctype != '' GROUP BY k
+                      ORDER BY c DESC LIMIT 14""" % where, args)
+            sv = x("""SELECT path k, count(*) c, sum(saved) saved, sum(bytes) b FROM req WHERE %s AND saved > 0
                       GROUP BY path ORDER BY saved DESC LIMIT 20""" % where, args)
-        series = core.filled_series(db, where, args, span, core.BUCKETS.get(rng, 900),
+            return bt, sv
+        by_type, savers = steps.run("by_type", _by_type_savers, row_count=lambda r: len(r[0]) + len(r[1]))
+        def _series_runs():
+            sr = core.filled_series(db, where, args, span, core.BUCKETS.get(rng, 900),
                                     [("saved", "sum(saved)"), ("bytes", "sum(bytes)"),
                                      ("encoded", "sum(enc != '' AND enc IS NOT NULL)"), ("reqs", "count(*)")])
-        runs = x("SELECT * FROM crun ORDER BY ts DESC LIMIT 60")
+            rn = x("SELECT * FROM crun ORDER BY ts DESC LIMIT 60")
+            return sr, rn
+        series, runs = steps.run("series", _series_runs, row_count=lambda r: len(r[0].get("reqs", [])) + len(r[1]))
         return {"range": rng, "store": store, "originals": originals, "skipped": skipped, "files": files,
                 "served": served, "by_type": by_type, "savers": savers, "series": series, "runs": runs,
                 "status": worker.status() if worker else {}, "inventory": get_meta(db, "inventory"),

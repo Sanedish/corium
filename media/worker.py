@@ -52,6 +52,7 @@ import sandbox
 import scan
 import store
 import video
+import video_stream
 
 try:
     import msvcrt
@@ -420,15 +421,19 @@ class Worker:
             self.monitor.stop()
 
     # ------------------------------------------------------------ lanes
-    def pause_reason(self):
-        """cpu | mem | breaker | None - checked before every claim (7.2)."""
+    def pause_reason(self, lane=None):
+        """cpu | mem | breaker | None - checked before every claim (7.2). GPU lanes keep encoding past normal
+        CPU image saturation because hardware video offload uses minimal host CPU."""
         wc = self.conf.get("worker") or {}
         try:
             snap = self.monitor.snapshot() or {}
         except Exception:
             snap = {}
         cpu, mem = snap.get("cpu_ewma"), snap.get("mem_avail_mb")
-        if cpu is not None and cpu >= float(wc.get("cpu_max", 65)):
+        cpu_lim = float(wc.get("cpu_max", 65))
+        if lane is not None and lane.res == "gpu":
+            cpu_lim = min(95.0, cpu_lim + 25.0)
+        if cpu is not None and cpu >= cpu_lim:
             return "cpu"
         if mem is not None and mem < float(wc.get("mem_min_mb", 1024)):
             return "mem"
@@ -457,14 +462,13 @@ class Worker:
         return mem is None or mem >= float(wc.get("mem_min_mb", 1024)) + PARALLEL_MEM_MB
 
     def gpu_targets(self, conf=None):
-        """GPUs background video runs on right now, best first ([] = video runs on the CPU, in the encode lane):
-        video.format mp4, a hardware encoder (auto or a backend) and usable devices that are not benched."""
+        """GPUs background video runs on right now, best first ([] = video runs on the CPU, in the encode lane)."""
         conf = conf or self.conf
         vc = video.video_conf(conf)
-        if not vc["enabled"] or vc["format"] != "mp4" or vc["encoder"] == "cpu":
+        if not vc["enabled"] or vc["encoder"] == "cpu":
             return []
         try:
-            avail = video.available(conf, "mp4")
+            avail = video.available(conf, video.effective_format(conf))
         except Exception:
             return []
         if not avail.get("ok") or avail.get("codec") not in video.HW_CODECS:
@@ -511,7 +515,7 @@ class Worker:
     def lane_step(self, lane):
         """One iteration: pause check, encode resource, claim, run. Returns "paused", "busy" (no free CPU / GPU slot,
         or no headroom for one more parallel encode), "idle" or "ran"."""
-        reason = self.pause_reason()
+        reason = self.pause_reason(lane)
         if reason:
             if lane.paused != reason:
                 lane.paused, lane.paused_since = reason, time.monotonic()
@@ -667,7 +671,7 @@ class Worker:
             return 0
         n = 0
         for name in names:
-            if name.isdigit() or name.startswith("strata-scan-"):
+            if name.isdigit() or name.startswith(("strata-scan-", "strata-video-")):
                 if self._drop_sandbox(os.path.join(root, name)):
                     n += 1
         return n
@@ -779,9 +783,14 @@ class Worker:
             width = int(p["width"]) if p.get("width") else None
         except (TypeError, ValueError):
             width = None
+        policy, stamp, mtok = config.resolve_metadata(
+            conf, j["mount"], j["path"], p.get("host") or "", config.url_path_for(_m, j["path"])
+        )
         try:
-            spec = p.get("spec") or (_tf_spec(imaging.validate_explicit(tf, conf)) if tf
-                                     else imaging.auto_spec(want, width, conf))
+            spec = p.get("spec") or (
+                (_tf_spec(imaging.validate_explicit(tf, conf)) if tf else imaging.auto_spec(want, width, conf))
+                + ((":m=" + mtok) if mtok else "")
+            )
         except ValueError as e:
             self._fail(run, "bad transform params: %s" % e, "bad_params", final=True)
             return
@@ -799,11 +808,13 @@ class Worker:
             self._fail(run, "variant is being encoded by another process", "busy", retry_in=30)
             return
         try:
-            self._image(run, j, full, st, conf, p, want, tf, family, upgrade, width, spec, key, row)
+            self._image(run, j, full, st, conf, p, want, tf, family, upgrade, width, spec, key, row,
+                        meta_policy=policy, stamp=stamp)
         finally:
             lk.release()
 
-    def _image(self, run, j, full, st, conf, p, want, tf, family, upgrade, width, spec, key, row):
+    def _image(self, run, j, full, st, conf, p, want, tf, family, upgrade, width, spec, key, row,
+               meta_policy=None, stamp=None):
         try:
             mem = (self.monitor.snapshot() or {}).get("mem_avail_mb")
         except Exception:
@@ -813,7 +824,7 @@ class Worker:
         try:
             with breaker.below_normal_thread():
                 if tf:
-                    data, fmt = imaging.encode_explicit(full, tf, conf)
+                    data, fmt = imaging.encode_explicit(full, tf, conf, meta_policy=meta_policy, stamp=stamp)
                     good = True                           # explicit ?fm= is honoured exactly
                 elif family:                              # ?w= in the source's own format family
                     info = imaging.probe(full, conf)
@@ -821,7 +832,7 @@ class Worker:
                         self._not_beneficial(key, j, st, spec, "img", reason="animated")
                         self._finish(run, {"variant": "orig", "reason": "animated"})
                         return
-                    data, fmt = imaging.encode_family(full, info, width, conf)
+                    data, fmt = imaging.encode_family(full, info, width, conf, meta_policy=meta_policy, stamp=stamp)
                     out_w = imaging.target_size(info["w"], info["h"], width)[0]
                     good = True
                 else:
@@ -836,24 +847,37 @@ class Worker:
                         return
                     out_w = (plan.opts.get("resize") or [None])[0]
                     data, fmt = imaging.encode_auto(full, info, plan, conf, sync=False, model=self.model,
-                                                    mem_avail_mb=mem)
+                                                    mem_avail_mb=mem, meta_policy=meta_policy, stamp=stamp)
                     # a resized variant is used regardless (dimension correctness wins); full size must pay off
                     good = bool(out_w) or imaging.beneficial(st.st_size, len(data), conf)
                     self._save_model()
         except imaging.TooLarge as e:
-            used = imaging.mp_limit(conf, sync=bool(tf), mem_avail_mb=mem)
-            best = imaging.mp_limit(conf, sync=bool(tf), mem_avail_mb=None)
-            if used < best and e.mp <= best:
-                # within the configured limit, only too large for the RAM free right now: try again later
+            fmt_e = e.fmt or "avif"
+            best = imaging.mp_limit(conf, sync=bool(tf), mem_avail_mb=None, fmt=fmt_e)
+            ram = imaging.total_ram_mb()
+            fits = imaging.mp_limit(conf, sync=bool(tf), mem_avail_mb=ram, fmt=fmt_e) if ram else best
+            need = imaging.mp_need_mb(e.mp, fmt_e) if e.fmt and e.mp != float("inf") else None
+            if e.fmt and e.limit < best and e.mp <= fits:
+                # fits this machine, just not the memory free right now: try again later, and say so
+                why = ("%.1f MP as %s needs about %.1f GB free memory, %.1f GB free now - retried later"
+                       % (e.mp, fmt_e.upper(), need / 1024, (mem or 0) / 1024))
                 self.events.emit_every(PAUSED_EVERY, "image.skipped", "info", j["mount"], j["path"], key="low_memory",
-                                       reason="low_memory", mp=e.mp, mem_avail_mb=mem)
-                self._fail(run, str(e), "low_memory")
+                                       reason="low_memory", mp=e.mp, fmt=fmt_e, need_mb=round(need),
+                                       mem_avail_mb=mem)
+                self._fail(run, why, "low_memory", retry_in=600)
                 return
+            if not e.fmt or e.mp == float("inf"):   # frame / animation limits, decompression-bomb guard
+                why = str(e)
+            elif e.mp > best:
+                why = "%.1f MP is above the configured %.0f MP limit" % (e.mp, best)
+            else:   # within the configured limit, but more than this machine's memory could ever hold
+                why = ("%.1f MP as %s needs about %.1f GB of memory; this machine has %.1f GB in total"
+                       % (e.mp, fmt_e.upper(), need / 1024, (ram or 0) / 1024))
             if not upgrade:
                 self._not_beneficial(key, j, st, spec, "img", reason="too_large")
-            self.events.emit("image.skipped", "info", j["mount"], j["path"], reason="too_large", mp=e.mp,
-                             limit=e.limit)
-            self._finish(run, {"variant": "orig", "reason": "too_large"})
+            self.events.emit("image.skipped", "warning", j["mount"], j["path"], reason="too_large", mp=e.mp,
+                             limit=round(min(best, fits), 1), detail=why)
+            self._finish(run, {"variant": "orig", "reason": "too_large", "detail": why})
             return
         except (imaging.DecodeError, imaging.EncodeError) as e:
             self._bg_count(failures=1)
@@ -920,7 +944,7 @@ class Worker:
         codec = avail.get("codec")
         if codec not in video.HW_CODECS:
             return [("cpu", 1, None)]
-        backend = next(b for b, c in gpu.ENCODER.items() if c == codec)
+        backend = gpu.backend_for_codec(codec) or "nvenc"
         devs = [d for d in avail.get("devices") or () if d.get("backend") == backend] or [
             {"id": backend + ":0", "backend": backend, "index": None}]
         return [(d["id"], self.capacity(d, vc), d) for d in devs]
@@ -959,12 +983,17 @@ class Worker:
         _m, full, st = src
         conf = self.conf
         vc = video.video_conf(conf)
-        if not vc["enabled"]:
+        jp = _job_params(j.get("params"))
+        if "rendition" in jp:
+            return self.do_video_part(run, _m, full, st, jp)
+        if video_stream.options(conf)["strategy"] not in ("complete", "background"):
             self._finish(run, {"skipped": "disabled"})
             return
-        jp = _job_params(j.get("params"))
-        fmt = jp.get("want") if jp.get("want") in video.FORMATS else vc["format"]
-        spec = jp.get("spec") or video.spec(fmt, conf)
+        fmt = jp.get("want") if jp.get("want") in video.FORMATS else video.effective_format(conf)
+        policy, stamp, mtok = config.resolve_metadata(
+            conf, j["mount"], j["path"], jp.get("host") or "", config.url_path_for(_m, j["path"])
+        )
+        spec = jp.get("spec") or (video.spec(fmt, conf) + ((":m=" + mtok) if mtok else ""))
         key = self.cache.key(j["mount"], j["path"], st.st_size, st.st_mtime, spec)
         if self._cached(key):
             self._finish(run, {"cached": True})
@@ -988,7 +1017,8 @@ class Worker:
                 if not run.lost:
                     self._requeue(run)
                 return
-            plan = video.plan(info, conf, dict(avail, devices=[here[1]]) if here[1] else avail, fmt)
+            plan = video.plan(info, conf, dict(avail, devices=[here[1]]) if here[1] else avail, fmt,
+                              meta_policy=policy, stamp=stamp)
             tmp = self.cache.tmp_path("." + fmt)
             r = video.transcode(full, tmp, plan, conf)
             kind = video.result_kind(r)
@@ -1006,7 +1036,11 @@ class Worker:
                 others = [d for d in nxt.get("devices") or () if d.get("id") != failed]
                 cands = self._targets(dict(nxt, devices=others), vc) if (
                     nxt.get("codec") in video.HW_CODECS and others) else []
-                if vc.get("encoder") == "auto" and avail.get("h264"):
+                sw_fallback = ("h264" if fmt == "mp4" else
+                               ("vp9" if vc.get("codec") == "vp9" and avail.get("vp9")
+                                else "av1" if avail.get("av1")
+                                else "vp9" if avail.get("vp9") else None))
+                if vc.get("encoder") == "auto" and (avail.get("h264") if fmt == "mp4" else bool(sw_fallback)):
                     cands.append(("cpu", 1, None))
                 if not cands:
                     break
@@ -1017,8 +1051,8 @@ class Worker:
                     return
                 self.events.emit("video.gpu_fallback", "warning", j["mount"], j["path"], device=failed,
                                  error=err[-200:], next=here[0], **({"reason": "session_limit"} if full_only else {}))
-                nxt = dict(nxt, devices=[here[1]]) if here[1] else dict(avail, codec="h264", devices=[])
-                plan = video.plan(info, conf, nxt, fmt)
+                nxt = dict(nxt, devices=[here[1]]) if here[1] else dict(avail, codec=sw_fallback, devices=[])
+                plan = video.plan(info, conf, nxt, fmt, meta_policy=policy, stamp=stamp)
                 r = video.transcode(full, tmp, plan, conf)
                 kind = video.result_kind(r)
             if kind:
@@ -1054,6 +1088,44 @@ class Worker:
             if tmp:
                 _rm(tmp)
                 _rm(tmp + ".part")
+
+    def do_video_part(self, run, mount, full, st, params):
+        conf = self.conf
+        j = run.job
+        rendition, index = params.get("rendition"), params.get("part")
+        source_id = video_stream.fingerprint(conf, mount, st)
+        if (video_stream.options(conf)["strategy"] not in ("segmented", "auto")
+                or rendition.split("-", 1)[0] != source_id):
+            return self._finish(run, {"stale": True})
+        if index == "timeline":
+            try:
+                return self._finish(run, video_stream.probe(full, conf))
+            except video.VideoError as e:
+                if e.kind == "probe_error":
+                    return self._finish(run, {"error": e.kind})
+                return self._fail(run, str(e), e.kind)
+        row = self.store.video_demand(j["mount"], j["path"], video_stream.job_params(source_id, "timeline"))
+        timeline = (row or {}).get("result") or {}
+        if (type(index) is not int or not 0 <= index < timeline.get("parts", 0)
+                or rendition != video_stream.rendition_id(source_id, timeline)):
+            return self._finish(run, {"stale": True})
+        avail = video.available(conf, "mp4")
+        if not avail["ok"] or avail["codec"] != timeline["codec"]:
+            return self._finish(run, {"error": "encoder_changed"})
+        here = self._place(run, self._targets(avail, video.video_conf(conf)))
+        if here is None:
+            if not run.lost:
+                self._requeue(run)
+            return
+        try:
+            if (self.store.video_demand(j["mount"], j["path"], params) or {}).get("demand_until", 0) <= time.time():
+                return self._finish(run, {"expired": True})
+            result = video_stream.encode(self, run, full, st, timeline, avail, here[1])
+            if result.get("parts"):
+                self.events.emit("video.segments", "info", j["mount"], j["path"], start=index, **result)
+            return self._finish(run, result)
+        except video.VideoError as e:
+            self._fail(run, str(e), e.kind)
 
     # ------------------------------------------------------------ keeper: leases + heartbeat
     def lease_beat(self, force=False):
@@ -1147,7 +1219,7 @@ class Worker:
         vc = video.video_conf(conf)
         vid = None
         if vc["enabled"] and found.get("ffmpeg") and found.get("ffprobe"):
-            v = video.available(conf)
+            v = video.available(conf, video.effective_format(conf))
             vid = {k: v.get(k) for k in ("ok", "codec", "av1", "vp9", "opus", "h264", "h264_nvenc",
                                          "aac", "error", "nvenc_error")}
             try:   # GPUs, their test results and which ffmpeg drives them, whatever the encoder setting
@@ -1165,7 +1237,7 @@ class Worker:
             if vid is not None and not vid["ok"]:
                 missing["ffmpeg-encoders"] = "video transcodes: %s" % (vid.get("error") or "no encoder")
             hw = (vid or {}).get("gpu") or {}
-            if (vc["format"] == "mp4" and vc["encoder"] != "cpu" and hw.get("devices") and not hw.get("selected")):
+            if (vc["encoder"] != "cpu" and hw.get("devices") and not hw.get("selected")):
                 # the case that used to be silent: a GPU is there, Auto quietly encodes on the CPU
                 bad = [d for d in hw["devices"] if not d.get("ok")]
                 missing["gpu"] = "hardware video encoding (%s)" % ("; ".join(

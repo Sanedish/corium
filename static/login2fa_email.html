@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Confirm your e-mail address to receive a sign-in code for {{BRAND}}.">
+<title>{{BRAND}} · Use e-mail</title>
+<!--FAVICON-->
+<link rel="stylesheet" href="/styles.css?v={{V_STYLES_CSS}}">
+<link rel="stylesheet" href="/themes.css?v={{V_THEMES_CSS}}">
+<link rel="stylesheet" href="/auth.css?v={{V_AUTH_CSS}}">
+<meta name="strata-accent" content="{{ACCENT}}">
+<script src="/boot.js?v={{V_BOOT_JS}}"></script>
+<script src="/login.js?v={{V_LOGIN_JS}}" defer></script>
+<!--LOGIN_APPEARANCE-->
+<!--CUSTOM_CSS-->
+</head>
+<body>
+<main class="wrap">
+  <div class="lock">
+    <div class="head"><div><span>{{BRAND}} · step 2 of 2</span><h1>Use e-mail</h1></div><!--BRAND_LOGO_AUTH--></div>
+    <div class="auth-alert" role="alert" aria-live="polite"><!--ERROR--></div>
+    <form method="post" action="/login/2fa/email">
+      <p>Enter your e-mail address matching <strong>{{EMAIL_HINT}}</strong> to receive a 6-digit sign-in code.</p>
+      <label>E-mail address<input name="email" type="email" autocomplete="email" autocapitalize="off" spellcheck="false" required autofocus></label>
+      <button class="btn btn-primary btn-block" type="submit"><span>Send code</span><span>→</span></button>
+    </form>
+    <div class="foot"><a href="/login/2fa">Use authenticator app instead</a> · <a href="/login">Start over</a></div>
+  </div>
+</main>
+</body>
+</html>

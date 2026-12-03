@@ -1,9 +1,9 @@
-"""Corium Media rules integration: media_rules.py and its hooks in rules.py (DESIGN 4, 4.1-4.3, 5, 6.1, 11-13).
+"""Strata Media rules integration: media_rules.py and its hooks in rules.py (DESIGN 4, 4.1-4.3, 5, 6.1, 11-13).
 
 Never touches production: every render runs against a sqlite backup of a read-only connection to strata.db (a
 temp copy), CFG is only changed in memory, the private Caddy runs on test ports 18380-18382 with admin
 localhost:2098, its own storage and log, and two stubs emulate the upstreams: 18384 = media.py (accel / orig /
-302 / 403 / 503 / lane / 404, /_scan) and 18385 = Corium Transform (/_gate, ?ver=).
+302 / 403 / 503 / lane / 404, /_scan) and 18385 = Strata Transform (/_gate, ?ver=).
 """
 import base64
 import contextlib
@@ -66,6 +66,21 @@ def copy_db(path):
         src.backup(dst)
     finally:
         src.close()
+    dst.executescript(core.SCHEMA)
+    for tbl, col, typ in getattr(core, "MIGRATIONS", ()):
+        try:
+            dst.execute("ALTER TABLE %s ADD COLUMN %s %s" % (tbl, col, typ))
+        except sqlite3.OperationalError:
+            pass
+    rules.seed(dst)
+    if not dst.execute("SELECT count(*) FROM mount WHERE kind='files'").fetchone()[0]:
+        t = time.time()
+        dst.execute("INSERT INTO mount(id,name,kind,path,prefix,hosts,cache,edge_cache,precompress,browse,transforms,"
+                    "enabled,sort,note,created,updated) VALUES(1,'Storage','files',?,'/',?,'public, no-cache',"
+                    "'public, max-age=31536000',1,0,1,1,10,'default',?,?)",
+                    [TMP.replace("\\", "/"), json.dumps(["cdn.example.com"]), t, t])
+    dst.execute("UPDATE mount SET hosts=? WHERE id=1 AND hosts=?", ['["cdn.example.com"]', '["localhost"]'])
+    dst.commit()
     return dst
 
 
@@ -95,6 +110,7 @@ def add_test_mount(db, root, log_file, browse=0, pw_hash=None):
                [MID, "Media test", "files", root.replace("\\", "/"), "/", json.dumps(["localhost"]), "public, no-cache",
                 "public, max-age=31536000", 0, browse, 1, 5, "rules-media test", t, t])
     rows = [("test allow exe", ["/tools/*.exe"], "allow", {}),
+            ("test deny lyla", ["/lyla/audio/*"], "deny", {}),
             ("test cache", ["/cached/*"], "cache", {"value": "public, max-age=86400"}),
             ("test signed", ["/signed/*"], "signed", {})]
     if pw_hash:
@@ -293,7 +309,7 @@ class TestRender(unittest.TestCase):
             self.assertNotIn('{query.w} != ""', neg, over)   # an image with ?t=1 is negotiated too, not only ?w=
             self.assertIn("header @nv%d_1 +Vary Accept" % MID, text)
             self.assertIn("@mv%d_" % MID, text)
-            self.assertNotIn("@nvid", text)                    # videos: Cloudflare's WebM rule
+            self.assertIn("reverse_proxy @nvid%d_1" % MID, text)  # origin fallback for videos
         text = self.render(negotiation="redirect")
         vid = text[text.index("@nvid%d_1 {" % MID):]
         vid = vid[:vid.index("\n\t\t}")]
@@ -499,7 +515,7 @@ GATE_SIG = "good"
 
 
 class Stub(http.server.BaseHTTPRequestHandler):
-    """Answers like media.py (MEDIA_PORT) or Corium Transform (TF_PORT); the behaviour is the last '-part' of the
+    """Answers like media.py (MEDIA_PORT) or Strata Transform (TF_PORT); the behaviour is the last '-part' of the
     file name: a-accel.png -> accel, x-orig.png -> orig, r-redir.png -> 302 ..."""
     accel = "/img/ab/x.avif"
 
@@ -540,6 +556,8 @@ class Stub(http.server.BaseHTTPRequestHandler):
                 return self.answer(503, {"Cache-Control": "no-store", "Retry-After": "30", "Content-Type": "text/plain"},
                                    b"pending")
             return self.answer(200, {"X-Strata-Lane": "throttle"} if name.startswith("big") else {})
+        if urllib.parse.parse_qs(u.query).get("video") in (["play"], ["timeline"], ["part"]):
+            return self.answer(200, {"Cache-Control": "public, max-age=86400"}, b"SEGMENT-ROUTE")
         if h.get("x-strata-throttle") == "1":
             return self.answer(200, {"Content-Type": "application/octet-stream", "X-Stub": "lane",
                                      "Cache-Control": h.get("x-strata-cache", "")}, b"LANE-STREAM")
@@ -619,6 +637,7 @@ class TestLiveProof(unittest.TestCase):
                 f.write(data if isinstance(data, bytes) else data.encode())
             return p
         put("index.html", "INDEX")
+        put("plain-video.mp4", b"0123456789")
         put("404/404.html", "NOTFOUND-PAGE")
         put("404/403.html", "FORBIDDEN-PAGE")
         for name in ("a-orig.png", "x-short.png", "n.png"):
@@ -648,7 +667,8 @@ class TestLiveProof(unittest.TestCase):
         db.commit()
         cls.db = db
         cls.cfg = dict(listen="127.0.0.1:%d" % MEDIA_PORT, transform_listen="127.0.0.1:%d" % TF_PORT,
-                       cache_root=cls.cache_root.replace("\\", "/"))
+                       cache_root=cls.cache_root.replace("\\", "/"),
+                       metadata={"keep_metadata": True, "keep_location": True})
         with media_cfg(negotiation="redirect", **cls.cfg):
             text = rules.render(db)
         cls.site = os.path.join(cls.dir, "cdn.caddy")
@@ -785,7 +805,7 @@ class TestLiveProof(unittest.TestCase):
         self.assertNotIn("cloudflare-cdn-cache-control", h)
         up = self.seen(MEDIA_PORT, "/n.png")[-1][2]
         self.assertEqual(up.get("x-strata-negotiate"), "1")
-        # ?ver= stays on Corium Transform
+        # ?ver= stays on Strata Transform
         st, h, body, raw = self.get("/n.png?ver=2")
         self.assertEqual((st, body), (200, b"VERSION"))
         self.assertTrue(self.seen(TF_PORT, "/n.png?ver=2"))
@@ -902,6 +922,39 @@ class TestLiveProof(unittest.TestCase):
         self.assertEqual(h["cache-control"], "public, max-age=86400")   # the rule's deferred header wins ...
         self.assertEqual(h["cdn-cache-control"], "no-store")             # ... but Cloudflare still never caches it
         self.assertNotIn("cloudflare-cdn-cache-control", h)
+
+    def test_z_segmented_route_respects_access_and_cache_rules(self):
+        with open(self.site, encoding="utf-8") as f:
+            previous = f.read()
+
+        def reload(text):
+            with open(self.site, "w", encoding="utf-8") as f:
+                f.write(text)
+            result = subprocess.run([CADDY, "reload", "--config", self.main, "--adapter", "caddyfile", "--address", ADMIN],
+                                    capture_output=True, text=True, timeout=60,
+                                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            self.assertEqual(result.returncode, 0, result.stderr[-800:])
+
+        self.addCleanup(reload, previous)
+        with media_cfg(negotiation="redirect", video={"strategy": "segmented"}, **self.cfg):
+            reload(rules.render(self.db))
+        status, headers, body, _ = self.get("/plain-video.mp4?dl=1", {"Range": "bytes=2-4"})
+        self.assertEqual((status, body), (206, b"234"))
+        self.assertIn("attachment", headers["content-disposition"])
+        auth = "Basic " + base64.b64encode(("tester:" + self.password).encode()).decode()
+        for action in ("play", "timeline", "part"):
+            with self.subTest(action=action):
+                private = "/private/private.mp4?video=" + action
+                signed = "/signed/signed.mp4?video=" + action
+                self.assertEqual(self.get(private)[0], 401)
+                self.assertEqual(self.get(signed)[0], 403)
+                for request, headers in ((private, {"Authorization": auth}), (signed + "&exp=1&sig=" + GATE_SIG, {}),
+                                         ("/cached/open.mp4?video=" + action, {})):
+                    status, response_headers, body, _ = self.get(request, headers)
+                    self.assertEqual((status, body), (200, b"SEGMENT-ROUTE"))
+                    self.assertEqual(response_headers["cache-control"], "private, no-store")
+                    self.assertEqual(response_headers["cdn-cache-control"], "no-store")
+                    self.assertIn(response_headers.get("cloudflare-cdn-cache-control"), (None, "no-store"))
 
     # -- edge mode (reload of the private instance only)
 

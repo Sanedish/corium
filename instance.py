@@ -20,8 +20,30 @@ import re
 import socket
 import sys
 from http.server import ThreadingHTTPServer
+from urllib.parse import urlsplit
 
 CODE = os.path.dirname(os.path.abspath(__file__))
+
+
+def public_dashboard_origin(value):
+    """Normalize an optional HTTPS dashboard origin. Return None for invalid input."""
+    value = str(value or "").strip()
+    if not value:
+        return ""
+    if not re.fullmatch(r"(?i)https://[a-z0-9.-]+(?::[0-9]{1,5})?/?", value):
+        return None
+    url = urlsplit(value)
+    host = url.hostname
+    if len(host) > 253 or not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                                  for label in host.split(".")):
+        return None
+    try:
+        port = url.port
+    except ValueError:
+        return None
+    if port == 0:
+        return None
+    return "https://" + host + (":%d" % port if port not in (None, 443) else "")
 
 
 def _from_argv(argv):
@@ -51,6 +73,28 @@ def home(*parts):
 def code(*parts):
     """A path inside the shared code folder."""
     return os.path.join(CODE, *parts)
+
+
+def stats_appearance(value, default_accent="", watermark=True):
+    """Allow only the dashboard appearance values supported by the public stats page."""
+    src = value if isinstance(value, dict) else {}
+    choices = {
+        "theme": ("auto", "light", "dark"), "lookUi": ("classic", "modern"),
+        "lookPalette": ("slate", "graphite", "amoled", "mocha", "forest", "violet", "custom"),
+        "density": ("normal", "compact", "comfy"), "font": ("archivo", "system", "mono"),
+        "lookBg": ("none", "solid", "dots", "grid", "blueprint", "diagonal", "waves", "hex", "grain"),
+    }
+    result = {k: src.get(k) if src.get(k) in options else options[0] for k, options in choices.items()}
+    if not isinstance(default_accent, str) or not re.fullmatch(r"#[0-9a-fA-F]{6}", default_accent):
+        default_accent = ""
+    for key, default in (("accent", default_accent.lower()), ("lookTint", "#6d5dfc"), ("lookBgColor", "")):
+        color = src.get(key)
+        result[key] = color.lower() if isinstance(color, str) and re.fullmatch(r"#[0-9a-fA-F]{6}", color) else default
+    for key, default, low, high in (("radius", 1, 0, 2), ("lookInk", 10, 2, 40), ("lookGlass", 62, 20, 100)):
+        number = src.get(key)
+        result[key] = number if type(number) is int and low <= number <= high else default
+    result["watermark"] = bool(src.get("watermark", watermark))
+    return result
 
 
 # ---------------------------------------------------------------- listeners: one process per port

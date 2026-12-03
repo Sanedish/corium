@@ -29,6 +29,7 @@ _USER_SITE = _os.path.join(_roaming_appdata(), "Python", "Python%d%d" % _sys.ver
 if _os.path.isdir(_USER_SITE) and _USER_SITE not in _sys.path:
     _site.addsitedir(_USER_SITE)
 
+import calendar
 import collections
 import ctypes
 import http.client
@@ -47,10 +48,13 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from bisect import bisect_right
 
 import instance
 
-VERSION = "0.5.1"                   # bump on every release; the dashboard compares it with the latest GitHub release
+VERSION = "0.6.0"                    # numeric version used by release checks and reporting
+RELEASE_NAME = "Kairos"
+RELEASE_THEME = "Greek mythology"
 ROOT = instance.CODE                     # shared code: static/, gallery/, media/*.py, vendor/
 HOME = instance.HOME                     # this site's instance home: strata.json, data/, generated/ (see instance.py)
 CONFIG_PATH = os.path.join(HOME, "strata.json")
@@ -70,6 +74,7 @@ DEFAULTS = {
         "tunnel_restart": {},
         "dry_run": False,                # test instances: validate Caddy configs but never reload Caddy
         "update_repo": "Sanedish/corium",  # "owner/name" on GitHub: once a day, look for a newer release ("" = never)
+        "watermark": True,               # subtle "powered by CORIUM" Erik watermark on public pages
     },
     "listen": "127.0.0.1:8090",          # admin UI + API (Caddy exposes it to the LAN)
     "feed_listen": "127.0.0.1:8081",     # redacted feed for Corium Telemetry - loopback only
@@ -86,6 +91,7 @@ DEFAULTS = {
     "cloudflared_exe": "cloudflared",
     "storage_paths": [],
     "public_base_url": "",
+    "public_dashboard_url": "",        # optional HTTPS origin for remote dashboard sign-ins
     "upload_max_bytes": 20 * 1024 ** 3,
     "scrape_seconds": 2,
     "probe_seconds": 15,
@@ -103,7 +109,7 @@ DEFAULTS = {
         "extensions": ["html", "htm", "css", "js", "mjs", "cjs", "json", "map", "xml", "svg", "txt", "md", "csv",
                        "tsv", "wasm", "ttf", "otf", "eot", "ico", "bmp", "tga", "webmanifest", "gltf", "obj", "stl",
                        "ply", "dae", "fbx", "blend", "glsl", "frag", "vert", "yaml", "yml", "toml", "ini", "rtf",
-                       "log", "psd", "tif", "tiff", "pdb", "srt", "vtt", "ass"],
+                       "log", "psd", "tif", "tiff", "pdb", "srt", "vtt", "ass", "lrc"],
     },
     "public": {
         "hosts": [],
@@ -159,7 +165,7 @@ DEFAULTS = {
                                               # challenges direct downloads too; 0 = off (anubis.py reverts it on its own)
     # Crackdown (rules.py): suspects are left out of error rates, clear cases are banned at origin + Cloudflare.
     "autoban": {"enabled": True, "probes": 10, "window_minutes": 60, "ban_hours": 72,
-                "credential_probes": 2,          # /.env, keys, cloud credentials: nobody legitimate asks twice
+                "credential_probes": 3,          # distinct denied credential or secret paths in the probe window
                 "spray_errors": 20, "spray_paths": 15, "spray_minutes": 10,  # 4xx on many paths, >= 80 % errors
                 "ua_rotation": 5,                # distinct user agents from one address within spray_minutes
                 "fake_crawler_hits": 3,          # claims Googlebot/Bingbot/... but reverse DNS disagrees
@@ -174,12 +180,29 @@ DEFAULTS = {
                 "safe": [],
                 "never": ["192.168.0.0/16", "10.0.0.0/8", "172.16.0.0/12", "100.64.0.0/10", "127.0.0.0/8", "::1/128",
                           "fc00::/7"]},
-    "alerts": {"resend_api_key": "", "from": "", "to": [], "min_severity": "warning", "max_per_hour": 12,
+    "alerts": {"resend_api_key": "", "from": "", "alert_from": "", "to": [], "min_severity": "warning",
+               "max_per_hour": 12, "max_per_alert_per_hour": 1, "mail_silenced": False, "silenced_alerts": [],
                "provider": "", "smtp": {"host": "", "port": 0, "security": "starttls", "user": "", "password": ""},
                "digest_hour": 8, "digest": "daily", "webhooks": []},
     # Corium Media (media/DESIGN.md): format negotiation, WebM variants, scan gate, circuit breaker.
     # rules.write_media_config() copies this section into media/media.json for media.py / worker.py.
     "media": {
+        "transcoding": {"mode": "off", "audio_sources": "all", "audio_target": "mp3", "audio_kbps": 256,
+                        "audio_rules": [], "client_formats": [], "per_minute": 4, "global_per_minute": 16, "jobs": 1},
+        "metadata": {
+            "keep_metadata": False,
+            "keep_location": False,
+            "replace_enabled": True,
+            "fields": {
+                "software": "{brand}",
+                "artist": "{brand}",
+                "copyright": "Served by {host}",
+                "description": "Pulled from {url}",
+                "comment": "Origin: {host}",
+                "source": "{url}",
+            },
+            "custom_fields": {},
+        },
         # off until deployed: rules.render() only emits media routes (and the bridge only starts media.py /
         # worker.py) when this is on, so a Corium restart mid-rollout cannot point Caddy at a dead :8084.
         "enabled": False,
@@ -200,7 +223,8 @@ DEFAULTS = {
         # image optimizer (media/OPTIMIZER.md). Defaults measured on this VM (2026-10-03, libavif 1.4.2/aom 3.14):
         # AVIF speed 8 is 1.5-2.5x faster than 7 for 0-17 % more bytes (hot path); speed 6 another 2x slower for
         # 0-27 % fewer bytes (background + re-encode of promoted variants). Encodes are demand driven only.
-        "image": {"sync_budget_s": 2.5, "sync_budget_max_s": 6.0, "sync_max_mp": 20, "sync_max_bytes": 32 << 20,
+        "image": {"auto_compress": True, "auto_format": "webp",
+                  "sync_budget_s": 2.5, "sync_budget_max_s": 6.0, "sync_max_mp": 20, "sync_max_bytes": 32 << 20,
                   "max_mp": 150, "bg_max_mp": 280, "min_bytes": 4096, "max_source_bytes": 160 << 20,
                   "max_frames": 1000, "max_anim_mp": 96, "avif_quality_lossy": 62, "avif_quality_lossless": 74,
                   "avif_alpha_quality": 90, "webp_quality": 86, "jpeg_quality": 85, "speed_sync": 8, "speed_bg": 6,
@@ -256,13 +280,15 @@ DEFAULTS = {
                          "heic", "heif", "jxl", "psd", "tga", "mp4", "m4v", "webm", "mkv", "mov", "avi", "wmv",
                          "flv", "ts", "m3u8", "ogv", "mp3", "flac", "wav", "ogg", "oga", "opus", "m4a", "aac",
                          "wma", "mid", "midi", "html", "htm", "css", "js", "mjs", "map", "json", "webmanifest",
-                         "wasm", "xml", "txt", "md", "csv", "tsv", "srt", "vtt", "ass", "ttf", "otf", "woff",
+                         "wasm", "xml", "txt", "md", "csv", "tsv", "srt", "vtt", "ass", "lrc", "ttf", "otf", "woff",
                          "woff2", "eot", "blend", "blend1", "fbx", "obj", "glb", "gltf", "stl", "ply", "3ds",
                          "dae", "usd", "usdz", "pdf", "epub", "docx", "xlsx", "pptx", "odt", "ods", "odp",
                          "zip", "7z", "rar", "tar", "gz", "tgz", "bz2", "xz", "zst", "mrpack", "br"],
             "safe_names": ["LICENSE", "LICENCE", "README", "CHANGELOG", "COPYING", "NOTICE", "AUTHORS"],
             "svg_csp": True},
     },
+    # Audio player (player/player.html, transform/transform.py): public lyrics lookup is off by default
+    "audio_player": {"auto_lyrics": False},
 }
 
 _cfg_lock = threading.Lock()
@@ -342,6 +368,19 @@ def save_config(updates):
 
 
 CFG = load_config()
+
+
+def stats_page_appearance():
+    with _cfg_lock:
+        site = CFG["instance"]
+        return instance.stats_appearance(site.get("stats_appearance"), site.get("accent"), site.get("watermark", True))
+
+
+def dashboard_url():
+    """Configured dashboard URL for links generated by the app and background jobs."""
+    return instance.public_dashboard_origin(CFG.get("public_dashboard_url")) or str(CFG.get("dashboard_url") or "").rstrip("/")
+
+
 DB_PATH = home_path(CFG["db"])
 RUNTIME_LOG_PATH = home_path(os.path.join("data", "strata.log"))
 NCPU = os.cpu_count() or 1
@@ -426,7 +465,7 @@ CATEGORIES = {
     "audio": "mp3 flac wav ogg opus m4a aac wma mid midi alac amr wv ape",
     "3d": "blend blend1 fbx obj glb gltf stl ply 3ds dae usd usdz max ma mb",
     "web": "html htm css js mjs cjs json xml map wasm webmanifest",
-    "text": "txt md csv tsv log yaml yml toml ini rtf srt vtt ass",
+    "text": "txt md csv tsv log yaml yml toml ini rtf srt vtt ass lrc",
     "font": "ttf otf woff woff2 eot",
     "archive": "zip 7z rar tar gz tgz bz2 xz zst br",
     "document": "pdf doc docx xls xlsx ppt pptx odt ods odp epub",
@@ -460,7 +499,7 @@ SCAN_RE = re.compile(r"\.(php\d?|aspx?|jsp|cgi|env|git|sql|bak|old|ini|ya?ml|con
                      r"/sdk$|/evox|/cf_scripts|/druid|/jenkins|/_ignition|/containers/|graphql|/_profiler|"
                      r"/_environment|/__[a-z]|/rest/api/|webpack-stats|/sites/default|/storage/logs|/@fs/|"
                      r"/api/(config|env|debug|keys?|secrets?)\b", re.I)
-# credential / secret grabs: a 4xx on one of these is never an honest mistake (autoban.credential_probes)
+# Credential and secret paths used as signals by the auto-ban detector.
 CRED_RE = re.compile(r"/\.(env|git|svn|hg|aws|ssh|docker|kube|azure|npmrc|pypirc|netrc|htpasswd|git-credentials|"
                      r"bash_history|boto|s3cfg|terraform)|/(id_rsa|id_dsa|id_ecdsa|id_ed25519)|aws-exports|"
                      r"/latest/meta-data|/computeMetadata/|service-?account[\w.-]*\.json|gcloud[\w.-]*\.json|"
@@ -514,6 +553,10 @@ PRECOMP = {}
 CHALLENGE_PATH = "/.within.website/"  # Anubis' own URL space (rules.render_challenge routes it to Anubis)
 
 
+TTFB_METRIC = "corium-ttfb"
+TTFB_TIMING = re.compile(r"(?:^|,)\s*" + TTFB_METRIC + r";dur=(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)\s*(?=,|$)")
+
+
 def parse_line(line):
     try:
         j = json.loads(line)
@@ -546,7 +589,17 @@ def parse_line(line):
     status = int(j.get("status") or 0)
     size = int(j.get("size") or 0)
     rh = j.get("resp_headers") or {}
+    timing_headers = rh.get("Server-Timing")
+    timings = TTFB_TIMING.findall(",".join(timing_headers)) if timing_headers else None
+    ttfb = float(timings[-1]) if timings else None
     ctype = (rh.get("Content-Type") or [""])[0].split(";")[0]
+    # byte ranges and content negotiation: what the client asked for (Range, Accept) and what came back
+    # (Content-Range, the declared Content-Length; `size` is what was actually written)
+    crange = (rh.get("Content-Range") or [""])[0]
+    try:
+        clen = int((rh.get("Content-Length") or [""])[0])
+    except ValueError:
+        clen = None
     enc = (rh.get("Content-Encoding") or [""])[0].lower()
     tag, mods = query_bits(query)
     scan, cred = probe_flags(uri, status)
@@ -562,9 +615,11 @@ def parse_line(line):
         "method": (r.get("method") or "")[:10],
         "path": path[:600],
         "query": 1 if query else 0,
+        "qs": stored_query(query),
         "status": status,
         "bytes": size,
         "dur": round(float(j.get("duration") or 0) * 1000, 3),  # ms
+        "ttfb_ms": round(ttfb, 3) if ttfb is not None and ttfb < float("inf") else None,
         "ip": ip,
         "country": hv("Cf-Ipcountry")[:3],
         "colo": ray.rsplit("-", 1)[1][:4] if "-" in ray else ("LAN" if not ray else ""),
@@ -574,6 +629,10 @@ def parse_line(line):
         "kind": kind,
         "ref": (ref or "")[:120],
         "ctype": ctype[:60],
+        "byte_range": CTRL.sub("", hv("Range"))[:80],
+        "content_range": CTRL.sub("", crange)[:80],
+        "accept": CTRL.sub("", hv("Accept"))[:160],
+        "content_length": clen if clen is not None and clen >= 0 else None,
         "proto": r.get("proto") or "",
         "scan": scan,
         "cred": cred,  # not stored: only feeds the credential-grab autoban in rules.on_rows
@@ -587,6 +646,7 @@ def parse_line(line):
     }
 
 
+CTRL = re.compile(r"[\x00-\x1f\x7f]")  # client-supplied header values are stored without control characters
 INTERNAL_PATH = re.compile(r"^/strata-(bin-)?selftest(/|$)", re.I)
 
 
@@ -624,8 +684,34 @@ def query_bits(query):
     return tag, mods
 
 
-COLS = ["ts", "host", "method", "path", "query", "status", "bytes", "dur", "ip", "country", "colo",
-        "ua", "agent", "os", "kind", "ref", "ctype", "proto", "scan", "enc", "saved", "tag", "mods", "blocked", "sus"]
+# A query parameter whose value is a credential: the sig of a signed link, tokens, keys, passwords, sign-in codes.
+# Whole words only (access_token, X-Amz-Signature, api-key), so "design" or "keyword" are not caught.
+SECRET_PARAM = re.compile(r"(?i)(^|[_\-.\[\]])(sig|sign|signature|token|secret|password|passwd|pwd|pass|key|apikey|auth|"
+                          r"authorization|session|code|jwt|otp|credential|cookie)($|[_\-.\[\]])")
+QS_MAX = 600
+
+
+def stored_query(query):
+    """The query string as the log keeps it (req.qs, shown in Requests): as sent, without control characters, at most
+    QS_MAX characters, and with *** in place of every value that looks like a credential - whoever may read the log
+    must not be able to replay a signed link or a sign-in from it. "log_queries": false in strata.json keeps none."""
+    if not query or CFG.get("log_queries") is False:
+        return ""
+    parts = []
+    for part in query[:4000].split("&"):
+        k, eq, v = part.partition("=")
+        try:
+            name = urllib.parse.unquote_plus(k)
+        except ValueError:
+            name = k
+        parts.append(k + eq + ("***" if v and SECRET_PARAM.search(name) else v))
+    s = re.sub(r"[\x00-\x1f\x7f]", "", "&".join(parts))
+    return s[:QS_MAX] + "…" if len(s) > QS_MAX else s
+
+
+COLS = ["ts", "host", "method", "path", "query", "qs", "status", "bytes", "dur", "ttfb_ms", "ip", "country", "colo",
+        "ua", "agent", "os", "kind", "ref", "ctype", "proto", "scan", "enc", "saved", "tag", "mods", "blocked", "sus",
+        "byte_range", "content_range", "accept", "content_length"]
 ROW_HOOKS = []  # f(rows) called by the tailer before rows are stored (blacklist attribution, link clicks, autoban)
 STORED_HOOKS = []  # f(rows) after they are stored, with their final flags (rollup.on_rows)
 CLEAN = "coalesce(sus,'')=''"  # SQL: a request that counts towards error rates
@@ -732,6 +818,18 @@ CREATE TABLE IF NOT EXISTS confhist(id INTEGER PRIMARY KEY, ts REAL, user TEXT, 
 CREATE TABLE IF NOT EXISTS alert(id INTEGER PRIMARY KEY, ts REAL, kind TEXT, severity TEXT, title TEXT, detail TEXT,
   key TEXT, sent INTEGER DEFAULT 0, ack INTEGER DEFAULT 0);
 CREATE INDEX IF NOT EXISTS alert_ts ON alert(ts);
+CREATE TABLE IF NOT EXISTS alert_delivery(id INTEGER PRIMARY KEY, alert_id INTEGER NOT NULL,
+  destination TEXT NOT NULL, state TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, not_before REAL NOT NULL DEFAULT 0,
+  lease TEXT, lease_until REAL, error TEXT NOT NULL DEFAULT '', created REAL NOT NULL, updated REAL NOT NULL,
+  UNIQUE(alert_id, destination));
+CREATE INDEX IF NOT EXISTS alert_delivery_due ON alert_delivery(state, not_before, id);
+CREATE INDEX IF NOT EXISTS alert_delivery_recent_email ON alert_delivery(destination,state,updated);
+CREATE TABLE IF NOT EXISTS automation_destination(destination TEXT PRIMARY KEY, paused INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 6, updated REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS design_revision(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, project TEXT NOT NULL,
+  created REAL NOT NULL, author TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS design_revision_kind ON design_revision(kind,id DESC);
+CREATE TABLE IF NOT EXISTS design_state(kind TEXT PRIMARY KEY, draft INTEGER, published INTEGER);
 CREATE TABLE IF NOT EXISTS session(hash TEXT PRIMARY KEY, user TEXT, exp REAL, ip TEXT, created REAL, ttl REAL);
 CREATE TABLE IF NOT EXISTS binpath(mount INTEGER NOT NULL, path TEXT NOT NULL, dir INTEGER, state TEXT, ts REAL,
   PRIMARY KEY(mount, path)) WITHOUT ROWID;
@@ -769,10 +867,11 @@ CREATE TABLE IF NOT EXISTS office_note(id INTEGER PRIMARY KEY, ts REAL NOT NULL,
   pinned INTEGER NOT NULL DEFAULT 0, edited REAL);
 CREATE INDEX IF NOT EXISTS office_note_target ON office_note(target, ts DESC);
 CREATE TABLE IF NOT EXISTS office_seen(user TEXT PRIMARY KEY COLLATE NOCASE, board REAL, notes REAL);
+CREATE TABLE IF NOT EXISTS file_meta_policy(mount INTEGER NOT NULL, path TEXT NOT NULL, keep_metadata INTEGER, keep_location INTEGER, updated REAL, PRIMARY KEY(mount, path)) WITHOUT ROWID;
 """
 MIGRATIONS = [("req", "enc", "TEXT"), ("req", "saved", "INTEGER DEFAULT 0"), ("req", "tag", "TEXT"),
               ("req", "mods", "TEXT"), ("req", "blocked", "TEXT"), ("mount", "edge_cache", "TEXT"),
-              ("req", "sus", "TEXT DEFAULT ''"), ("mount", "gate", "TEXT"), ("mount", "strip", "INTEGER DEFAULT 1"),
+              ("req", "sus", "TEXT DEFAULT ''"), ("req", "ttfb_ms", "REAL"), ("mount", "gate", "TEXT"), ("mount", "strip", "INTEGER DEFAULT 1"),
               # account constraints, pfps, preference sync, per-zone capabilities & share-link ownership control
               ("account", "expires", "REAL"), ("account", "allowed_ips", "TEXT NOT NULL DEFAULT ''"),
               ("account", "session_hours", "REAL"), ("account", "note", "TEXT NOT NULL DEFAULT ''"),
@@ -783,7 +882,12 @@ MIGRATIONS = [("req", "enc", "TEXT"), ("req", "saved", "INTEGER DEFAULT 0"), ("r
               ("account", "administrative", "INTEGER NOT NULL DEFAULT 0"), ("account", "profile", "TEXT NOT NULL DEFAULT ''"),
               ("account", "last_seen", "REAL"),
               # optional reason shown on the 403 / 404 page of a binned / deleted path; drive maintenance mode
-              ("binpath", "reason", "TEXT"), ("mount", "maint", "TEXT")]
+              ("binpath", "reason", "TEXT"), ("mount", "maint", "TEXT"),
+              # the query string of a request, credentials masked (stored_query)
+              ("req", "qs", "TEXT"),
+              # Range / Content-Range / Accept / Content-Length (parse_line); older rows keep NULL
+              ("req", "byte_range", "TEXT"), ("req", "content_range", "TEXT"), ("req", "accept", "TEXT"),
+              ("req", "content_length", "INTEGER")]
 
 
 def connect():
@@ -881,7 +985,7 @@ def check_update():
     db = connect()
     try:
         with db:
-            set_meta(db, "latest_release", {"tag": str(rel.get("tag_name") or "")[:40],
+            set_meta(db, "latest_release", {"tag": str(rel.get("tag_name") or "")[:40], "repo": repo,
                                             "url": "https://github.com/%s/releases/latest" % repo, "ts": time.time()})
     finally:
         db.close()
@@ -965,10 +1069,7 @@ LAT_EDGES = [0.25, 0.5, 1, 2, 3, 5, 7.5, 10, 15, 25, 35, 50, 75, 100, 150, 250, 
 
 
 def lat_bucket(ms):
-    for i, e in enumerate(LAT_EDGES):
-        if ms < e:
-            return i
-    return len(LAT_EDGES) - 1
+    return bisect_right(LAT_EDGES, ms, hi=len(LAT_EDGES) - 1)
 
 
 def hist_percentile(hist, p):
@@ -1004,6 +1105,7 @@ class Live:
     def __init__(self):
         self.lock = threading.Lock()
         self.sec = {}
+        self.ttfb_sec = collections.defaultdict(lambda: [0] * len(LAT_EDGES))
         self.recent = collections.deque(maxlen=400)
 
     def add(self, rows):
@@ -1022,6 +1124,12 @@ class Live:
                 b["e4"] += 400 <= r["status"] < 500
                 b["e5"] += r["status"] >= 500
                 b["d"][lat_bucket(r["dur"])] += 1
+                ttfb = r.get("ttfb_ms")
+                if ttfb is not None:
+                    # The access entry is written at completion. Bucket by response start, even for slow transfers.
+                    response_start = r["ts"] - max(0, r["dur"] - ttfb) / 1000
+                    if response_start >= cutoff:
+                        self.ttfb_sec[int(response_start)][lat_bucket(ttfb)] += 1
                 b["ip"].add(r["ip"])
                 if not r.get("sus"):
                     c = b["c"].setdefault(r["ip"], [0, 0, 0])
@@ -1030,6 +1138,8 @@ class Live:
                     c[2] += r["status"] >= 500
             for k in [k for k in self.sec if k < cutoff]:
                 del self.sec[k]
+            for k in [k for k in self.ttfb_sec if k < cutoff]:
+                del self.ttfb_sec[k]
 
     def series(self, n=300):
         end = int(time.time())
@@ -1050,9 +1160,12 @@ class Live:
         end = int(time.time())
         bad = suspects()
         n = by = e = cn = e4 = e5 = 0
-        hist, ips = [0] * len(LAT_EDGES), set()
+        hist, timing_buckets, ips = [0] * len(LAT_EDGES), [], set()
         with self.lock:
             for t in range(end - sec, end + 1):
+                buckets = self.ttfb_sec.get(t)
+                if buckets:
+                    timing_buckets.append(buckets)
                 b = self.sec.get(t)
                 if b:
                     n += b["n"]; by += b["b"]; e += b["e4"] + b["e5"]
@@ -1061,7 +1174,11 @@ class Live:
                     ips |= b["ip"]
                     c = self.clean(b, bad)
                     cn += c[0]; e4 += c[1]; e5 += c[2]
+            first_byte = [sum(bucket) for bucket in zip(*timing_buckets)]
+        samples = sum(first_byte)
         return {"reqs": n, "bytes": by, "rps": n / sec, "bps": by / sec, "uniq": len(ips),
+                "ttfb": {"samples": samples, "p50_ms": hist_percentile(first_byte, .5) if samples else None,
+                         "p95_ms": hist_percentile(first_byte, .95) if samples else None},
                 "clean": cn, "sus": n - cn, "e4": e4, "e5": e5,
                 "err_pct": ((e4 + e5) / cn * 100) if cn else 0,  # suspicious traffic left out
                 "err_all_pct": (e / n * 100) if n else 0, "p50": hist_percentile(hist, 0.5),
@@ -1563,12 +1680,17 @@ def where_clause(q):
 
 def percentiles(db, where, args, ps=(0.5, 0.95, 0.99)):
     n = db.execute("SELECT count(*) FROM req WHERE " + where, args).fetchone()[0]
-    out = {}
-    for p in ps:
-        row = db.execute("SELECT dur FROM req WHERE %s ORDER BY dur LIMIT 1 OFFSET ?" % where,
-                         args + [max(0, int(n * p) - 1)]).fetchone() if n else None
-        out["p%d" % round(p * 100)] = row[0] if row else 0
-    return out
+    if not n or not ps:
+        return {"p%d" % round(p * 100): 0 for p in ps}
+    positions = [max(0, int(n * p) - 1) for p in ps]
+    wanted, values = set(positions), {}
+    # One sort serves all percentiles; the former query sorted the same range once per percentile.
+    rows = db.execute("SELECT dur FROM req WHERE %s ORDER BY dur LIMIT ?" % where,
+                      args + [max(positions) + 1])
+    for i, (duration,) in enumerate(rows):
+        if i in wanted:
+            values[i] = duration
+    return {"p%d" % round(p * 100): values.get(pos, 0) for p, pos in zip(ps, positions)}
 
 
 def rows_of(cur):
@@ -1597,27 +1719,238 @@ SERIES_COLS = [("reqs", "count(*)"), ("bytes", "sum(bytes)"), ("e4", "sum(status
                ("saved", "sum(saved)"), ("sus", "sum(NOT %s)" % CLEAN)]
 
 
-def engine_for(q, span):
-    """True when this range is answered from the rollups (see rollup.use_rollups)."""
+class ProgressSteps:
+    """Reports current, completed and upcoming query steps to an optional progress callback."""
+
+    def __init__(self, progress, steps):
+        self.progress = progress
+        self.steps = list(steps)  # [(key, label, detail, source), ...]
+        self.by_key = {k: (i, lbl, det, src) for i, (k, lbl, det, src) in enumerate(self.steps)}
+        self.labels = [s[1] for s in self.steps]
+        if self.progress:
+            self.progress(total=len(self.steps))
+
+    def run(self, key, fn, row_count=None, detail=None):
+        idx, label, default_detail, source = self.by_key[key]
+        if self.progress:
+            self.progress(stage=key, label=label, detail=detail or default_detail, source=source,
+                          upcoming=self.labels[idx + 1:idx + 5])
+        t0 = time.monotonic()
+        res = fn()
+        ms = round((time.monotonic() - t0) * 1000, 1)
+        if self.progress:
+            if row_count is not None:
+                rows = row_count(res)
+            elif isinstance(res, list):
+                rows = len(res)
+            elif isinstance(res, dict) and isinstance(res.get("reqs"), list):
+                rows = len(res["reqs"])
+            else:
+                rows = 1
+            self.progress(step=1, finished={"key": key, "label": label, "ms": ms, "rows": rows, "source": source})
+        return res
+
+
+_RAW_STATS_STEPS = [
+    ("totals", "Computing traffic totals", "Counting requests, bytes, 4xx/5xx, bots, probes and compression savings", "req"),
+    ("percentiles", "Calculating latency percentiles", "Sorting request durations in req for p50, p95 and p99", "req"),
+    ("series", "Bucketing traffic time series", "Grouping requests, bandwidth, errors and unique IPs into time intervals", "req"),
+    ("latency_hist", "Building response-time histogram", "Grouping request durations across 11 latency buckets", "req"),
+    ("paths", "Ranking top requested paths", "Grouping successful responses by path and host (top 40 by hits)", "req"),
+    ("heavy", "Finding heaviest downloads", "Summing bytes sent per path and host (top 15 by bandwidth)", "req"),
+    ("notfound", "Scanning 404 & missing paths", "Grouping 404 responses and probe matches (top 30)", "req"),
+    ("countries", "Aggregating countries", "Counting requests, bytes and unique IPs per country (top 40)", "req"),
+    ("referrers", "Aggregating referrers", "Grouping non-empty HTTP referrers (top 20)", "req"),
+    ("agents", "Grouping user agents", "Aggregating client families and kinds (top 30)", "req"),
+    ("kinds", "Classifying client types", "Breaking down traffic across browsers, media players, embeds and bots", "req"),
+    ("os", "Grouping operating systems", "Counting requests and unique clients per OS (top 10)", "req"),
+    ("ctypes", "Ranking content types", "Summing successful bytes served by MIME type (top 12)", "req"),
+    ("statuses", "Counting HTTP status codes", "Grouping traffic by HTTP response status", "req"),
+    ("hosts", "Aggregating hostnames", "Summing requests, bytes and visitors per hostname", "req"),
+    ("colos", "Mapping Cloudflare edge locations", "Counting requests and visitors per Cloudflare colo (top 20)", "req"),
+    ("methods", "Counting HTTP methods", "Grouping requests by GET, HEAD, POST and other methods", "req"),
+    ("encodings", "Measuring response compression", "Comparing identity vs Brotli / gzip / zstd bytes served", "req"),
+    ("ips", "Ranking top client addresses", "Aggregating busiest IPs with error and probe counts (top 30)", "req"),
+    ("scanners", "Identifying probing & flagged clients", "Filtering scanners and flagged IPs with sample paths (top 30)", "req"),
+    ("latency_hosts", "Computing per-host latency", "Averaging and finding peak response times for each host", "req"),
+    ("slowest", "Finding slowest paths", "Ranking paths with >= 2 hits by mean origin response time (top 15)", "req"),
+]
+
+_RAW_INSIGHTS_STEPS = [
+    ("heat", "Building weekday x hour heatmap", "Grouping traffic by local weekday and hour in req", "req"),
+    ("sizes", "Bucketing response sizes", "Classifying responses into 8 payload size ranges", "req"),
+    ("classes", "Counting HTTP status classes", "Summing 2xx, 3xx, 4xx and 5xx counts and bytes", "req"),
+    ("exts_cats", "Grouping extensions & content categories", "Decoding paths and aggregating bytes by extension and media category", "req"),
+    ("returning", "Separating new vs returning visitors", "Comparing each visitor's first-seen timestamp against the range start", "req"),
+    ("daily", "Aggregating daily breakdown", "Computing per-day requests, bytes, unique IPs and errors", "req"),
+    ("busiest", "Finding busiest hours", "Ranking peak hours by request volume (top 8)", "req"),
+    ("clients_protos", "Ranking heaviest clients & protocols", "Finding top bandwidth clients, origin protocols and drive inventory", "req"),
+]
+
+
+def engine_plan(q, span):
+    """Decide raw vs rollup engine and explain why: (use_rollup, reason, est_rows, db_rows)."""
     import rollup
+    eng = q.get("engine")
     db = connect()
     try:
-        return rollup.use_rollups(db, q, time.time() - span, span)
+        est = rollup.raw_rows_estimate(db, time.time() - span, q.get("host"))
+        raw_days = float(CFG.get("raw_retention_days") or 30)
+        db_rows = _dbinfo["v"].get("rows")
+        if eng in ("raw", "rollup"):
+            use = eng == "rollup"
+            reason = "Forced %s engine via query parameter" % eng
+        elif span > raw_days * 86400:
+            use = True
+            reason = "Range exceeds %d-day raw retention window" % round(raw_days)
+        elif est is not None and est > rollup.RAW_MAX:
+            use = True
+            reason = "~%s requests in range (exceeds %s exact raw scan limit)" % (f"{est:,}", f"{rollup.RAW_MAX:,}")
+        elif est is not None:
+            use = False
+            reason = "~%s requests in range (within %s exact raw scan limit)" % (f"{est:,}", f"{rollup.RAW_MAX:,}")
+        else:
+            use = False
+            reason = "Rollups still backfilling - running exact queries on req"
+        return use, reason, est, db_rows
     finally:
         db.close()
 
 
-def q_stats(q):
+def engine_for(q, span):
+    """True when this range is answered from the rollups (see rollup.use_rollups)."""
+    return engine_plan(q, span)[0]
+
+
+def _merge_edge_into_stats(res, q, rng):
+    """Merge Cloudflare edge-cached traffic into origin traffic series, totals, hosts, and countries."""
+    if not res or q.get("edge") == "0":
+        return res
+    if rng not in ("6h", "24h", "7d", "30d", "90d"):
+        return res
+    if any(q.get(k) for k in ("ip", "path", "status", "country", "kind")):
+        return res
+    cf = CFG.get("cloudflare") or {}
+    if not cf.get("api_token"):
+        return res
+    zone_name = (cf.get("zone_name") or "").strip()
+    host_filter = (q.get("host") or "").strip()
+    if host_filter and host_filter != zone_name:
+        return res
+    edge = q_edge({})
+    if not edge.get("ok"):
+        return res
+    series = res.get("series") or {}
+    reqs_arr = series.get("reqs")
+    bytes_arr = series.get("bytes")
+    t0 = series.get("t0")
+    b = int(series.get("step") or 0)
+    if not reqs_arr or not bytes_arr or t0 is None or b <= 0:
+        return res
+    n = len(reqs_arr)
+    use_hours = rng in ("6h", "24h")
+    groups = (edge.get("hours") if use_hours else edge.get("days")) or []
+    span_g = 3600 if use_hours else 86400
+    edge_reqs = 0
+    edge_bytes = 0
+    country_extra = {}
+    for g in groups:
+        dim = g.get("dimensions") or {}
+        stamp = dim.get("datetime") if use_hours else dim.get("date")
+        if not stamp:
+            continue
+        try:
+            t_g = calendar.timegm(time.strptime(stamp[:19] if use_hours else stamp[:10],
+                                                "%Y-%m-%dT%H:%M:%S" if use_hours else "%Y-%m-%d"))
+        except ValueError:
+            continue
+        i0 = max(0, (t_g - t0) // b)
+        i1 = min(n, (t_g + span_g - t0 + b - 1) // b)
+        if i1 <= i0:
+            continue
+        s = g.get("sum") or {}
+        creqs = int(s.get("cachedRequests") or 0)
+        cbytes = int(s.get("cachedBytes") or 0)
+        if creqs <= 0 and cbytes <= 0:
+            continue
+        k = i1 - i0
+        qr, rr = divmod(creqs, k)
+        qb, rb = divmod(cbytes, k)
+        for j, idx in enumerate(range(i0, i1)):
+            reqs_arr[idx] += qr + (1 if j < rr else 0)
+            bytes_arr[idx] += qb + (1 if j < rb else 0)
+        edge_reqs += creqs
+        edge_bytes += cbytes
+        if use_hours and s.get("countryMap"):
+            tot_r = float(s.get("requests") or 0)
+            tot_b = float(s.get("bytes") or 0)
+            r_ratio = min(1.0, creqs / tot_r) if tot_r > 0 else 0.0
+            b_ratio = min(1.0, cbytes / tot_b) if tot_b > 0 else 0.0
+            for cm in s["countryMap"]:
+                cc = (cm.get("clientCountryName") or "").strip()
+                if not cc:
+                    continue
+                dc = round(float(cm.get("requests") or 0) * r_ratio)
+                db_v = round(float(cm.get("bytes") or 0) * b_ratio)
+                if dc or db_v:
+                    cur = country_extra.setdefault(cc, [0, 0])
+                    cur[0] += dc
+                    cur[1] += db_v
+    if edge_reqs <= 0 and edge_bytes <= 0:
+        return res
+    tot = res.get("totals")
+    if isinstance(tot, dict):
+        tot["reqs"] = (tot.get("reqs") or 0) + edge_reqs
+        tot["bytes"] = (tot.get("bytes") or 0) + edge_bytes
+        tot["ok"] = (tot.get("ok") or 0) + edge_reqs
+        tot["ok_bytes"] = (tot.get("ok_bytes") or 0) + edge_bytes
+        tot["clean"] = (tot.get("clean") or 0) + edge_reqs
+        tot["edge_reqs"] = edge_reqs
+        tot["edge_bytes"] = edge_bytes
+    hosts = res.get("hosts")
+    if isinstance(hosts, list):
+        hk = zone_name or "cloudflare-edge"
+        matched = next((h for h in hosts if h.get("k") == hk), None)
+        if matched:
+            matched["c"] = (matched.get("c") or 0) + edge_reqs
+            matched["b"] = (matched.get("b") or 0) + edge_bytes
+        else:
+            hosts.append({"k": hk, "c": edge_reqs, "b": edge_bytes, "u": None})
+        hosts.sort(key=lambda h: h.get("c") or 0, reverse=True)
+        del hosts[10:]
+    countries = res.get("countries")
+    if isinstance(countries, list) and country_extra:
+        by_cc = {c.get("k"): c for c in countries if c.get("k")}
+        for cc, (dc, db_v) in country_extra.items():
+            if cc in by_cc:
+                by_cc[cc]["c"] = (by_cc[cc].get("c") or 0) + dc
+                by_cc[cc]["b"] = (by_cc[cc].get("b") or 0) + db_v
+            else:
+                countries.append({"k": cc, "c": dc, "b": db_v, "u": None})
+        countries.sort(key=lambda c: c.get("c") or 0, reverse=True)
+        del countries[40:]
+    return res
+
+
+def q_stats(q, progress=None):
     where, args, rng, span = where_clause(q)
     b = BUCKETS.get(rng, 900)
-    if engine_for(q, span):
+    use_rollup, reason, est_rows, db_rows = engine_plan(q, span)
+    if progress:
+        progress(engine="rollup" if use_rollup else "raw", engine_reason=reason,
+                 est_rows=est_rows, db_rows=db_rows, bucket_s=b, span_s=span)
+    if use_rollup:
         import rollup
-        return rollup.stats(q, rng, span, b)
+        return _merge_edge_into_stats(rollup.stats(q, rng, span, b, progress=progress), q, rng)
+    steps = ProgressSteps(progress, _RAW_STATS_STEPS)
     db = connect()
     try:
         x = lambda sql, extra=(): rows_of(db.execute(sql, args + list(extra)))
+        top = lambda col, n=15, cond="", order="c": x(
+            "SELECT %s k, count(*) c, coalesce(sum(bytes),0) b, count(DISTINCT ip) u FROM req WHERE %s %s "
+            "GROUP BY k ORDER BY %s DESC LIMIT %d" % (col, where, cond, order, n))
         # e4 / e5 / clean leave suspicious traffic out (probes, blacklisted, flagged clients, internal tests)
-        tot = x("""SELECT count(*) reqs, coalesce(sum(bytes),0) bytes, count(DISTINCT ip) uniq,
+        tot = steps.run("totals", lambda: x("""SELECT count(*) reqs, coalesce(sum(bytes),0) bytes, count(DISTINCT ip) uniq,
                    coalesce(sum(status>=400 AND status<500 AND {c}),0) e4, coalesce(sum(status>=500 AND {c}),0) e5,
                    coalesce(sum({c}),0) clean, coalesce(sum(NOT {c}),0) sus,
                    count(DISTINCT CASE WHEN NOT {c} THEN ip END) sus_ips,
@@ -1626,54 +1959,52 @@ def q_stats(q):
                    coalesce(sum(status<400),0) ok, coalesce(sum(CASE WHEN status<400 THEN bytes END),0) ok_bytes,
                    count(DISTINCT path) paths, coalesce(sum(saved),0) saved,
                    coalesce(sum(enc != '' AND enc IS NOT NULL),0) encoded FROM req WHERE """.replace("{c}", CLEAN)
-                + where)[0]
-        tot.update(percentiles(db, where, args))
-        series = filled_series(db, where, args, span, b, SERIES_COLS)
-        top = lambda col, n=15, cond="", order="c": x(
-            "SELECT %s k, count(*) c, coalesce(sum(bytes),0) b, count(DISTINCT ip) u FROM req WHERE %s %s "
-            "GROUP BY k ORDER BY %s DESC LIMIT %d" % (col, where, cond, order, n))
-        hist = x("""SELECT CASE WHEN dur<1 THEN 0 WHEN dur<5 THEN 1 WHEN dur<10 THEN 2 WHEN dur<25 THEN 3
+                + where)[0], row_count=lambda r: r.get("reqs") or 0)
+        tot.update(steps.run("percentiles", lambda: percentiles(db, where, args), row_count=lambda _: 3))
+        series = steps.run("series", lambda: filled_series(db, where, args, span, b, SERIES_COLS),
+                           detail="Bucketing %s into %s s intervals from req" % (rng, b))
+        hist = steps.run("latency_hist", lambda: x("""SELECT CASE WHEN dur<1 THEN 0 WHEN dur<5 THEN 1 WHEN dur<10 THEN 2 WHEN dur<25 THEN 3
                     WHEN dur<50 THEN 4 WHEN dur<100 THEN 5 WHEN dur<250 THEN 6 WHEN dur<500 THEN 7
                     WHEN dur<1000 THEN 8 WHEN dur<2500 THEN 9 ELSE 10 END k, count(*) c FROM req WHERE %s
-                    GROUP BY k""" % where)
-        return {
+                    GROUP BY k""" % where))
+        return _merge_edge_into_stats({
             "range": rng, "engine": "raw", "totals": tot, "series": series,
-            "paths": x("""SELECT path k, host, count(*) c, sum(bytes) b, count(DISTINCT ip) u, avg(dur) d,
+            "paths": steps.run("paths", lambda: x("""SELECT path k, host, count(*) c, sum(bytes) b, count(DISTINCT ip) u, avg(dur) d,
                           max(ts) last, max(ctype) ctype, sum(saved) saved FROM req WHERE %s AND status<400
-                          GROUP BY path, host ORDER BY c DESC LIMIT 40""" % where),
-            "heavy": x("""SELECT path k, host, count(*) c, sum(bytes) b, count(DISTINCT ip) u, max(ctype) ctype
-                          FROM req WHERE %s AND status<400 GROUP BY path, host ORDER BY b DESC LIMIT 15""" % where),
-            "notfound": x("""SELECT path k, count(*) c, count(DISTINCT ip) u, max(scan) scan, max(ts) last
-                             FROM req WHERE %s AND status=404 GROUP BY path ORDER BY c DESC LIMIT 30""" % where),
-            "countries": top("country", 40),
-            "referrers": top("ref", 20, "AND ref != ''"),
-            "agents": x("""SELECT kind, agent k, count(*) c, sum(bytes) b, count(DISTINCT ip) u FROM req
-                           WHERE %s GROUP BY kind, agent ORDER BY c DESC LIMIT 30""" % where),
-            "kinds": top("kind", 6),
-            "os": top("os", 10, "AND os != '-'"),
-            "ctypes": top("ctype", 12, "AND status<400 AND ctype != ''", "b"),
-            "statuses": top("status", 20),
-            "hosts": top("host", 10),
-            "colos": top("colo", 20),
-            "methods": top("method", 8),
-            "encodings": top("CASE WHEN enc IS NULL OR enc = '' THEN 'identity' ELSE enc END", 6,
-                             "AND status<400", "b"),
-            "ips": x("""SELECT ip k, max(country) country, count(*) c, sum(bytes) b, sum(status>=400) err,
+                          GROUP BY path, host ORDER BY c DESC LIMIT 40""" % where)),
+            "heavy": steps.run("heavy", lambda: x("""SELECT path k, host, count(*) c, sum(bytes) b, count(DISTINCT ip) u, max(ctype) ctype
+                          FROM req WHERE %s AND status<400 GROUP BY path, host ORDER BY b DESC LIMIT 15""" % where)),
+            "notfound": steps.run("notfound", lambda: x("""SELECT path k, count(*) c, count(DISTINCT ip) u, max(scan) scan, max(ts) last
+                             FROM req WHERE %s AND status=404 GROUP BY path ORDER BY c DESC LIMIT 30""" % where)),
+            "countries": steps.run("countries", lambda: top("country", 40)),
+            "referrers": steps.run("referrers", lambda: top("ref", 20, "AND ref != ''")),
+            "agents": steps.run("agents", lambda: x("""SELECT kind, agent k, count(*) c, sum(bytes) b, count(DISTINCT ip) u FROM req
+                           WHERE %s GROUP BY kind, agent ORDER BY c DESC LIMIT 30""" % where)),
+            "kinds": steps.run("kinds", lambda: top("kind", 6)),
+            "os": steps.run("os", lambda: top("os", 10, "AND os != '-'")),
+            "ctypes": steps.run("ctypes", lambda: top("ctype", 12, "AND status<400 AND ctype != ''", "b")),
+            "statuses": steps.run("statuses", lambda: top("status", 20)),
+            "hosts": steps.run("hosts", lambda: top("host", 10)),
+            "colos": steps.run("colos", lambda: top("colo", 20)),
+            "methods": steps.run("methods", lambda: top("method", 8)),
+            "encodings": steps.run("encodings", lambda: top("CASE WHEN enc IS NULL OR enc = '' THEN 'identity' ELSE enc END", 6,
+                             "AND status<400", "b")),
+            "ips": steps.run("ips", lambda: x("""SELECT ip k, max(country) country, count(*) c, sum(bytes) b, sum(status>=400) err,
                         sum(scan) scan, sum(NOT %s) sus, max(kind) kind, max(agent) agent, min(ts) first,
-                        max(ts) last FROM req WHERE %s GROUP BY ip ORDER BY c DESC LIMIT 30""" % (CLEAN, where)),
+                        max(ts) last FROM req WHERE %s GROUP BY ip ORDER BY c DESC LIMIT 30""" % (CLEAN, where))),
             # probing addresses and clients flagged by the crackdown (rules.py); `why` = the strongest reason
-            "scanners": x("""SELECT ip k, max(country) country, count(*) c, sum(scan) scan, sum(NOT %s) sus,
+            "scanners": steps.run("scanners", lambda: x("""SELECT ip k, max(country) country, count(*) c, sum(scan) scan, sum(NOT %s) sus,
                              max(CASE WHEN sus NOT IN ('', 'probe', 'internal') THEN sus END) why, min(ts) first,
                              max(ts) last, max(agent) agent, max(CASE WHEN scan THEN path END) sample FROM req
                              WHERE %s GROUP BY ip HAVING sum(scan) > 0 OR sum(sus NOT IN ('', 'probe', 'internal')) > 0
-                             ORDER BY scan DESC, sus DESC LIMIT 30""" % (CLEAN, where)),
+                             ORDER BY scan DESC, sus DESC LIMIT 30""" % (CLEAN, where))),
             "latency_hist": hist,
-            "latency_hosts": x("""SELECT host k, count(*) c, avg(dur) avg, max(dur) max FROM req WHERE %s
-                                  GROUP BY host ORDER BY c DESC""" % where),
-            "slowest": x("""SELECT path k, host, count(*) c, avg(dur) avg, max(dur) max, sum(bytes) b FROM req
+            "latency_hosts": steps.run("latency_hosts", lambda: x("""SELECT host k, count(*) c, avg(dur) avg, max(dur) max FROM req WHERE %s
+                                  GROUP BY host ORDER BY c DESC""" % where)),
+            "slowest": steps.run("slowest", lambda: x("""SELECT path k, host, count(*) c, avg(dur) avg, max(dur) max, sum(bytes) b FROM req
                             WHERE %s AND status<400 GROUP BY path, host HAVING c >= 2 ORDER BY avg DESC
-                            LIMIT 15""" % where),
-        }
+                            LIMIT 15""" % where)),
+        }, q, rng)
     finally:
         db.close()
 
@@ -1681,50 +2012,177 @@ def q_stats(q):
 SIZE_BUCKETS = ["0", "<1 KB", "1–10 KB", "10–100 KB", "0.1–1 MB", "1–10 MB", "10–100 MB", "≥100 MB"]
 
 
-def q_insights(q):
+def q_insights(q, progress=None):
     where, args, rng, span = where_clause(q)
     since = args[0]
-    if engine_for(q, span):
+    use_rollup, reason, est_rows, db_rows = engine_plan(q, span)
+    if progress:
+        progress(engine="rollup" if use_rollup else "raw", engine_reason=reason,
+                 est_rows=est_rows, db_rows=db_rows, span_s=span)
+    if use_rollup:
         import rollup
-        return rollup.insights(q, rng, span)
+        return rollup.insights(q, rng, span, progress=progress)
+    steps = ProgressSteps(progress, _RAW_INSIGHTS_STEPS)
     db = connect()
     try:
         x = lambda sql, extra=(): rows_of(db.execute(sql, args + list(extra)))
-        heat = x("""SELECT CAST(strftime('%%w', ts, 'unixepoch', 'localtime') AS INTEGER) d,
+        heat = steps.run("heat", lambda: x("""SELECT CAST(strftime('%%w', ts, 'unixepoch', 'localtime') AS INTEGER) d,
                     CAST(strftime('%%H', ts, 'unixepoch', 'localtime') AS INTEGER) h, count(*) c, sum(bytes) b,
-                    count(DISTINCT ip) u FROM req WHERE %s GROUP BY d, h""" % where)
-        sizes = x("""SELECT CASE WHEN bytes=0 THEN 0 WHEN bytes<1024 THEN 1 WHEN bytes<10240 THEN 2
+                    count(DISTINCT ip) u FROM req WHERE %s GROUP BY d, h""" % where))
+        sizes = steps.run("sizes", lambda: x("""SELECT CASE WHEN bytes=0 THEN 0 WHEN bytes<1024 THEN 1 WHEN bytes<10240 THEN 2
                      WHEN bytes<102400 THEN 3 WHEN bytes<1048576 THEN 4 WHEN bytes<10485760 THEN 5
                      WHEN bytes<104857600 THEN 6 ELSE 7 END k, count(*) c, sum(bytes) b FROM req WHERE %s
-                     GROUP BY k""" % where)
-        classes = x("SELECT status/100 k, count(*) c, sum(bytes) b FROM req WHERE %s GROUP BY k" % where)
-        exts = collections.defaultdict(lambda: [0, 0])
-        cats = collections.defaultdict(lambda: [0, 0])
-        for path, c, b in db.execute("SELECT path, count(*), sum(bytes) FROM req WHERE %s AND status<400 "
-                                     "GROUP BY path" % where, args):
-            p = urllib.parse.unquote(path or "")
-            e = ext_of(p) or ("(folder)" if p.endswith("/") else "(none)")
-            exts[e][0] += c; exts[e][1] += b or 0
-            k = category(p) if e not in ("(folder)", "(none)") else "page"
-            cats[k][0] += c; cats[k][1] += b or 0
-        ret = db.execute("""SELECT coalesce(sum(f < ?),0), count(*) FROM
-                            (SELECT min(ts) f FROM req GROUP BY ip HAVING max(ts) >= ?)""", [since, since]).fetchone()
-        daily = x("""SELECT date(ts, 'unixepoch', 'localtime') k, count(*) c, sum(bytes) b, count(DISTINCT ip) u,
-                     sum(status>=400 AND %s) e FROM req WHERE %s GROUP BY k ORDER BY k""" % (CLEAN, where))
-        busiest = x("""SELECT CAST(ts/3600 AS INTEGER)*3600 t, count(*) c, sum(bytes) b, count(DISTINCT ip) u
-                       FROM req WHERE %s GROUP BY t ORDER BY c DESC LIMIT 8""" % where)
-        clients = x("""SELECT ip k, max(country) country, max(agent) agent, max(kind) kind, count(*) c,
+                     GROUP BY k""" % where))
+        classes = steps.run("classes", lambda: x("SELECT status/100 k, count(*) c, sum(bytes) b FROM req WHERE %s GROUP BY k" % where))
+        def _exts_cats():
+            exts = collections.defaultdict(lambda: [0, 0])
+            cats = collections.defaultdict(lambda: [0, 0])
+            for path, c, b in db.execute("SELECT path, count(*), sum(bytes) FROM req WHERE %s AND status<400 "
+                                         "GROUP BY path" % where, args):
+                p = urllib.parse.unquote(path or "")
+                e = ext_of(p) or ("(folder)" if p.endswith("/") else "(none)")
+                exts[e][0] += c; exts[e][1] += b or 0
+                k = category(p) if e not in ("(folder)", "(none)") else "page"
+                cats[k][0] += c; cats[k][1] += b or 0
+            return (sorted(({"k": k, "c": v[0], "b": v[1]} for k, v in exts.items()), key=lambda r: -r["c"])[:25],
+                    sorted(({"k": k, "c": v[0], "b": v[1]} for k, v in cats.items()), key=lambda r: -r["b"]))
+        exts, cats = steps.run("exts_cats", _exts_cats, row_count=lambda r: len(r[0]) + len(r[1]))
+        ret = steps.run("returning", lambda: db.execute("""SELECT coalesce(sum(f < ?),0), count(*) FROM
+                            (SELECT min(ts) f FROM req GROUP BY ip HAVING max(ts) >= ?)""", [since, since]).fetchone(),
+                        row_count=lambda r: r[1] or 0)
+        daily = steps.run("daily", lambda: x("""SELECT date(ts, 'unixepoch', 'localtime') k, count(*) c, sum(bytes) b, count(DISTINCT ip) u,
+                     sum(status>=400 AND %s) e FROM req WHERE %s GROUP BY k ORDER BY k""" % (CLEAN, where)))
+        busiest = steps.run("busiest", lambda: x("""SELECT CAST(ts/3600 AS INTEGER)*3600 t, count(*) c, sum(bytes) b, count(DISTINCT ip) u
+                       FROM req WHERE %s GROUP BY t ORDER BY c DESC LIMIT 8""" % where))
+        def _clients_protos():
+            cl = x("""SELECT ip k, max(country) country, max(agent) agent, max(kind) kind, count(*) c,
                        sum(bytes) b FROM req WHERE %s GROUP BY ip ORDER BY b DESC LIMIT 15""" % where)
-        protos = x("SELECT proto k, count(*) c FROM req WHERE %s GROUP BY k ORDER BY c DESC" % where)
+            pr = x("SELECT proto k, count(*) c FROM req WHERE %s GROUP BY k ORDER BY c DESC" % where)
+            return cl, pr, get_meta(db, "inventory")
+        clients, protos, inv = steps.run("clients_protos", _clients_protos, row_count=lambda r: len(r[0]) + len(r[1]))
         return {
             "range": rng, "engine": "raw", "heat": heat, "sizes": sizes, "size_labels": SIZE_BUCKETS, "classes": classes,
-            "exts": sorted(({"k": k, "c": v[0], "b": v[1]} for k, v in exts.items()), key=lambda r: -r["c"])[:25],
-            "cats": sorted(({"k": k, "c": v[0], "b": v[1]} for k, v in cats.items()), key=lambda r: -r["b"]),
+            "exts": exts, "cats": cats,
             "returning": ret[0], "visitors": ret[1], "daily": daily, "busiest": busiest, "clients": clients,
-            "protos": protos, "inventory": get_meta(db, "inventory"),
+            "protos": protos, "inventory": inv,
         }
     finally:
         db.close()
+
+
+# Requests search (q_requests "q"): free text plus bangs, key:value terms on one column each, separated by commas or
+# spaces - "cl:firefox, qu:gloryhammer", "st:4xx -cl:bot ms:>500". A value may be "quoted", list alternatives with |
+# (st:403|404), use * as a wildcard; -key: or key:! negates. Text matches contain the value, ignoring case; numbers take
+# =, >, >=, <, <=, a-b, and sizes take k/M/G. The keys are named in SEARCH_KEYS (short and long forms).
+SEARCH_KEYS = {}
+for _keys, _col, _how, _label in [
+        (("cl", "client", "br", "browser", "agent"), "agent", "text", "Client"),
+        (("qu", "query", "qs"), "qs", "text", "Query"),
+        (("pa", "path", "url"), "path", "text", "Path"),
+        (("ho", "host"), "host", "text", "Host"),
+        (("ip",), "ip", "prefix", "IP"),
+        (("st", "status"), "status", "status", "Status"),
+        (("me", "method"), "method", "exact_up", "Method"),
+        (("co", "cc", "country"), "country", "exact_up", "Country"),
+        (("ki", "kind"), "kind", "exact_low", "Kind"),
+        (("os",), "os", "text", "OS"),
+        (("re", "ref", "referrer"), "ref", "text", "Referrer"),
+        (("ct", "type", "ctype"), "ctype", "text", "Type"),
+        (("ua",), "ua", "text", "User-Agent"),
+        (("ed", "edge", "colo"), "colo", "exact_up", "Edge"),
+        (("en", "enc"), "enc", "text", "Encoding"),
+        (("ta", "tag"), "tag", "text", "Tag"),
+        (("mo", "mods"), "mods", "text", "Modifiers"),
+        (("fl", "flag"), "sus", "text", "Flagged"),
+        (("bl", "blocked"), "blocked", "text", "Blocked by"),
+        (("ms", "took", "dur"), "dur", "number", "Took (ms)"),
+        (("si", "size", "sent"), "bytes", "bytes", "Size"),
+        (("ra", "range"), "byte_range", "text", "Range"),
+        (("ac", "accept"), "accept", "text", "Accept")]:
+    for _k in _keys:
+        SEARCH_KEYS[_k] = (_keys[0], _col, _how, _label)
+_SEARCH_KEY_RE = re.compile(r"(?:^|(?<=\s))([-!]?)(%s):" % "|".join(sorted(SEARCH_KEYS, key=len, reverse=True)), re.I)
+_UNKNOWN_KEY_RE = re.compile(r"(?:^|(?<=\s))[-!]?([a-z]{1,12}):(?!//)", re.I)
+_NUM_RE = re.compile(r"^(>=|<=|>|<|=)?\s*(\d+(?:\.\d+)?)\s*([kmg]i?b?|b)?$", re.I)
+_UNITS = {"": 1, "b": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}
+
+
+def _split_search(s):
+    """Comma-separated parts, commas inside "quotes" kept."""
+    parts, cur, quoted = [], "", False
+    for ch in s:
+        if ch == '"':
+            quoted = not quoted
+        if ch == "," and not quoted:
+            parts.append(cur); cur = ""
+        else:
+            cur += ch
+    parts.append(cur)
+    return [p.strip() for p in parts if p.strip()]
+
+
+def parse_search(s):
+    """(free text, [(key, column, how, label, negated, value)], [unknown keys])"""
+    free, terms, unknown = [], [], []
+    for part in _split_search(str(s or "")[:500]):
+        ms = list(_SEARCH_KEY_RE.finditer(part))
+        head = part[:ms[0].start()] if ms else part
+        if head.strip():
+            free.append(head.strip())
+            unknown += [m.group(1).lower() for m in _UNKNOWN_KEY_RE.finditer(head)]
+        for i, m in enumerate(ms):
+            v = part[m.end():ms[i + 1].start() if i + 1 < len(ms) else len(part)].strip()
+            neg = bool(m.group(1))
+            if v.startswith("!"):
+                neg, v = True, v[1:].strip()
+            if len(v) >= 2 and v[0] == v[-1] == '"':
+                v = v[1:-1]
+            if v:
+                key, col, how, label = SEARCH_KEYS[m.group(2).lower()]
+                terms.append((key, col, how, label, neg, v))
+    return " ".join(free), terms, sorted(set(unknown))
+
+
+def _num_cond(col, v, unit, dflt=">="):
+    """SQL for one numeric value: 500 (at least 500, or exactly for a status), >500, <=2k, 100-500 (sizes take k/M/G)."""
+    if "-" in v.strip("-"):
+        lo, _, hi = v.partition("-")
+        a, b = _num_cond(col, ">=" + lo, unit), _num_cond(col, "<=" + hi, unit)
+        return (a[0] + " AND " + b[0], a[1] + b[1]) if a and b else None
+    m = _NUM_RE.match(v.strip())
+    if not m:
+        return None
+    n = float(m.group(2)) * (_UNITS.get((m.group(3) or "")[:1].lower(), 1) if unit else 1)
+    return "%s %s ?" % (col, m.group(1) or dflt), [n]
+
+
+def search_conds(terms):
+    """[(sql, args)] for parse_search terms; values of one key are OR-ed, keys are AND-ed."""
+    out = []
+    for key, col, how, label, neg, v in terms:
+        alts, args = [], []
+        for one in [x.strip() for x in v.split("|") if x.strip()][:12]:
+            if how == "status":
+                if re.fullmatch(r"[1-5]xx", one, re.I):
+                    alts.append("(status >= ? AND status < ?)"); args += [int(one[0]) * 100, int(one[0]) * 100 + 100]
+                    continue
+                c = _num_cond("status", one, False, "=")
+            elif how in ("number", "bytes"):
+                c = _num_cond(col, one, how == "bytes")
+            elif how == "exact_up":
+                c = ("%s = ?" % col, [one.upper()])
+            elif how == "exact_low":
+                c = ("%s = ?" % col, [one.lower()])
+            else:
+                lit = one.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_").replace("*", "%")
+                c = ("coalesce(%s,'') LIKE ? ESCAPE '\\'" % col, [(lit if how == "prefix" else "%" + lit) + "%"])
+            if c:
+                alts.append("(" + c[0] + ")"); args += c[1]
+        if not alts:
+            continue
+        sql = "(" + " OR ".join(alts) + ")"
+        out.append(("NOT coalesce(%s, 0)" % sql if neg else sql, args))
+    return out
 
 
 def q_requests(q):
@@ -1755,18 +2213,23 @@ def q_requests(q):
         w.append("dur >= ?"); a.append(float(q["min_ms"]))
     if q.get("before"):  # cursor: rows older than this id ("load older")
         w.append("rowid < ?"); a.append(int(q["before"]))
-    if q.get("q"):
-        like = "%" + q["q"] + "%"
+    free, terms, unknown = parse_search(q.get("q") or "")
+    for sql, args in search_conds(terms):
+        w.append(sql); a += args
+    if free:
+        like = "%" + free + "%"
         w.append("(path LIKE ? OR ip LIKE ? OR ua LIKE ? OR country = ? OR host LIKE ? OR CAST(status AS TEXT) = ?"
-                 " OR colo = ? OR agent LIKE ? OR ref LIKE ?)")
-        a += [like, like, like, q["q"].upper(), like, q["q"], q["q"].upper(), like, like]
+                 " OR colo = ? OR agent LIKE ? OR ref LIKE ? OR qs LIKE ?)")
+        a += [like, like, like, free.upper(), like, free, free.upper(), like, like, like]
     limit = max(1, min(2000, int(q.get("limit", 250))))
     db = connect()
     try:
         # newest first by rowid (insertion order == log order): the primary key walk stops after `limit` matches
         rows = rows_of(db.execute("SELECT rowid id, %s FROM req WHERE %s ORDER BY rowid DESC LIMIT %d"
                                   % (",".join(COLS), " AND ".join(w), limit), a))
-        return {"rows": rows, "more": len(rows) == limit, "cursor": rows[-1]["id"] if rows else None}
+        search = {"free": free, "unknown": unknown,
+                  "terms": [{"key": t[0], "label": t[3], "neg": t[4], "value": t[5]} for t in terms]}
+        return {"rows": rows, "more": len(rows) == limit, "cursor": rows[-1]["id"] if rows else None, "search": search}
     finally:
         db.close()
 
@@ -1786,23 +2249,34 @@ def q_ip(q):
         db.close()
 
 
-def q_history(q):
+def q_history(q, progress=None):
     """Hourly means for the last 24 h - requests from the log, vitals from the minute samples."""
-    if engine_for(q or {}, 86400):
+    use_rollup, reason, est_rows, db_rows = engine_plan(q or {}, 86400)
+    if progress:
+        progress(engine="rollup" if use_rollup else "raw", engine_reason=reason,
+                 est_rows=est_rows, db_rows=db_rows, span_s=86400)
+    if use_rollup:
         import rollup
-        return rollup.history()
+        return rollup.history(progress=progress)
+    steps = ProgressSteps(progress, [
+        ("req_hours", "Aggregating 24 hourly request buckets", "Counting requests, bytes, visitors, errors and latency per hour in req", "req"),
+        ("metrics", "Averaging minute system vitals", "Reading hourly means for Caddy CPU, tunnel RTT, NAS latency and host CPU", "metric"),
+    ])
     end = int(time.time() // 3600 * 3600) + 3600
     start = end - 24 * 3600
     db = connect()
     try:
-        req = {r["t"]: r for r in rows_of(db.execute(
+        req = steps.run("req_hours", lambda: {r["t"]: r for r in rows_of(db.execute(
             """SELECT CAST(ts/3600 AS INTEGER)*3600 t, count(*) reqs, sum(bytes) bytes, count(DISTINCT ip) uniq,
                sum(status>=400 AND %s) err, avg(dur) dur, sum(kind='bot') bots, sum(saved) saved FROM req
-               WHERE ts >= ? GROUP BY t""" % CLEAN, [start]))}
-        met = collections.defaultdict(dict)
-        for r in db.execute("""SELECT key, CAST(ts/3600 AS INTEGER)*3600 t, avg(val) FROM metric WHERE ts >= ?
-                               GROUP BY key, t""", [start]):
-            met[r[0]][r[1]] = r[2]
+               WHERE ts >= ? GROUP BY t""" % CLEAN, [start]))}, row_count=len)
+        def _metrics():
+            met = collections.defaultdict(dict)
+            for r in db.execute("""SELECT key, CAST(ts/3600 AS INTEGER)*3600 t, avg(val) FROM metric WHERE ts >= ?
+                                   GROUP BY key, t""", [start]):
+                met[r[0]][r[1]] = r[2]
+            return met
+        met = steps.run("metrics", _metrics, row_count=lambda m: sum(len(v) for v in m.values()))
         hours = list(range(start, end, 3600))
         col = lambda k: [(req.get(h) or {}).get(k) or 0 for h in hours]
         mcol = lambda k: [met[k].get(h) for h in hours]
@@ -1932,34 +2406,55 @@ def cf_call(url, token, body=None):
         raise RuntimeError("Cloudflare API %s: %s" % (e.code, msg))
 
 
-def q_edge(q):
+def q_edge(q, progress=None):
     cf = CFG["cloudflare"]
     if not cf.get("api_token"):
         return {"configured": False}
+    if progress:
+        progress(engine="cloudflare", engine_reason="Cloudflare GraphQL edge analytics (cached 5 min)",
+                 total=2, stage="cache", label="Checking edge cache",
+                 detail="Looking up cached Cloudflare response for %s" % (cf.get("zone_name") or "zone"),
+                 source="Cloudflare API")
     with _edge_lock:
         if _edge["v"] and time.time() - _edge["t"] < 300 and q.get("force") != "1":
             return _edge["v"]
         try:
             zone = cf.get("zone_id")
             if not zone:
+                if progress:
+                    progress(stage="zone", label="Resolving Cloudflare zone ID",
+                             detail="Looking up zone_id for %s via Cloudflare REST API" % cf.get("zone_name", ""),
+                             source="api.cloudflare.com", upcoming=["Querying 24 h & 30 d GraphQL groups"])
                 r = cf_call("https://api.cloudflare.com/client/v4/zones?name=" + urllib.parse.quote(cf["zone_name"]),
                             cf["api_token"])
                 if not r.get("result"):
                     raise RuntimeError("zone %s not visible to this token (needs Zone:Read, or set zone_id)"
                                        % cf["zone_name"])
                 zone = cf["zone_id"] = r["result"][0]["id"]
+                if progress:
+                    progress(step=1, finished={"key": "zone", "label": "Resolved zone ID", "ms": 0, "rows": 1, "source": "Cloudflare"})
+            else:
+                if progress:
+                    progress(step=1, finished={"key": "zone", "label": "Using configured zone ID", "ms": 0, "rows": 1, "source": "config"})
+            if progress:
+                progress(stage="graphql", label="Fetching edge traffic from Cloudflare GraphQL",
+                         detail="Requesting httpRequests1hGroups (24 h) and httpRequests1dGroups (30 d) for %s" % cf.get("zone_name", ""),
+                         source="api.cloudflare.com/graphql", upcoming=[])
             now = time.time()
+            end_hour = int(now) // 3600 * 3600
             fmt = lambda t: time.strftime("%Y-%m-%dT%H:00:00Z", time.gmtime(t))
             day = lambda t: time.strftime("%Y-%m-%d", time.gmtime(t))
             r = cf_call("https://api.cloudflare.com/client/v4/graphql", cf["api_token"], {
                 "query": EDGE_GQL,
-                "variables": {"zone": zone, "since": fmt(now - 24 * 3600), "until": fmt(now + 3600),
+                "variables": {"zone": zone, "since": fmt(end_hour - 24 * 3600), "until": fmt(end_hour),
                               "d0": day(now - 29 * 86400), "d1": day(now)}})
             if r.get("errors"):
                 raise RuntimeError("; ".join(e.get("message", "?") for e in r["errors"])[:400])
             z = (r.get("data") or {}).get("viewer", {}).get("zones") or [{}]
             v = {"configured": True, "ok": True, "zone": zone, "hours": z[0].get("hours", []),
                  "days": z[0].get("days", []), "fetched": now}
+            if progress:
+                progress(step=1)
         except Exception as e:
             v = {"configured": True, "ok": False, "error": str(e)[:400], "fetched": time.time()}
         _edge.update(t=time.time(), v=v)

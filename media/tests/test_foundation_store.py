@@ -48,7 +48,7 @@ class SchemaTest(StoreCase):
         db = sqlite3.connect(self.path)
         try:
             tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-            self.assertEqual(tables, {"verdict", "job", "variant", "event", "sample", "meta"})
+            self.assertEqual(tables, {"verdict", "job", "variant", "event", "sample", "meta", "video_watch"})
             idx = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index' AND name NOT LIKE 'sqlite_%'")}
             self.assertTrue({"verdict_updated", "verdict_state", "verdict_hash", "job_pick", "variant_src",
                              "variant_used", "event_ts", "event_kind"} <= idx)

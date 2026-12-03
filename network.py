@@ -14,6 +14,7 @@ import base64
 import json
 import os
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -517,23 +518,113 @@ def ingress_test(url):
     return {"ok": code == 0, "output": out[-1500:]}
 
 
+def find_tunnel_pids():
+    """Find PIDs of cloudflared processes running for this instance's tunnel config / ID."""
+    tid = ""
+    try:
+        tid = tunnel_id()
+    except Exception:
+        pass
+    cfg_path = (CFG.get("cloudflared_config") or "").lower()
+
+    if os.name == "nt":
+        ps_script = (
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8\n"
+            "Get-CimInstance Win32_Process -Filter \"name like 'cloudflared%'\" | "
+            "Select-Object ProcessId, CommandLine | ConvertTo-Json -Compress"
+        )
+        p = subprocess.run(["powershell", "-NoProfile", "-Command", ps_script],
+                           capture_output=True, encoding="utf-8", errors="replace", creationflags=NOWIN, timeout=15)
+        pids = []
+        try:
+            data = json.loads(p.stdout)
+            if isinstance(data, dict):
+                data = [data]
+            for row in data:
+                pid = row.get("ProcessId")
+                cmd = (row.get("CommandLine") or "").lower()
+                if not pid:
+                    continue
+                if tid and tid.lower() in cmd:
+                    pids.append(pid)
+                elif cfg_path and (cfg_path in cmd or cfg_path.replace("/", "\\") in cmd):
+                    pids.append(pid)
+        except Exception as e:
+            core.log("network: error parsing cloudflared process list: %s" % e)
+        return pids
+    else:
+        cmd = ["pgrep", "-f", tid or cfg_path or "cloudflared"]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+        return [int(line) for line in p.stdout.splitlines() if line.strip().isdigit()]
+
+
+def restart_tunnel_process(user, name="cloudflared"):
+    """Restart cloudflared when running as a user process without requiring Windows service permissions."""
+    pids = find_tunnel_pids()
+    for pid in pids:
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/PID", str(pid)], capture_output=True, creationflags=NOWIN, timeout=10)
+            else:
+                os.kill(pid, signal.SIGTERM)
+        except Exception as e:
+            core.log("network: failed to terminate cloudflared pid %d: %s" % (pid, e))
+
+    if pids:
+        time.sleep(1.5)
+
+    exe = CFG.get("cloudflared_exe") or "cloudflared"
+    path = CFG.get("cloudflared_config")
+    tid = ""
+    try:
+        tid = tunnel_id()
+    except Exception:
+        pass
+
+    args = [exe, "tunnel", "--no-autoupdate"]
+    if path and os.path.isfile(path):
+        args += ["--config", path]
+    args.append("run")
+    if not (path and os.path.isfile(path)) and tid:
+        args.append(tid)
+
+    proc = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            creationflags=NOWIN, close_fds=True)
+    time.sleep(1)
+    if proc.poll() is not None:
+        raise NetError("cloudflared exited immediately with code %d" % proc.returncode)
+
+    core.audit("", user, "tunnel-restart", name, ok=True, note="process restarted (pid %d)" % proc.pid)
+    return {"restarted": True, "kind": "process", "name": name, "pid": proc.pid}
+
+
 def restart_tunnel(user):
     """Restart cloudflared as configured (instance.tunnel_restart). A short blip for every tunnel hostname."""
     r = CFG["instance"].get("tunnel_restart") or {}
     kind, name = r.get("kind"), r.get("name")
     if CFG["instance"].get("dry_run"):
         return {"restarted": False, "note": "dry run instance: tunnel not restarted"}
-    if not name or kind not in ("task", "service"):
-        raise NetError("set instance.tunnel_restart in strata.json ({\"kind\": \"task\"|\"service\", \"name\": ...})")
+    if not name or kind not in ("task", "service", "process"):
+        raise NetError("set instance.tunnel_restart in strata.json ({\"kind\": \"task\"|\"service\"|\"process\", \"name\": ...})")
+    if kind == "process":
+        return restart_tunnel_process(user, name)
     if kind == "task":
         subprocess.run(["schtasks", "/End", "/TN", name], capture_output=True, creationflags=NOWIN, timeout=30)
         time.sleep(2)
-        p = subprocess.run(["schtasks", "/Run", "/TN", name], capture_output=True, text=True, creationflags=NOWIN, timeout=30)
+        p = subprocess.run(["schtasks", "/Run", "/TN", name], capture_output=True, text=True, errors="replace", creationflags=NOWIN, timeout=30)
     elif os.name != "nt":
         p = subprocess.run(["systemctl", "restart", name], capture_output=True, text=True, timeout=90)
     else:
         p = subprocess.run(["powershell", "-NoProfile", "-Command", "Restart-Service -Name '%s' -Force" % name.replace("'", "")],
                            capture_output=True, text=True, creationflags=NOWIN, timeout=90)
+        # If restarting the Windows service failed with a permission error (e.g. CouldNotStopService)
+        # check if cloudflared is running as a user process, and fall back to process restart.
+        if p.returncode != 0 and any(err in (p.stderr or "") for err in ("CouldNotStopService", "AccessDenied", "geöffnet werden", "ServiceCommandException")):
+            pids = find_tunnel_pids()
+            if pids:
+                core.log("network: Windows service '%s' restart failed (access denied); falling back to restarting user process %s" % (name, pids))
+                core.save_config({"instance": {"tunnel_restart": {"kind": "process", "name": "cloudflared"}}})
+                return restart_tunnel_process(user, "cloudflared")
     ok = p.returncode == 0
     core.audit("", user, "tunnel-restart", name, ok=ok, note=(p.stderr or p.stdout or "")[:200])
     if not ok:
@@ -618,11 +709,12 @@ def reserved_ports():
 
 def listening():
     """Local TCP ports in LISTEN state with their process names (for the expose wizard's suggestions)."""
+    enc = "oem" if os.name == "nt" else "utf-8"
     try:
-        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=15,
-                             creationflags=NOWIN).stdout
-        tl = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, timeout=15,
-                            creationflags=NOWIN).stdout
+        out = subprocess.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, encoding=enc, errors="replace",
+                             timeout=15, creationflags=NOWIN).stdout or ""
+        tl = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, encoding=enc, errors="replace",
+                            timeout=15, creationflags=NOWIN).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return []
     names = {}

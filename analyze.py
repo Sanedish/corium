@@ -64,13 +64,16 @@ _ov_lock = threading.Lock()
 def overview(q):
     """Cached for 60 s per drive selection: one pass over the whole index (millions of files) is not per-click work."""
     key = str(q.get("mount") or "all")
+    since = _num(q.get("since"), 0)
+    started = time.time()
     with _ov_lock:
         hit = _ov.get(key)
-        if hit and time.time() - hit[0] < 60 and q.get("force") != "1":
+        if hit and since <= hit[0] and started - hit[0] < 60 and q.get("force") != "1":
             return hit[1]
     v = _overview(q)
     with _ov_lock:
-        _ov[key] = (time.time(), v)
+        if key not in _ov or started >= _ov[key][0]:
+            _ov[key] = (started, v)
     return v
 
 
@@ -182,43 +185,76 @@ def _overview(q):
 
 def tree(q):
     """Children of one folder for the treemap (folders from fdir, files from fidx), with hits for heat colouring."""
-    m = core.mount(q.get("mount"))
-    if not m:
+    storage = q.get("storage") == "1"
+    all_drives = storage and q.get("mount") == "all"
+    m = None if all_drives else core.mount(q.get("mount"))
+    if not all_drives and not m:
         return {"error": "unknown drive"}
     path = "/" + "/".join(p for p in (q.get("path") or "/").split("/") if p)
+    if all_drives:
+        path = "/"
+    scope = where_mount(mounts_for("all") if all_drives else [m])
     db = connect()
     try:
-        me = rows_of(db.execute("SELECT files, dirs, bytes, newest, cats FROM fdir WHERE mount=? AND path=?", [m["id"], path]))
-        dirs = rows_of(db.execute("SELECT path, files, dirs, bytes, newest, cats FROM fdir WHERE mount=? AND parent=? "
-                                  "ORDER BY bytes DESC LIMIT 400", [m["id"], path]))
-        files = rows_of(db.execute("SELECT path, name, size, mtime, cat FROM fidx WHERE mount=? AND parent=? "
-                                   "ORDER BY size DESC LIMIT 400", [m["id"], path]))
+        if storage:
+            db.execute("BEGIN")
+        me = rows_of(db.execute("SELECT files, dirs, bytes, newest, cats FROM fdir WHERE " + scope + " AND path=?", [path]))
+        dirs = rows_of(db.execute("SELECT mount, path, files, dirs, bytes, newest, cats FROM fdir WHERE " + scope +
+                                  " AND parent=? ORDER BY bytes DESC, mount, path LIMIT 400", [path]))
+        files = rows_of(db.execute("SELECT mount, path, name, size, mtime, cat FROM fidx WHERE " + scope +
+                                   " AND parent=? ORDER BY size DESC, mount, path LIMIT 400", [path]))
+        if storage:
+            # A binary range on the primary key selects descendants of this exact folder.
+            within = " AND path >= ? AND path < ?" if path != "/" else ""
+            args = [path + "/", path + "0"] if within else []
+            raw = db.execute("SELECT cat, count(*), sum(size) FROM fidx WHERE " + scope + within + " GROUP BY cat", args)
+            categories = collections.defaultdict(lambda: {"files": 0, "bytes": 0})
+            for cat, count, size in raw:
+                item = categories[cat if cat in core.CATEGORIES else "other"]
+                item["files"] += count
+                item["bytes"] += size
     finally:
         db.close()
-    import rollup
-    base = url_of(m, path).rstrip("/") + "/"
-    hits = rollup.path_hits_prefix(base, 30)
     under = collections.defaultdict(lambda: [0, 0])
-    for p, (c, b, _) in hits.items():
-        if p.startswith(base):
-            child = p[len(base):].split("/", 1)[0]
-            u = under[child]
-            u[0] += c; u[1] += b
+    if not storage:
+        import rollup
+        base = url_of(m, path).rstrip("/") + "/"
+        for p, (c, b, _) in rollup.path_hits_prefix(base, 30).items():
+            if p.startswith(base):
+                child = p[len(base):].split("/", 1)[0]
+                u = under[child]
+                u[0] += c; u[1] += b
     nodes = []
     for d in dirs:
         cats = json.loads(d["cats"] or "{}")
+        if storage:
+            mix = collections.Counter()
+            for cat, size in cats.items():
+                mix[cat if cat in core.CATEGORIES else "other"] += size
+            cats = dict(mix)
         name = d["path"].rsplit("/", 1)[-1]
-        nodes.append({"name": name, "path": d["path"], "dir": True, "size": d["bytes"],
+        nodes.append({"mount": d["mount"], "name": name, "path": d["path"], "dir": True, "size": d["bytes"],
                       "files": d["files"], "dirs": d["dirs"], "newest": d["newest"], "mtime": d["newest"],
                       "cat": max(cats, key=cats.get) if cats else "other", "cats": cats,
                       "hits": under[name][0], "sent": under[name][1]})
+    largest = [n for n in nodes[:8] if n["size"] > 0] if storage else None
     for f in files:
-        nodes.append({"name": f["name"], "path": f["path"], "dir": False, "size": f["size"], "mtime": f["mtime"],
+        nodes.append({"mount": f["mount"], "name": f["name"], "path": f["path"], "dir": False, "size": f["size"], "mtime": f["mtime"],
                       "cat": f["cat"], "hits": under[f["name"]][0], "sent": under[f["name"]][1]})
     nodes.sort(key=lambda n: -n["size"])
     here = me[0] if me else {"files": 0, "dirs": 0, "bytes": 0, "cats": "{}"}
     here["cats"] = json.loads(here.get("cats") or "{}")
-    return {"mount": m["id"], "path": path, "self": here, "nodes": nodes[:300], "more": max(0, len(nodes) - 300)}
+    result = {"mount": "all" if all_drives else m["id"], "path": path, "self": here,
+              "nodes": nodes[:300], "more": max(0, len(nodes) - 300)}
+    if storage:
+        result["folders"] = largest
+        here["categories"] = categories
+        here["cats"] = {cat: item["bytes"] for cat, item in categories.items()}
+        if all_drives:
+            for key in ("bytes", "files", "dirs"):
+                here[key] = sum(root[key] for root in me)
+            here["newest"] = max((root["newest"] or 0 for root in me), default=0)
+    return result
 
 
 def duplicates(q):
@@ -269,11 +305,20 @@ def find(q):
     if q.get("q"):
         w.append("name LIKE ? ESCAPE '\\'"); a.append("%" + _like(q["q"]) + "%")
     if q.get("path") and q["path"] != "/":
-        w.append("path LIKE ? ESCAPE '\\'"); a.append(_like(q["path"].rstrip("/") + "/") + "%")
+        folder = q["path"].rstrip("/")
+        if q.get("kind") == "cat":
+            w.append("path >= ? AND path < ?"); a += [folder + "/", folder + "0"]
+        else:
+            w.append("path LIKE ? ESCAPE '\\'"); a.append(_like(folder + "/") + "%")
     exts = [e.strip().lower().lstrip(".") for e in str(q.get("ext") or "").split(",") if e.strip()]
     if exts:
         w.append("ext IN (%s)" % ",".join("?" * len(exts))); a += exts
-    if q.get("cat"):
+    elif q.get("kind") == "ext":
+        w.append("ext = ''")
+    if q.get("kind") == "cat" and q.get("cat") == "other":
+        w.append("(cat IS NULL OR cat NOT IN (%s))" % ",".join("?" * len(core.CATEGORIES)))
+        a.extend(core.CATEGORIES)
+    elif q.get("cat"):
         w.append("cat = ?"); a.append(q["cat"])
     for key, op in (("min_size", ">="), ("max_size", "<=")):
         v = _num(q.get(key))

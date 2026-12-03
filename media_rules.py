@@ -46,8 +46,10 @@ NEG_IMG_RX = "png|jpe?g|jfif|gif|bmp|tiff?|webp"
 NEG_IMG = ("png", "jpg", "jpeg", "jfif", "gif", "bmp", "tif", "tiff", "webp")
 # query keys that make a request something other than "the image, negotiated" (never sent to @neg): explicit
 # transforms keep their legacy meaning, ?ver= is a stored version, ?dl=1 a download of the original file
-NEG_EXCLUDE = ("_v", "fm", "h", "q", "fit", "ver", "dl")
+NEG_EXCLUDE = ("_v", "fm", "f", "h", "q", "fit", "ver", "dl")
 VIDEO_EXT = ("mp4", "m4v", "mov", "mkv", "avi", "wmv", "flv")
+VIDEO_STREAM_EXPR = ('{query.video} in ["play", "timeline", "part", "stop", "signal"] && {query.ver} == "" && '
+                     '{path}.matches("(?i)[.](mp4|m4v|mov|mkv|avi|wmv|flv|webm)$")')
 # videos offered as WebM, and to which players: the same test as media_edge's Cloudflare rule (mkv/avi/wmv/flv are
 # downloads; Safari and iOS browsers get the original)
 NEG_VID_RX = "mp4|m4v|mov"
@@ -62,7 +64,7 @@ CATEGORY_EXT = {
     "pdf": "pdf",
     "archive": "zip 7z rar tar gz tgz bz2 tbz2 xz txz zst mrpack",
     "document": "docx xlsx pptx odt ods odp epub doc xls ppt rtf",
-    "text": "txt md csv tsv log json xml yml yaml toml ini srt vtt ass html htm css js mjs map webmanifest",
+    "text": "txt md csv tsv log json xml yml yaml toml ini srt vtt ass lrc html htm css js mjs map webmanifest",
     "exec": "exe msi dll bat cmd ps1 py sh jar apk dmg iso img appimage deb rpm com scr",
     "video": "mp4 m4v mov mkv avi wmv flv webm ts m3u8 ogv",
     "audio": "mp3 flac wav ogg oga opus m4a aac wma mid midi alac amr wv ape",
@@ -78,7 +80,8 @@ COPY_HEADERS = (("Cache-Control", "X-Strata-Cache-Control"), ("Cloudflare-CDN-Ca
                 ("Content-Disposition", "X-Strata-Disposition"), ("X-Strata-Media", "X-Strata-Media"),
                 ("+Vary", "X-Strata-Vary"),   # appended: precompressed br may add Accept-Encoding to the same Vary
                 ("X-CDN-Image-Format", "X-Cdn-Image-Format"), ("X-CDN-Image-Cache", "X-Cdn-Image-Cache"),
-                ("X-CDN-Image-Source", "X-Cdn-Image-Source"), ("X-CDN-Image-Width", "X-Cdn-Image-Width"))
+                ("X-CDN-Image-Source", "X-Cdn-Image-Source"), ("X-CDN-Image-Width", "X-Cdn-Image-Width"),
+                ("X-CDN-Image-Reason", "X-Cdn-Image-Reason"))
 SVG_CSP = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
 DEFAULT_LISTEN = "127.0.0.1:8084"
 
@@ -110,6 +113,11 @@ def video_format():
     """media.video.format: "webm" (AV1/VP9, Chrome/Firefox players only) or "mp4" (H.264, every client)."""
     f = (_m().get("video") or {}).get("format")
     return f if f in ("webm", "mp4") else "webm"
+
+
+def video_strategy():
+    v = _m().get("video") or {}
+    return v.get("strategy", "complete") if v.get("enabled", True) else "original"
 
 
 def effective_negotiation(db=None):
@@ -243,6 +251,10 @@ def render_file_policy(o, mounts, allows):
             n = o.name("mfd")
             o.matcher(2, n, b["scope"] + ["path_regexp %s %s" % (n, rules.bq(dang))] + rules.exception_conds(mine, o))
             o.add(2, "error @%s 404" % n)
+        if on and fp.get("deny_aliases", True):
+            n = o.name("mfbs")
+            o.matcher(2, n, b["scope"] + ['expression `{path}.contains("\\\\") || {path}.contains(":") || {path}.matches("[ .](/|$)")`'] + rules.exception_conds(mine, o))
+            o.add(2, "error @%s 404" % n)
         if on:
             n = o.name("mfu")
             conds = b["scope"] + ["not path_regexp %s %s" % (n, rules.bq(safe))] + rules.exception_conds(mine, o)
@@ -324,7 +336,7 @@ def render_media_routes(o, m, up, db=None, negotiation=None):
                  edge mode     -> every such request *with* a query (Cloudflare rewrites query-less ones before its
                                   cache, but its rules cannot add _v to a URL that already has one: ?w=, ?t=, ?v=)
                  media answers 302 ?[w=<rung>&]_v=avif|webp|orig by Accept (private, no-store, Vary: Accept).
-      `@nvid<id>` redirect mode, video on: a query-less mp4/m4v/mov -> 302 ?_v=<video.format> (what the edge rule
+      `@nvid<id>` edge or redirect mode, video on: a query-less mp4/m4v/mov -> 302 ?_v=<video.format> (what the edge rule
                  does in edge mode). WebM: only for a <video> element in Chrome / Firefox; MP4: every client.
                  media answers ?_v=orig until the variant exists.
       `@mv<id>`  media extension AND (`_v` in avif|webp|webm|mp4 OR any of w/h/fm/q/fit): the variant itself.
@@ -335,8 +347,20 @@ def render_media_routes(o, m, up, db=None, negotiation=None):
     if not m.get("transforms"):
         return False
     mode = negotiation or effective_negotiation(db)
+    strategy = video_strategy()
     pc = ([] if m["prefix"] == "/" else ["path " + rules.bq(m["prefix"] + "/*")]) + rules.stack_cond(m)
     neg_rx = rules.bq("(?i)\\.(%s)$" % NEG_IMG_RX)
+    if strategy in ("segmented", "auto"):
+        n = o.name("vstream%d" % m["id"])
+        o.matcher(2, n, [rules.host_cond(m["hosts"])] + pc + ["method GET HEAD",
+                  "expression " + rules.bq(VIDEO_STREAM_EXPR)])
+        o.add(2, "reverse_proxy @%s %s {" % (n, listen()))
+        for u in up:
+            o.add(3, u)
+        for h in ("Cache-Control", "CDN-Cache-Control", "Cloudflare-CDN-Cache-Control"):
+            o.add(3, "header_down %s `private, no-store`" % h if h == "Cache-Control" else
+                  "header_down %s `no-store`" % h)
+        o.add(2, "}")
     if mode in ("redirect", "edge"):
         n = o.name("neg%d" % m["id"])
         cond = " && ".join('{query.%s} == ""' % k for k in NEG_EXCLUDE)
@@ -347,7 +371,7 @@ def render_media_routes(o, m, up, db=None, negotiation=None):
         # media answers 302 / 403 / 503 (or the original for Cache-Control: no-transform); the accel/orig blocks
         # are a safety net so an empty 200 never leaks
         _media_proxy(o, n, m, up, ["header_up X-Strata-Negotiate 1"])
-    if mode == "redirect" and (_m().get("video") or {}).get("enabled", True):
+    if mode in ("redirect", "edge") and strategy in ("complete", "background"):
         n = o.name("nvid%d" % m["id"])
         conds = [rules.host_cond(m["hosts"])] + pc + [
             "path_regexp %s %s" % (n, rules.bq("(?i)\\.(%s)$" % NEG_VID_RX)),
@@ -368,7 +392,7 @@ def render_media_routes(o, m, up, db=None, negotiation=None):
         "path_regexp %s %s" % (n, rules.bq("(?i)\\.(%s)$" % MEDIA_EXT_RX)),
         "expression %s" % rules.bq(
             '{query._v} == "avif" || {query._v} == "webp" || {query._v} == "webm" || {query._v} == "mp4" || '
-            '{query.w} != "" || {query.h} != "" || {query.fm} != "" || {query.q} != "" || {query.fit} != ""')])
+            '{query.w} != "" || {query.h} != "" || {query.fm} != "" || {query.f} != "" || {query.q} != "" || {query.fit} != ""')])
     _media_proxy(o, n, m, up)
     return True
 
@@ -438,9 +462,12 @@ def write_media_config(mounts, db=None, path=None):
     """Atomically write media/media.json for media.py / worker.py (they never read strata.json): the whole
     CFG["media"] section plus the runtime keys of DESIGN 11. Unchanged content is not rewritten (config.load()
     reloads on mtime). `mounts` = core.mounts() rows; only enabled files mounts are exported."""
+    import rules
     m = _m()
     conf = copy.deepcopy(m)
-    conf.pop("admin_token", None)   # secrets stay in data/.env: media/config.py reads them from there
+    conf.pop("admin_token", None)
+    conf["brand"] = (core.CFG.get("instance") or {}).get("brand") or ""
+    conf["metadata_overrides"] = rules.metadata_overrides(db)   # secrets stay in data/.env: media/config.py reads them from there
     db_path = m.get("db") or "data/media.db"
     conf.update({
         "listen": listen(),

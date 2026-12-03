@@ -1,6 +1,6 @@
 """Regressions for the November 2026 audit (continuation of the Gemini-started review).
 
-Each test names the finding it guards (changelog, 0.5.0 Security). Runs on its own or through run_all.py;
+Each test names the finding it guards (see docs/security-audit-2026-11-06.md). Runs on its own or through run_all.py;
 everything lives in a throwaway home.
 """
 import io
@@ -69,8 +69,8 @@ class CaddyPlaceholderTests(unittest.TestCase):
 
 
 class ErrorTemplateTests(unittest.TestCase):
-    """N-06 / O-02: error pages are files on a drive and never Caddy templates (whoever writes the folder would get
-    Caddy's file and environment functions); the reason, version and Ray ID reach the page in Server-Timing."""
+    """N-06 / O-02: error pages are never Caddy templates, not even in the error-assets folder (whoever can write
+    there would get Caddy's file and environment functions); they read the reason from Server-Timing."""
 
     def render_with(self, page):
         root = tempfile.mkdtemp(dir=HOME.name)
@@ -90,68 +90,23 @@ class ErrorTemplateTests(unittest.TestCase):
             db.close()
 
     def test_fallback_outside_assets_is_not_a_template(self):
-        self.assertNotRegex(self.render_with("/_errors/404/index.html /uploads/404.html"), r"(?m)^\s*templates\b")
+        self.assertNotIn("templates", self.render_with("/_errors/404/index.html /uploads/404.html"))
 
-    def test_pages_inside_assets_are_not_templates_either(self):
+    def test_pages_inside_assets_are_not_templates(self):
         text = self.render_with("/_errors/404/index.html /_errors/legacy/404.html")
         self.assertNotRegex(text, r"(?m)^\s*templates\b")
-        self.assertIn('header Server-Timing `corium;desc="%s", reason;desc="{http.vars.strata_reason}", '
-                      'ray;desc="{http.request.header.Cf-Ray}"`' % core.VERSION, text)
+        self.assertIn('header Server-Timing `corium;desc="%s", reason;desc="{http.vars.strata_reason}"' % core.VERSION, text)
 
-
-class StockErrorPagesTests(unittest.TestCase):
-    """The default error pages install into a drive folder without overwriting anything, and contain no templates."""
-
-    def setUp(self):
-        self.root = tempfile.mkdtemp(dir=HOME.name)
-        db = core.connect()
-        with db:
-            self.mid = db.execute("INSERT INTO mount(name,kind,path,prefix,hosts,cache,edge_cache,precompress,browse,"
-                                  "transforms,enabled,note,sort) VALUES('S','files',?,'/','[\"s.example\"]','',"
-                                  "'',0,0,0,1,'',0)", [self.root.replace("\\", "/")]).lastrowid
-        db.close()
-        core.mounts(refresh=True)  # the drive list is cached
-
-    def tearDown(self):
-        db = core.connect()
-        with db:
-            db.execute("DELETE FROM mount WHERE id=?", [self.mid])
-        db.close()
-        core.mounts(refresh=True)
-
-    def test_install_copies_rewrites_and_keeps_edits(self):
-        mine = os.path.join(self.root, "errs", "not-found", "info.md")
-        os.makedirs(os.path.dirname(mine))
-        with open(mine, "w") as f:
-            f.write("my text")
-        r = rules.install_error_pages(self.mid, "/errs/")
-        self.assertEqual(r["folder"], "/errs")
-        self.assertEqual(r["pages"]["404"], "/errs/not-found/index.html")
-        self.assertNotIn("not-found/info.md", r["created"])
-        self.assertIn("_shared/page.js", r["created"])
-        self.assertIn("_shared/img/kcat_1.webp", r["created"])
-        with open(mine) as f:
-            self.assertEqual(f.read(), "my text")
-        with open(os.path.join(self.root, "errs", "forbidden", "index.html")) as f:
-            page = f.read()
-        self.assertIn('<base href="/errs/forbidden/">', page)
-        self.assertEqual(rules.install_error_pages(self.mid, "/errs")["created"], [])  # a second run adds nothing
-
-    def test_bad_folders_are_refused(self):
-        for folder in ("/", "/../x", "/a b", "/.strata-trash"):
-            with self.assertRaises((rules.ServeError, files.FileError)):
-                rules.install_error_pages(self.mid, folder)
-
-    def test_stock_pages_hold_no_template_actions(self):
-        for dirpath, _dirs, names in os.walk(rules.STOCK_ERRORS):
-            for name in names:
-                if name.endswith((".html", ".md")):
-                    with open(os.path.join(dirpath, name), encoding="utf-8") as f:
-                        self.assertNotIn("{{", f.read(), name)
+    def test_bundled_pages_are_static(self):
+        for name in ("403.html", "404.html", "502.html"):
+            with open(os.path.join(core.ROOT, "static", "errors", name), encoding="utf-8") as f:
+                page = f.read()
+            self.assertNotIn("{{", page, name)
+            self.assertIn('timing("reason")', page, name)
 
 
 class TunnelIngressTests(unittest.TestCase):
-    """N-03: a tunnel route skips Caddy and every Corium rule; non-owners may not publish internal ports."""
+    """N-03: a tunnel route skips Caddy and every Strata rule; non-owners may not publish internal ports."""
 
     def as_role(self, role):
         return mock.patch.object(accounts, "get", return_value={"user": "x", "role": role, "enabled": 1})
@@ -323,6 +278,69 @@ class AnalyzeTests(unittest.TestCase):
                 mock.patch.object(analyze, "origin_hits", return_value=hits):
             rows = analyze.hot_folders({"mount": "2"})["rows"]
         self.assertEqual([r["path"] for r in rows], ["/media/a"])
+
+
+class StorageAnalyzeTests(unittest.TestCase):
+    def setUp(self):
+        self.mounts = [{"id": 91, "prefix": "/primary"}, {"id": 92, "prefix": "/secondary"}]
+        indexed = [(91, "/media/gallery/cat.png", "png", "image", 96),
+                   (91, "/media/sample.bin", "bin", "legacy", 20),
+                   (91, "/media/README", "", "other", 4),
+                   (91, "/media-old/legacy.bin", "bin", "legacy", 3),
+                   (92, "/media/video.mp4", "mp4", "video", 64)]
+        scanner = compress.Compressor()
+        db = core.connect()
+        try:
+            with db:
+                for mid, path, ext, cat, size in indexed:
+                    parent, name = path.rsplit("/", 1)
+                    db.execute("INSERT INTO fidx(mount,path,parent,name,ext,cat,size,mtime) VALUES(?,?,?,?,?,?,?,?)",
+                               [mid, path, parent, name, ext, cat, size, 1.0])
+                scanner.rebuild_fdir(db, 91, {"/", "/media", "/media/gallery", "/media-old"})
+                scanner.rebuild_fdir(db, 92, {"/", "/media"})
+        finally:
+            db.close()
+        self.addCleanup(self.remove_index)
+
+    def remove_index(self):
+        db = core.connect()
+        try:
+            with db:
+                db.execute("DELETE FROM fidx WHERE mount IN (91,92)")
+                db.execute("DELETE FROM fdir WHERE mount IN (91,92)")
+        finally:
+            db.close()
+
+    def test_child_folders_and_category_totals_follow_scope(self):
+        with mock.patch.object(analyze.core, "file_mounts", return_value=self.mounts), \
+                mock.patch.object(analyze.core, "mount", return_value=self.mounts[0]):
+            root = analyze.tree({"storage": "1", "mount": "all"})
+            folder = analyze.tree({"storage": "1", "mount": "91", "path": "/media"})
+        self.assertEqual(root["self"]["bytes"], 187)
+        self.assertEqual([(r["mount"], r["path"], r["size"]) for r in root["folders"]],
+                         [(91, "/media", 120), (92, "/media", 64), (91, "/media-old", 3)])
+        self.assertEqual(root["folders"][0]["cats"], {"image": 96, "other": 24})
+        self.assertEqual([r["path"] for r in folder["folders"]], ["/media/gallery"])
+        self.assertEqual(folder["self"]["categories"], {"image": {"bytes": 96, "files": 1},
+                                                        "other": {"bytes": 24, "files": 2}})
+        self.assertEqual([r["size"] for r in folder["nodes"]], [96, 20, 4])
+
+    def test_category_listing_matches_canonical_folder_mix(self):
+        with mock.patch.object(analyze, "mounts_for", return_value=self.mounts[:1]), \
+                mock.patch.object(analyze, "origin_hits", return_value={}):
+            listed = analyze.listing({"kind": "cat", "value": "other", "mount": "91", "path": "/media"})
+            extensionless = analyze.listing({"kind": "ext", "value": "", "mount": "91"})
+        self.assertEqual(listed["bytes"], 24)
+        self.assertEqual([r["path"] for r in listed["rows"]], ["/media/sample.bin", "/media/README"])
+        self.assertEqual([r["path"] for r in extensionless["rows"]], ["/media/README"])
+
+    def test_overview_cache_respects_completed_scan_timestamp(self):
+        with mock.patch.dict(analyze._ov, clear=True), \
+                mock.patch.object(analyze, "_overview", side_effect=[{"scan": "old"}, {"scan": "new"}]), \
+                mock.patch.object(analyze.time, "time", side_effect=[10, 11, 12]):
+            self.assertEqual(analyze.overview({}), {"scan": "old"})
+            self.assertEqual(analyze.overview({"since": "10.5"}), {"scan": "new"})
+            self.assertEqual(analyze.overview({"since": "10.5"}), {"scan": "new"})
 
 
 class MailBudgetTests(unittest.TestCase):

@@ -1,15 +1,15 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-appearance="{{STATS_APPEARANCE}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta name="color-scheme" content="light">
 <title>{{SITE}} · Network statistics</title>
 <meta name="description" content="Live, anonymised traffic and health statistics for the {{SITE}} CDN.">
 <link rel="icon" href="/favicon.ico">
-<link rel="preload" href="/fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin>
+<script src="{{path:boot.js}}" integrity="{{sri:boot.js}}"></script>
 <link rel="stylesheet" href="{{path:styles.css}}" integrity="{{sri:styles.css}}">
+<link rel="stylesheet" href="{{path:themes.css}}" integrity="{{sri:themes.css}}">
 <link rel="stylesheet" href="{{path:dashboard.css}}" integrity="{{sri:dashboard.css}}">
 </head>
 <body>
@@ -24,7 +24,7 @@
       <button type="button" data-range="30d" aria-pressed="false">30 days</button>
     </div>
   </header>
-  <div class="banner" id="banner" role="alert">Statistics are temporarily unavailable — retrying.</div>
+  <div class="banner" id="banner" role="alert">Statistics are temporarily unavailable – retrying.</div>
   <noscript><div class="banner show">This page needs JavaScript to draw the statistics.</div></noscript>
   <section class="kpis" id="kpis" aria-label="Key figures"></section>
   <div class="live" id="live"></div>
@@ -43,8 +43,8 @@
     </section>
   </main>
   <footer>
-    <p><b class="h8">About these numbers.</b> Counted at our origin server and aggregated before publication. No IP addresses, user agents, referrers or file paths ever reach this page — the service that renders it has no access to them, and this page loads nothing from any third party. Countries, edge locations and folders are only named once at least <span id="kanon">3</span> different visitors were seen; everything else is folded into “other”. Error figures leave out probes, requests from blocked addresses and clients flagged as scanners or fake crawlers; request totals include everything. Cached hits served by Cloudflare never reach the origin, so edge totals are shown separately where available.</p>
-    <p id="updated" class="small">—</p>
+    <p><b class="h8">About these numbers.</b> Counted at our origin server and aggregated before publication. No IP addresses, user agents, referrers or file paths ever reach this page – the service that renders it has no access to them, and this page loads nothing from any third party. Countries, edge locations and folders are only named once at least <span id="kanon">3</span> different visitors were seen; everything else is folded into “other”. Error figures leave out probes, requests from blocked addresses and clients flagged as scanners or fake crawlers; request totals include everything. Cached hits served by Cloudflare never reach the origin, so edge totals are shown separately where available.</p>
+    <p id="updated" class="small">–</p>
   </footer>
 </div>
 <script src="{{path:app.js}}" integrity="{{sri:app.js}}" defer></script>

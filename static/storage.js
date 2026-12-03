@@ -7,15 +7,22 @@ Object.assign(S, {
   fmount: store.get('fmount', 1), fgrid: store.get('fgrid', false), ftree: store.get('ftree', false), ftreeExpanded: new Set(['/']), fq: '', clip: null, finsTab: 'details',
   fOffset: Math.max(0, Math.floor(Number(store.get('fOffset', 0)) || 0)), fPageSize: Number(store.get('fPageSize', 250)) || 250,
   upMount: store.get('upMount', 1), upPath: store.get('upPath', '/'), upPolicy: store.get('upPolicy', 'ask'),
-  anMount: store.get('anMount', 'all'), anPath: '/', anTab: 'types', editor: null, picker: null, resumeFor: null,
+  anMount: store.get('anMount', 'all'), anPath: '/', anTab: 'extensions', editor: null, picker: null, resumeFor: null,
 });
 if (![100, 250, 500].includes(S.fPageSize)) S.fPageSize = 250;
 S.sort.files = S.sort.files || 'name';
 S.sortDir = S.sortDir || { files: 1 };
-Object.assign(D, { drives: null, uploadsSrv: null, an: null, anTree: null, anList: null, dupes: null, jobs: null, me: null,
+Object.assign(D, { drives: null, uploadsSrv: null, an: null, anTree: null, anList: null, dupes: null, jobs: null,
   fsearch: null, info: null, vers: null, filePreview: null, folderTree: Object.create(null) });
 const MiB = 1048576;
 const UPCFG = { chunk: 32 * MiB, parallel: 3 };
+window.syncUploadCfg = () => {
+  if (D.me?.upload) {
+    UPCFG.chunk = Math.max(1, Math.min(95, D.me.upload.chunk_mb)) * MiB;
+    UPCFG.parallel = Math.max(1, Math.min(8, D.me.upload.parallel));
+  }
+};
+window.syncUploadCfg();
 // one palette for every chart: a hue per file type at the same lightness and chroma, so no colour shouts
 const CAT_COLOR = { image: 'oklch(0.66 0.14 250)', video: 'oklch(0.66 0.15 25)', audio: 'oklch(0.66 0.14 300)', document: 'oklch(0.72 0.14 85)',
   archive: 'oklch(0.66 0.12 195)', web: 'oklch(0.66 0.14 150)', page: 'oklch(0.66 0.14 150)', font: 'oklch(0.68 0.13 350)', '3d': 'oklch(0.7 0.14 55)',
@@ -30,9 +37,7 @@ const rawUrl = (mount, path, dl, ver) => `/api/files/raw?mount=${mount}&path=${e
 const thumbUrl = (mount, path, w) => `/api/files/thumb?mount=${mount}&path=${enc(path)}&w=${w || 240}`;
 const served = () => (D.drives?.served || []);
 const mountName = (id) => (served().find((m) => m.mount === +id) || {}).name || 'drive ' + id;
-const isRootAccount = () => ['root', 'admin'].includes(D.me?.role);
-// account-wide capability (/api/me lists exactly what the server allows)
-const hasCap = (cap) => !!D.me && (isRootAccount() || (D.me.capabilities || []).includes(cap));
+// isRootAccount() and hasCap(cap) live in app.js (core views need them before this module loads)
 function zoneRoots(mount) {
   if (isRootAccount()) return [{ path: '/', access: 'write', caps: null }];
   return (D.me?.zones || []).filter((z) => +z.mount === +mount).map((z) => ({ path: z.path || '/', access: z.access || 'read', caps: z.effective || [] }));
@@ -80,14 +85,6 @@ async function loadDrives() {
     if (uroot && !pathWithin(S.upPath, uroot.path)) S.upPath = uroot.path;
   } catch { /* shown by the views */ }
 }
-async function loadMe() {
-  try {
-    D.me = await get('/api/me');
-    UPCFG.chunk = Math.max(1, Math.min(95, D.me.upload.chunk_mb)) * MiB;
-    UPCFG.parallel = Math.max(1, Math.min(8, D.me.upload.parallel));
-  } catch { /* defaults */ }
-}
-
 /* ================================================================== file manager */
 
 let filesSig = '';
@@ -165,11 +162,11 @@ function crumbs(parts, act = 'fgo') {
   const root = activeZoneRoot(S.fpath, S.fmount).path;
   const base = root.split('/').filter(Boolean), tail = parts.slice(base.length);
   let current = root;
-  return `<span class="crumbs"><button data-act="${act}" data-arg="${esc(root)}" title="Your storage zone">${esc(mountName(S.fmount))}${root !== '/' ? ' · ' + esc(root) : ''}</button>` +
+  return `<span class="crumbs" data-pv="file"><button data-act="${act}" data-arg="${esc(root)}" title="Your storage zone">${esc(mountName(S.fmount))}${root !== '/' ? ' · ' + esc(root) : ''}</button>` +
     tail.map((p) => { current = joinPath(current, p); return `<span class="dim">/</span><button data-act="${act}" data-arg="${esc(current)}" data-dropdir="${esc(current)}">${esc(p)}</button>`; }).join('') + '</span>';
 }
 function vFiles() {
-  if (!D.drives) return loading('Loading drives…');
+  if (!D.drives) return loading('Reading mounted storage drives', { source: 'files zone registry', detail: 'Fetching configured drives, online health, zone roots and permissions' });
   const roots = zoneRoots(S.fmount), root = activeZoneRoot(S.fpath, S.fmount).path;
   const tabs = served().map((m) => `<button class="pill ${m.mount === +S.fmount ? 'on' : ''}" data-act="fmount" data-arg="${m.mount}" title="${esc(m.path || (m.zone_roots || []).map((z) => z.path).join(', '))}">${esc(m.name)}${m.online === false ? ' · offline' : ''}</button>`).join('');
   const zoneTabs = roots.length > 1 ? `<span class="zone-tabs">${roots.map((z) => `<button class="pill ${z.path === root ? 'on' : ''}" data-act="fgo" data-arg="${esc(z.path)}" title="${esc(z.caps ? 'Allowed here: ' + z.caps.map((c) => c.replace('files.', '')).join(', ') : 'Full access')}">${esc(z.path)}</button>`).join('')}</span>` : '';
@@ -209,7 +206,7 @@ function vFiles() {
     </div></div>`;
   let body;
   if (S.fq && D.fsearch) body = searchBody();
-  else if (!F) body = loading('Opening folder…');
+  else if (!F) body = loading('Listing folder contents', { source: 'filesystem directory scan', rangeLabel: mountName(S.fmount), detail: 'Reading entries, metadata and rules for ' + (S.fpath || '/') });
   else body = S.fgrid ? gridBody() : listBody();
   if (S.ftree) ensureFolderTree();
   // the inspector is a resizable side panel (layout.js); its default grows with the window instead of a fixed 340 px
@@ -225,14 +222,14 @@ function listBody() {
   const rows = [];
   for (const d of dirs) {
     const p = joinPath(S.fpath, d.name);
-    rows.push({ cells: [hcell(`<span class="fico dir"></span>${esc(d.name)}`, 'h800'), cell(d.size == null ? '—' : fmt.bytes(d.size), 'r dim', d.files != null ? fmt.n(d.files) + ' files' : ''),
-      cell(fmt.dt(d.mtime), 'dim'), cell('folder', 'dim'), hcell(accessBadge(d.access)), cell(d.hits ? fmt.n(d.hits) : '—', 'r'), cell(d.sent ? fmt.bytes(d.sent) : '—', 'r dim'), cell('', '')],
+    rows.push({ cells: [hcell(`<span class="fico dir"></span>${esc(d.name)}`, 'h800'), cell(d.size == null ? '–' : fmt.bytes(d.size), 'r dim', d.files != null ? fmt.n(d.files) + ' files' : ''),
+      cell(fmt.dt(d.mtime), 'dim'), cell('folder', 'dim'), hcell(accessBadge(d.access)), cell(d.hits ? fmt.n(d.hits) : '–', 'r'), cell(d.sent ? fmt.bytes(d.sent) : '–', 'r dim'), cell('', '')],
       cls: 'click' + (S.fsel.has(d.name) ? ' sel' : '') + (d.hidden ? ' hid' : ''),
       attrs: `data-act="fsel" data-arg="${esc(d.name)}" data-menu="fitem" data-arg2="${esc(d.name)}" draggable="true" data-drag="${esc(d.name)}" data-dropdir="${esc(p)}"` });
   }
   for (const f of fl) {
     rows.push({ cells: [hcell(`<span class="fico ${esc(f.cat)}"></span>${esc(f.name)}`, '', f.name), cell(fmt.bytes(f.size), 'r'), cell(fmt.dt(f.mtime), 'dim'),
-      cell(f.cat, 'dim'), hcell(accessBadge(f.access)), cell(f.hits ? fmt.n(f.hits) : '—', 'r' + (f.hits ? ' h800' : ' dim')), cell(f.sent ? fmt.bytes(f.sent) : '—', 'r dim'), hcell(extras(f))],
+      cell(f.cat, 'dim'), hcell(accessBadge(f.access)), cell(f.hits ? fmt.n(f.hits) : '–', 'r' + (f.hits ? ' h800' : ' dim')), cell(f.sent ? fmt.bytes(f.sent) : '–', 'r dim'), hcell(extras(f))],
       cls: 'click' + (S.fsel.has(f.name) ? ' sel' : '') + (f.hidden ? ' hid' : ''),
       attrs: `data-act="fsel" data-arg="${esc(f.name)}" data-menu="fitem" data-arg2="${esc(f.name)}" draggable="true" data-drag="${esc(f.name)}"` });
   }
@@ -289,7 +286,7 @@ function trashBody() {
   }));
   return `<div class="tbar"><span class="h800" style="font-size:13px">Trash · ${esc(mountName(S.fmount))}</span><span class="small dim">${T ? fmt.n(T.items.length) + ' items · ' + esc(fmt.bytes(T.bytes)) : ''} · their URLs answer 403 until restored, and 404 once the trash is emptied</span>
     <div class="grow"></div><button class="pill danger" data-act="femptytrash" ${T && T.items.length ? '' : 'disabled'}>Empty trash</button></div>` + purgeWarning(T?.cdn) +
-    (T ? table('trash', [{ t: 'Original path', w: 420 }, { t: 'Size', w: 120, a: 'r' }, { t: 'Deleted', w: 120 }, { t: 'By', w: 90 }, { t: 'History', w: 110 }, { t: '', w: 90 }], rows, { empty: 'The trash is empty.' }) : loading());
+    (T ? table('trash', [{ t: 'Original path', w: 420 }, { t: 'Size', w: 120, a: 'r' }, { t: 'Deleted', w: 120 }, { t: 'By', w: 90 }, { t: 'History', w: 110 }, { t: '', w: 90 }], rows, { empty: 'The trash is empty.' }) : loading('Reading drive trash index', { source: 'trash metadata store', rangeLabel: mountName(S.fmount), detail: 'Listing soft-deleted files, sizes and recoverable version batches' }));
 }
 function fileInspector(f) {
   const path = joinPath(S.fpath, f.name);
@@ -305,12 +302,17 @@ function fileInspector(f) {
   else if (f.text && f.size > 2 * MiB) prev = '<div class="preview-empty">No preview for text files over 2 MiB.</div>';
   else if (f.text) prev = '<div class="preview-empty">Loading preview…</div>';
   const I = D.info && D.info.path === path ? D.info : null;
-  const kv = (pairs) => `<div class="kv">${pairs.filter(Boolean).map(([k, v]) => `<span>${esc(k)}</span><span>${v && v.html ? v.html : esc(v ?? '—')}</span>`).join('')}</div>`;
+  const kv = (pairs) => `<div class="kv">${pairs.filter(Boolean).map(([k, v]) => `<span>${esc(k)}</span><span>${v && v.html ? v.html : esc(v ?? '–')}</span>`).join('')}</div>`;
   const tab = S.finsTab;
+  const pubUrl = (D.me?.image_compress !== false && /\.(jpe?g|png|webp|gif|bmp|tiff?|avif)$/i.test(f.name)
+    && !/[?&](nocompress|fm|f|_v)(=|&|$)/.test(f.url))
+    ? `${f.url}${f.url.includes('?') ? '&' : '?'}fm=${encodeURIComponent(D.me?.image_format || 'webp')}` : f.url;
   let body = '';
-  if (tab === 'versions') {
+  if (tab === 'metadata') {
+    body = fileMetadataPanel(f, path);
+  } else if (tab === 'versions') {
     const V = D.vers && D.vers.path === path ? D.vers : null;
-    body = !V ? loading('Loading versions…') : `<div class="kv cols-1-auto"><span><b>current</b> · ${esc(fmt.bytes(V.current?.size))} · ${esc(fmt.dt(V.current?.mtime))}</span><span></span>
+    body = !V ? loading('Reading version snapshots', { source: 'file versions history', detail: 'Listing preserved revisions and sizes for ' + f.name }) : `<div class="kv cols-1-auto"><span><b>current</b> · ${esc(fmt.bytes(V.current?.size))} · ${esc(fmt.dt(V.current?.mtime))}</span><span></span>
       ${(V.versions || []).map((v) => `<span>v${v.n} · ${esc(fmt.bytes(v.size))} · ${esc(fmt.dt(v.created))} <span class="dim">${esc(v.note || '')}</span></span>
         <span><button class="link" data-act="fvdl" data-arg="${v.n}">download</button> · <button class="link" data-act="fvcopy" data-arg="${esc(v.url)}">link</button> · <button class="link" data-act="fvrestore" data-arg="${v.n}">restore</button> · <button class="link" data-act="fvdel" data-arg="${v.n}">delete</button></span>`).join('') || '<span class="dim">No earlier versions yet. Replacing or editing the file keeps one.</span><span></span>'}
       </div><div class="small dim px-16 pt-0 pb-12">Public link to an old version: add <code>?ver=N</code> to the file URL.</div>`;
@@ -334,7 +336,7 @@ function fileInspector(f) {
   } else {
     const img = I && I.image && !I.image.error ? `${I.image.width} × ${I.image.height} ${I.image.format || ''}${I.image.frames > 1 ? ' · ' + I.image.frames + ' frames' : ''}` : null;
     const daily = I && I.daily && I.daily.length ? { html: `<span class="bars-mini">${I.daily.map((d) => `<i title="${esc(d.d)}: ${d.c}" style="height:${Math.max(8, share(d.c, Math.max(...I.daily.map((x) => x.c)))).toFixed(0)}%"></i>`).join('')}</span>` } : 'no hits in 30 days';
-    body = kv([['Public URL', { html: `<a class="link" href="${esc(f.url)}" target="_blank" rel="noopener">${esc(f.url)}</a>` }], ['Modified', fmt.dt(f.mtime)],
+    body = kv([['Public URL', { html: `<a class="link" href="${esc(pubUrl)}" target="_blank" rel="noopener">${esc(pubUrl)}</a>` }], ['Modified', fmt.dt(f.mtime)],
       img && ['Image', img], ['Hits by day', daily], ['Last hit', f.last ? fmt.ago(f.last) : 'never (30 d, origin)'],
       I && I.referrers && I.referrers.length && ['Referrers', I.referrers.map((r) => r.k + ' ×' + r.c).join(', ')],
       ['SHA-256', I && I.sha256 ? I.sha256 : { html: '<button class="link" data-act="fhash">compute</button>' }],
@@ -348,10 +350,10 @@ function fileInspector(f) {
       <h5 class="fins-name" title="${esc(f.name)}">${esc(f.name)}</h5>
       <div class="small dim break-all">${esc(mountName(S.fmount))} · ${esc(path)}</div>
       <div class="inspector-actions">
-        <button class="btn btn-primary" data-act="fopenurl" data-arg="${esc(f.url)}">${icon('external-link', 'sm')} Open ↗</button>
+        <button class="btn btn-primary" data-act="fopenurl" data-arg="${esc(pubUrl)}">${icon('external-link', 'sm')} Open ↗</button>
         <button class="btn btn-secondary" data-act="fpreview">${icon('eye', 'sm')} Preview</button>
         <button class="btn btn-secondary" data-act="fshare">${icon('share-2', 'sm')} Share…</button>
-        <button class="btn btn-secondary" data-act="fcopy" data-arg="${esc(f.url)}">${icon('copy', 'sm')} Copy link</button>
+        <button class="btn btn-secondary" data-act="fcopy" data-arg="${esc(pubUrl)}">${icon('copy', 'sm')} Copy link</button>
         <button class="btn btn-secondary" data-act="fdownload">${icon('download', 'sm')} Download</button>
         ${f.text ? `<button class="btn btn-secondary" data-act="fedit">${icon('pencil', 'sm')} Edit</button>` : ''}
       </div>
@@ -359,11 +361,11 @@ function fileInspector(f) {
     ${prev ? `<div class="preview">${prev}</div>` : ''}
     <div class="stats2">
       <div><div class="cap">Size</div><div class="v">${esc(fmt.bytes(f.size))}</div></div>
-      <div><div class="cap">Versions</div><div class="v">${f.versions ? f.versions + ' earlier' : '—'}</div></div>
+      <div><div class="cap">Versions</div><div class="v">${f.versions ? f.versions + ' earlier' : '–'}</div></div>
       <div><div class="cap">Hits · 30 d</div><div class="v">${esc(fmt.n(f.hits))}</div></div>
       <div><div class="cap">Sent · 30 d</div><div class="v">${esc(fmt.bytes(f.sent))}</div></div>
     </div>
-    <div class="tabs">${['details', 'versions', 'access', 'links', 'preview'].map((t) => `<button class="${tab === t ? 'on' : ''}" data-act="finstab" data-arg="${t}">${t === 'preview' ? 'embed' : t}</button>`).join('')}</div>
+    <div class="tabs">${['details', 'metadata', 'versions', 'access', 'links', 'preview'].map((t) => `<button class="${tab === t ? 'on' : ''}" data-act="finstab" data-arg="${t}">${t === 'preview' ? 'embed' : t}</button>`).join('')}</div>
     <div class="fins-body">${body}</div>
   </aside>`;
 }
@@ -396,7 +398,7 @@ function folderInspector(d) {
   const imgs = fl.filter((f) => f.cat === 'image').slice(0, 8);
   const entry = (x, isDir) => `<div class="logline pointer" data-act="${isDir ? 'fgo' : 'freveal'}" data-arg="${esc(joinPath(path, x.name))}" title="${esc(isDir ? 'Open ' + x.name : 'Show ' + x.name)}">
       <span class="ell"><span class="fico ${isDir ? 'dir' : esc(x.cat)}"></span>${esc(x.name)}</span><span>${isDir ? (x.files != null ? fmt.n(x.files) + ' files' : 'folder') : esc(fmt.bytes(x.size))}</span></div>`;
-  const list = !P || P.loading ? '<div class="empty">Loading…</div>' : P.error ? `<div class="empty hot">${esc(P.error)}</div>`
+  const list = !P || P.loading ? `<div class="empty loading">${icon('loader-circle', 'sm spin')}Loading…</div>` : P.error ? `<div class="empty hot">${esc(P.error)}</div>`
     : (dirs.map((x) => entry(x, true)).join('') + fl.map((x) => entry(x, false)).join('')) || '<div class="empty">Empty folder.</div>';
   return `<aside class="aside finspector" data-scroll="finspector-all">
     <div class="insp-head">
@@ -412,8 +414,8 @@ function folderInspector(d) {
       </div>
     </div>
     <div class="stats2">
-      <div><div class="cap">Size</div><div class="v">${d.size != null ? esc(fmt.bytes(d.size)) : '—'}</div></div>
-      <div><div class="cap">Files</div><div class="v">${d.files != null ? esc(fmt.n(d.files)) : '—'}</div></div>
+      <div><div class="cap">Size</div><div class="v">${d.size != null ? esc(fmt.bytes(d.size)) : '–'}</div></div>
+      <div><div class="cap">Files</div><div class="v">${d.files != null ? esc(fmt.n(d.files)) : '–'}</div></div>
       <div><div class="cap">Hits · 30 d</div><div class="v">${esc(fmt.n(d.hits))}</div></div>
       <div><div class="cap">Modified</div><div class="v">${esc(fmt.ago(d.mtime))}</div></div>
     </div>
@@ -500,7 +502,7 @@ function folderAside() {
     <div class="sect"><span class="cap">Library · ${inv ? fmt.n(inv.files) + ' files' : 'scanning'}</span><span class="small dim">${inv ? esc(fmt.bytes(inv.bytes)) : ''}</span></div>
     <div class="px-16 pt-0 pb-6 flex-none">${(inv?.cats || []).slice(0, 6).map((c) => gauge(c.k + ' · ' + fmt.n(c.c), fmt.bytes(c.b), share(c.b, inv.bytes), 101)).join('')}</div>
     <div class="sect"><span class="cap">Activity</span></div>
-    <div class="loglines" data-scroll="faside">${act.map((l) => `<div class="logline"><span title="${esc(l.a)}">${esc(l.a)}</span><span>${esc(l.b)}</span></div>`).join('') || '<div class="logline"><span>—</span><span></span></div>'}</div>
+    <div class="loglines" data-scroll="faside">${act.map((l) => `<div class="logline"><span title="${esc(l.a)}">${esc(l.a)}</span><span>${esc(l.b)}</span></div>`).join('') || '<div class="logline"><span>–</span><span></span></div>'}</div>
     ${active.length ? '' : ''}
 
   </aside>`;
@@ -508,8 +510,57 @@ function folderAside() {
 
 /* ---- selection + navigation */
 
+let fileMetaErr = '', fileMetaBusy = false;
+function fileMetadataPanel(f, path) {
+  const M = D.fileMeta && D.fileMeta.mount === S.fmount && D.fileMeta.path === path ? D.fileMeta : null;
+  if (!M && !fileMetaErr) {
+    return loading('Inspecting embedded metadata', { source: 'file metadata inspector', detail: 'Reading EXIF, XMP, container and document properties for ' + f.name });
+  }
+  if (!M) {
+    return `<div class="empty">${esc(fileMetaErr)} <button class="pill" data-act="fmetaRetry">Retry</button></div>`;
+  }
+  const canEdit = fcan('files.edit', path);
+  const p = M.policy || {};
+  const loc = M.location;
+  const hasCoords = loc && typeof loc.lat === 'number' && typeof loc.lon === 'number' && Number.isFinite(loc.lat) && Number.isFinite(loc.lon);
+  const osmUrl = hasCoords ? `https://www.openstreetmap.org/?mlat=${loc.lat.toFixed(6)}&mlon=${loc.lon.toFixed(6)}#map=14/${loc.lat.toFixed(6)}/${loc.lon.toFixed(6)}` : '';
+  const policyHtml = M.category === 'audio'
+    ? `<div class="fmd-note small">Audio album art and music tags are preserved automatically when transcoding (except HLS live stream segments).</div>`
+    : `<div class="fmd-policy">
+        <div class="fmd-pol-head"><span class="cap">Serving Policy</span><span class="pill ${p.is_override ? 'on' : ''}">${p.is_override ? 'Per-file override' : 'Site defaults'}</span>${p.is_override && canEdit ? '<button type="button" class="pill" data-act="fmetaPolicyReset">Reset to site defaults</button>' : ''}</div>
+        <label class="fmd-toggle"><span><b>Keep Metadata</b><small class="dim">Serve embedded metadata as-is (off strips &amp; stamps CDN info)</small></span><span class="sw"><input type="checkbox" id="fmd_keep_meta" data-change="fmetaPolicy"${p.keep_metadata ? ' checked' : ''}${canEdit && !fileMetaBusy ? '' : ' disabled'} aria-label="Keep Metadata for this file"><b></b></span></label>
+        <label class="fmd-toggle"><span><b>Keep Location Data</b><small class="dim">Preserve GPS / city / country tags when serving</small></span><span class="sw"><input type="checkbox" id="fmd_keep_loc" data-change="fmetaPolicy"${p.keep_location ? ' checked' : ''}${canEdit && !fileMetaBusy ? '' : ' disabled'} aria-label="Keep Location Data for this file"><b></b></span></label>
+      </div>`;
+  const locHtml = M.has_location ? `<div class="fmd-alert">
+    <div><b>Location metadata detected</b>${hasCoords ? ` · <span class="mono">${loc.lat.toFixed(5)}, ${loc.lon.toFixed(5)}</span>` : ''}<div class="small dim">${p.keep_location ? 'Currently allowed on serve by policy.' : (M.scrubbable ? 'Stripped automatically when served to visitors.' : 'Embedded on disk; strip directly below.')}</div></div>
+    ${osmUrl ? `<a class="pill" href="${esc(osmUrl)}" target="_blank" rel="noopener noreferrer">${icon('external-link', 'sm')} Map</a>` : ''}
+  </div>` : '';
+  const artHtml = M.has_album_art && M.album_art ? `<div class="fmd-art small"><b>Album art embedded</b> · ${esc(M.album_art.mime || 'image')}${M.album_art.width ? ` · ${M.album_art.width} × ${M.album_art.height}` : ''}${M.album_art.size ? ` · ${esc(fmt.bytes(M.album_art.size))}` : ''}</div>` : '';
+  const entries = M.entries || [];
+  const entriesHtml = entries.length
+    ? `<div class="fmd-table-wrap"><table class="tbl fmd-tbl"><thead><tr><th>Group</th><th>Field</th><th>Value</th></tr></thead><tbody>${entries.map(e =>
+        `<tr class="${e.is_location ? 'fmd-loc-row' : ''}"><td><span class="pill">${esc(e.source)}</span></td><td class="mono small">${esc(e.key)}${e.is_location ? ' <span class="pill danger">LOC</span>' : ''}</td><td class="small break-all">${esc(e.value)}</td></tr>`
+      ).join('')}</tbody></table></div>`
+    : '<div class="small dim px-16 py-8">No embedded metadata tags found in this file.</div>';
+  const efList = M.editable_fields || [];
+  const editorHtml = M.editable ? `<div class="fmd-editor">
+    <div class="fmd-pol-head"><span class="cap">Metadata Editor (${esc((M.format || '').toUpperCase())})</span>${!canEdit ? '<span class="small dim">Read-only permission</span>' : ''}</div>
+    <div class="fmd-fields">${efList.map(ef => `<label class="fmd-field"><span class="small">${esc(ef.label)}</span><input class="input fmd-edit-input" data-field="${esc(ef.key)}" value="${esc(ef.value ?? '')}" maxlength="300"${canEdit ? '' : ' disabled'}></label>`).join('')}</div>
+    ${canEdit ? `<div class="act-row"><button type="button" class="btn btn-primary" data-act="fmetaSave">Save metadata</button>${M.has_location ? '<button type="button" class="btn btn-secondary" data-act="fmetaStripLoc">Strip location now</button>' : ''}<button type="button" class="btn btn-secondary danger" data-act="fmetaScrubAll">Scrub all metadata now</button></div><div class="small dim">Editing updates the file on disk and keeps the previous copy in Versions.</div>` : ''}
+  </div>` : '<div class="small dim px-16 pb-12">Direct in-place metadata editing is not available for this file format.</div>';
+  return `<div class="fmd-panel">${policyHtml}${locHtml}${artHtml}<div class="fmd-sec"><span class="cap">Extracted Tags (${entries.length})</span></div>${entriesHtml}${editorHtml}</div>`;
+}
+async function loadFileMetadata(path) {
+  fileMetaErr = '';
+  try {
+    const r = await get(`/api/files/metadata?mount=${S.fmount}&path=${enc(path)}`);
+    if (S.fsel.size === 1 && joinPath(S.fpath, [...S.fsel][0]) === path) { D.fileMeta = r; render(true); }
+  } catch (e) {
+    if (S.fsel.size === 1 && joinPath(S.fpath, [...S.fsel][0]) === path) { fileMetaErr = e.message; render(true); }
+  }
+}
 async function loadInfo(path) {
-  D.info = null; D.vers = null;
+  D.info = null; D.vers = null; D.fileMeta = null; fileMetaErr = '';
   try {
     const i = await get(`/api/files/info?mount=${S.fmount}&path=${enc(path)}`);
     if (S.fsel.size === 1 && joinPath(S.fpath, [...S.fsel][0]) === path) { D.info = i; render(true); }
@@ -586,7 +637,7 @@ Object.assign(ACT, {
     } else { S.fsel = new Set([name]); S.fanchor = name; }
     S.finsTab = S.fsel.size === 1 ? S.finsTab : 'details';
     render(true);
-    if (S.fsel.size === 1 && fileByName(name)) { loadInfo(joinPath(S.fpath, name)); loadFilePreview(joinPath(S.fpath, name), fileByName(name)); if (S.finsTab === 'versions') loadVersions(joinPath(S.fpath, name)); }
+    if (S.fsel.size === 1 && fileByName(name)) { const jp = joinPath(S.fpath, name); loadInfo(jp); loadFilePreview(jp, fileByName(name)); if (S.finsTab === 'versions') loadVersions(jp); if (S.finsTab === 'metadata') loadFileMetadata(jp); }
     if (S.fsel.size === 1 && dirByName(name) && !(D.peek && D.peek.path === joinPath(S.fpath, name))) loadPeek(joinPath(S.fpath, name));
   },
   fsmart() {
@@ -595,7 +646,7 @@ Object.assign(ACT, {
       (smartCfg().home && smartCfg().root_to_home ? ' (drive-root uploads still go to ' + smartCfg().home.path + ')' : ''));
     render(true);
   },
-  finstab(t) { S.finsTab = t; render(true); const n = one(); if (n && t === 'versions') loadVersions(joinPath(S.fpath, n)); },
+  finstab(t) { S.finsTab = t; render(true); const n = one(); if (n && t === 'versions') loadVersions(joinPath(S.fpath, n)); if (n && t === 'metadata') loadFileMetadata(joinPath(S.fpath, n)); },
   fopen(name) {
     if (dirByName(name)) return ACT.fgo(joinPath(S.fpath, name));
     const f = fileByName(name);
@@ -617,11 +668,11 @@ Object.assign(ACT, {
     const P = S.fpreview;
     if (!P) return;
     const f = fileByName(P.name);
-    const url = f && f.access === 'public' && /^https:\/\/[a-z0-9.-]+\//i.test(f.url) ? f.url : rawUrl(S.fmount, P.path);
-    window.open(url, '_blank', 'noopener');
+    const url = f && f.access === 'public' ? (safeUrl(f.url) || rawUrl(S.fmount, P.path)) : rawUrl(S.fmount, P.path);
+    window.open(url, '_blank', 'noopener,noreferrer');
   },
   fpick(id) { $('#' + id).click(); },
-  fopenurl(url) { if (/^https:\/\/[a-z0-9.-]+\//i.test(url)) window.open(url, '_blank', 'noopener'); },
+  fopenurl(url) { const u = safeUrl(url); if (u) window.open(u, '_blank', 'noopener,noreferrer'); },
   fcopy(url) { copy(url, 'link'); },
   fvcopy(url) { copy(url, 'version link'); },
   fvdl(n) { const f = one(); if (f) download(rawUrl(S.fmount, joinPath(S.fpath, f), true, n)); },
@@ -709,6 +760,80 @@ Object.assign(ACT, {
     openRuleEditor({ action, mount: S.fmount, patterns: [p], name: ({ hide: 'Hide ', deny: 'Forbid ', password: 'Password: ', signed: 'Signed only: ', download: 'Download: ' }[action] || '') + f, purge: true });
   },
   fsearchclear() { S.fq = ''; S.fOffset = 0; store.set('fOffset', 0); D.fsearch = null; render(true); },
+  fmetaRetry() { const n = one(); if (n) loadFileMetadata(joinPath(S.fpath, n)); },
+  async fmetaPolicy(_, el) {
+    const n = one(); if (!n || fileMetaBusy) return;
+    const path = joinPath(S.fpath, n);
+    const insp = el?.closest?.('.finspector') || document;
+    const km = !!insp.querySelector('#fmd_keep_meta')?.checked;
+    const kl = !!insp.querySelector('#fmd_keep_loc')?.checked;
+    fileMetaBusy = true; render(true);
+    try {
+      D.fileMeta = await post('/api/files/metadata/policy', { mount: S.fmount, path, keep_metadata: km, keep_location: kl });
+      D.metadata = null;
+      note('File metadata policy saved');
+    } catch (e) { note(e.message, { err: true }); await loadFileMetadata(path); }
+    finally { fileMetaBusy = false; render(true); }
+  },
+  async fmetaPolicyReset(_, btn) {
+    const n = one(); if (!n || fileMetaBusy) return;
+    const path = joinPath(S.fpath, n);
+    if (btn) btn.disabled = true;
+    fileMetaBusy = true;
+    try {
+      D.fileMeta = await post('/api/files/metadata/policy', { mount: S.fmount, path, reset: true });
+      D.metadata = null;
+      note('Reset to global site metadata policy');
+    } catch (e) { note(e.message, { err: true }); }
+    finally { fileMetaBusy = false; render(true); }
+  },
+  async fmetaSave(_, btn) {
+    const n = one(); if (!n || fileMetaBusy) return;
+    const path = joinPath(S.fpath, n);
+    const insp = btn?.closest?.('.finspector') || document;
+    const fields = {};
+    for (const inp of insp.querySelectorAll('.fmd-edit-input')) {
+      fields[inp.dataset.field] = inp.value;
+    }
+    if (btn) btn.disabled = true;
+    fileMetaBusy = true;
+    try {
+      const r = await post('/api/files/metadata/edit', { mount: S.fmount, path, fields });
+      D.fileMeta = r.metadata; D.vers = null;
+      insp.querySelectorAll('[data-dirty]').forEach(x => { delete x.dataset.dirty; });
+      note('Embedded metadata saved (previous version kept)' + cdnNote(r.cdn));
+      pollFiles(true);
+    } catch (e) { note(e.message, { err: true }); }
+    finally { fileMetaBusy = false; render(true); }
+  },
+  async fmetaStripLoc(_, btn) {
+    const n = one(); if (!n || fileMetaBusy) return;
+    const path = joinPath(S.fpath, n);
+    if (btn) btn.disabled = true;
+    fileMetaBusy = true;
+    try {
+      const r = await post('/api/files/metadata/edit', { mount: S.fmount, path, strip_location: true });
+      D.fileMeta = r.metadata; D.vers = null;
+      note('Location metadata stripped from file' + cdnNote(r.cdn));
+      pollFiles(true);
+    } catch (e) { note(e.message, { err: true }); }
+    finally { fileMetaBusy = false; render(true); }
+  },
+  async fmetaScrubAll(_, btn) {
+    const n = one(); if (!n || fileMetaBusy) return;
+    const path = joinPath(S.fpath, n);
+    const ok = await ask({ kicker: 'Scrub file metadata', title: `Remove all embedded metadata from ${n}?`, ok: 'Scrub metadata', text: 'The previous copy will be preserved in Versions.' });
+    if (!ok) return;
+    if (btn) btn.disabled = true;
+    fileMetaBusy = true;
+    try {
+      const r = await post('/api/files/metadata/edit', { mount: S.fmount, path, strip_all: true });
+      D.fileMeta = r.metadata; D.vers = null;
+      note('All embedded metadata scrubbed' + cdnNote(r.cdn));
+      pollFiles(true);
+    } catch (e) { note(e.message, { err: true }); }
+    finally { fileMetaBusy = false; render(true); }
+  },
 });
 const baseSort = ACT.sort;
 ACT.sort = (arg, el, e) => {
@@ -827,8 +952,8 @@ function lpImageUrl(L) {
 }
 function linkPreviewPanel(path, isDir) {
   const L = D.lp && D.lp.key === lpKey(path) ? D.lp : null;
-  if (!L) { loadLinkPreview(path); return loading('Loading link preview…'); }
-  if (L.loading) return loading('Loading link preview…');
+  if (!L) { loadLinkPreview(path); return loading('Building link preview card', { source: 'sharing meta & rules', detail: 'Resolving OpenGraph title, description and image overrides' }); }
+  if (L.loading) return loading('Building link preview card', { source: 'sharing meta & rules', detail: 'Resolving OpenGraph title, description and image overrides' });
   if (L.error) return `<div class="empty hot">${esc(L.error)}</div>`;
   const M = L.meta, dr = L.draft;
   if (M.native) return '<div class="small dim lp-note">Discord, Slack and the others show pictures, videos and web pages themselves, so Corium adds no card.</div>';
@@ -928,9 +1053,9 @@ OVERLAYS.push(() => {
   return `<div class="palbg" data-act="pickCancel"><div class="dlg picker" data-act="noop">
     <div class="body"><div class="cap">Choose a folder</div><h4>${esc(P.title)}</h4>
       <div class="tbar px-0 py-6 border-0">${served().map((m) => `<button class="pill ${m.mount === +P.mount ? 'on' : ''}" data-act="pickMount" data-arg="${m.mount}">${esc(m.name)}</button>`).join('')}</div>
-      <div class="crumbs mx-0 my-6"><button data-act="pickGo" data-arg="/">${esc(mountName(P.mount))}</button>${parts.map((p, i) => `<span class="dim">/</span><button data-act="pickGo" data-arg="${esc('/' + parts.slice(0, i + 1).join('/'))}">${esc(p)}</button>`).join('')}</div>
+      <div class="crumbs mx-0 my-6" data-pv="file"><button data-act="pickGo" data-arg="/">${esc(mountName(P.mount))}</button>${parts.map((p, i) => `<span class="dim">/</span><button data-act="pickGo" data-arg="${esc('/' + parts.slice(0, i + 1).join('/'))}">${esc(p)}</button>`).join('')}</div>
       <div class="picker-search"><input id="pickSearch" class="input" value="${esc(P.q)}" placeholder="Find a folder here…" aria-label="Find a folder"><button class="pill on" data-act="pickApplySearch">Search</button>${P.q ? '<button class="pill" data-act="pickClearSearch">Clear</button>' : ''}</div>
-      <div class="plist">${P.dirs == null ? '<div class="empty">Loading…</div>' : P.error ? `<div class="empty hot">${esc(P.error)}</div>` : P.dirs.map((d) => `<button data-act="pickGo" data-arg="${esc(joinPath(P.path, d))}"><span class="fico dir"></span>${esc(d)}</button>`).join('') || '<div class="empty">No matching folders here.</div>'}</div>
+      <div class="plist">${P.dirs == null ? `<div class="empty loading">${icon('loader-circle', 'sm spin')}Loading…</div>` : P.error ? `<div class="empty hot">${esc(P.error)}</div>` : P.dirs.map((d) => `<button data-act="pickGo" data-arg="${esc(joinPath(P.path, d))}"><span class="fico dir"></span>${esc(d)}</button>`).join('') || '<div class="empty">No matching folders here.</div>'}</div>
       <div class="picker-pages"><span class="small dim">${P.dirs == null || P.error ? '' : `${fmt.n(P.total ? P.offset + 1 : 0)}–${fmt.n(last)} of ${fmt.n(P.total)} folders`}</span><div class="grow"></div><button class="pill" data-act="pickPage" data-arg="-1" ${P.offset <= 0 ? 'disabled' : ''}>Previous</button><button class="pill" data-act="pickPage" data-arg="1" ${P.offset + P.limit >= P.total ? 'disabled' : ''}>Next</button></div>
       ${P.allowCopy ? `<label class="dlg-check"><input type="checkbox" id="pickcopy" ${P.copy ? 'checked' : ''}> Copy instead of move</label>` : ''}
     </div>
@@ -949,8 +1074,9 @@ Object.assign(ACT, {
   },
   async pickNew() {
     const P = S.picker;
-    const name = prompt('New folder name'); // simple native prompt keeps the picker open underneath
-    if (!name) return;
+    if (!P) return;
+    const name = await ask({ kicker: 'New folder', title: 'Create a folder in ' + (P.path || '/'), input: '', placeholder: 'Folder name', ok: 'Create' });
+    if (!name || !name.trim()) return;
     try { const path = joinPath(P.path, name.trim()); await post('/api/files/mkdir', { mount: P.mount, path }); invalidateFolderTree(path, P.mount); P.path = path; pickerLoad(); } catch (e) { note(e.message); }
   },
   pickOk() { const P = S.picker; S.picker = null; renderOverlay(); P.resolve({ mount: P.mount, path: P.path, copy: !!($('#pickcopy') && $('#pickcopy').checked) }); },
@@ -986,7 +1112,7 @@ Object.assign(ACT, {
   },
   async edClose() {
     const E = S.editor; if (!E) return;
-    if (E.text !== E.orig && !confirm('Discard unsaved changes?')) return;
+    if (E.text !== E.orig && !await ask({ kicker: 'Editor', title: 'Discard unsaved changes?', danger: true, ok: 'Discard' })) return;
     S.editor = null; const el = $('#editor'); if (el) el.remove();
   },
 });
@@ -1004,8 +1130,8 @@ document.addEventListener('keydown', (e) => {
 
 /* ================================================================== Smart-Sorting */
 /* Where uploads land by type, and rewriting a website's references when its files move apart.
-   'home'    — a drive root (or the home itself / one of its type folders): <home>/<type>/…  (D.me.smartsort.home)
-   'project' — any other folder while the Files toggle is on: html stays, <dir>/css, <dir>/js, <dir>/<assets>/<type>/
+   'home'    – a drive root (or the home itself / one of its type folders): <home>/<type>/…  (D.me.smartsort.home)
+   'project' – any other folder while the Files toggle is on: html stays, <dir>/css, <dir>/js, <dir>/<assets>/<type>/
    Dropped folders are asked about: split by type (references rewritten to the files' new public CDN URLs) or kept. */
 
 const SORT_EXT = {
@@ -1208,13 +1334,16 @@ function upPump() {
   liveSoon();
 }
 const TRANSIENT = new Set([0, 408, 422, 425, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524]);
+const UPLOAD_IDLE_MS = 90000;
 function backoff(n) { return Math.min(30000, 1000 * 2 ** n); }
 async function startUpload(u) {
   u.status = 'uploading'; u.t0 = u.t0 || Date.now(); u.err = '';
   if (u.size <= UPCFG.chunk) return singlePut(u);
+  u.initializing = true;
   inflight++;
   try {
-    const s = await post('/api/upload/init', { mount: u.mount, path: u.dest, size: u.size, mtime: u.file.lastModified, name: u.file.name, policy: u.policy, chunk_mb: UPCFG.chunk / MiB });
+    const s = await post('/api/upload/init', { mount: u.mount, path: u.dest, size: u.size, mtime: u.file.lastModified, name: u.file.name, policy: u.policy, chunk_mb: UPCFG.chunk / MiB },
+      { signal: AbortSignal.timeout(UPLOAD_IDLE_MS) });
     if (u.status === 'cancelled' || u.status === 'skipped') {
       if (s.id) await post(`/api/upload/${s.id}/abort`, {}).catch(() => {});
       return;
@@ -1232,19 +1361,30 @@ async function startUpload(u) {
     if (u.status === 'cancelled' || u.status === 'skipped') return;
     if (e.message === 'exists') u.status = 'exists';
     else if (/login/.test(e.message)) return;
-    else { u.status = 'error'; u.err = e.message; }
-  } finally { inflight--; upPump(); }
+    else { u.status = 'error'; u.err = e.name === 'TimeoutError' ? 'Upload preparation timed out. Retry to resume.' : e.message; }
+  } finally { u.initializing = false; inflight--; upPump(); }
 }
 function xhrPut(url, body, onprog, done) {
   const x = new XMLHttpRequest();
   x.open('PUT', url);
   x.setRequestHeader('X-Strata', '1');
   x.setRequestHeader('Content-Type', 'application/octet-stream');
-  x.upload.onprogress = (e) => onprog(e.loaded);
-  x.onload = () => { let j = {}; try { j = JSON.parse(x.responseText || '{}'); } catch { /* not json */ } done(x.status, j); };
-  x.onerror = () => done(0, { error: 'network error' });
-  x.onabort = () => done(-1, { error: 'aborted' });
-  x.send(body);
+  let timer, sent = 0, settled = false;
+  const finish = (st, data) => { if (!settled) { settled = true; clearTimeout(timer); done(st, data); } };
+  const watch = () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      x.onabort = null;
+      x.abort();
+      finish(408, { error: 'no upload progress' });
+    }, UPLOAD_IDLE_MS);
+  };
+  x.upload.onprogress = (e) => { if (e.loaded > sent) { sent = e.loaded; watch(); onprog(sent); } };
+  x.onload = () => { let j = {}; try { j = JSON.parse(x.responseText || '{}'); } catch { /* not json */ } finish(x.status, j); };
+  x.onerror = () => finish(0, { error: 'network error' });
+  x.onabort = () => finish(-1, { error: 'aborted' });
+  watch();
+  try { x.send(body); } catch (e) { queueMicrotask(() => finish(0, { error: e.message })); }
   return x;
 }
 function sendChunk(u, i) {
@@ -1318,14 +1458,20 @@ function renderUploadsLive() {
 }
 function statusText(u) {
   const p = share(sentOf(u), u.size || 1);
-  return { queued: 'queued', 'queued-retry': 'waiting to retry', uploading: u.paused ? 'paused ' + fmt.pct(p) : fmt.pct(p), finishing: 'finishing', done: 'done', skipped: 'skipped (exists)',
-    error: 'failed', exists: 'already exists', cancelled: 'cancelled' }[u.status] || u.status;
+  return { queued: 'queued', 'queued-retry': 'waiting to retry', uploading: u.initializing ? 'preparing' : u.paused ? 'paused ' + fmt.pct(p) : fmt.pct(p), finishing: 'finishing', done: 'done', skipped: 'skipped (exists)',
+    error: 'failed', exists: 'already exists', cancelled: 'cancelled', deleted: 'moved to trash' }[u.status] || u.status;
 }
 function rowActions(u) {
   if (u.status === 'exists') return `<button class="link" data-act="upPolicy" data-arg="${u.id}|replace">replace</button> · <button class="link" data-act="upPolicy" data-arg="${u.id}|rename">keep both</button> · <button class="link" data-act="upSkip" data-arg="${u.id}">skip</button>`;
   if (u.status === 'error') return u.file ? `<button class="link" data-act="upRetry" data-arg="${u.id}">retry</button> · <button class="link" data-act="upCancel" data-arg="${u.id}">remove</button>` : '';
   if (u.status === 'uploading' || u.status === 'queued' || u.status === 'queued-retry') return (u.sess && !u.paused ? `<button class="link" data-act="upPause" data-arg="${u.id}">pause</button> · ` : u.paused ? `<button class="link" data-act="upResume" data-arg="${u.id}">resume</button> · ` : '') + `<button class="link" data-act="upCancel" data-arg="${u.id}">cancel</button>`;
-  if (u.status === 'done' && u.url) return `<button class="link" data-act="fcopy" data-arg="${esc(u.url)}">copy link</button>`;
+  if (u.status === 'done') {
+    const L = (act, label, cls = '') => `<button class="link${cls}" data-act="${act}" data-arg="${u.id}">${label}</button>`;
+    return [u.url ? `<button class="link" data-act="fcopy" data-arg="${esc(u.url)}">copy link</button>` : '',
+      fcan('files.rename', u.dest, u.mount) ? L('upRenameDone', 'rename') : '',
+      fcan('files.move', u.dest, u.mount) ? L('upMoveDone', 'move') : '',
+      fcan('files.delete', u.dest, u.mount) ? L('upDeleteDone', 'delete', ' del') : ''].filter(Boolean).join(' · ');
+  }
   return '';
 }
 function queueRows() {
@@ -1333,17 +1479,17 @@ function queueRows() {
   return U.slice().reverse().slice(0, 300).map((u) => {
     const p = share(sentOf(u), u.size || 1);
     const chunks = u.sess ? `${u.done}/${u.sess.chunks} chunks · ` : '';
-    return `<div class="upq ${u.status === 'error' ? 'err' : u.status}"><div class="row"><span class="ell" title="${esc(u.dest)}"><b>${esc(u.dest.split('/').pop())}</b> <span class="dim">${esc(mountName(u.mount))}:${esc(parentOf(u.dest))}</span></span>
+    return `<div class="upq ${u.status === 'error' ? 'err' : u.status}"><div class="row"><span class="ell" title="${esc(u.dest)}">${u.status === 'deleted' ? icon('trash', 'sm') + ' ' : ''}<b>${esc(u.dest.split('/').pop())}</b> <span class="dim">${esc(mountName(u.mount))}:${esc(parentOf(u.dest))}</span></span>
       <span class="small nowrap">${esc(chunks)}${esc(fmt.bytes(u.size))} · <b>${esc(statusText(u))}</b></span><span class="small nowrap">${rowActions(u)}</span></div>
       ${u.err ? `<div class="small hot">${esc(u.err)}</div>` : ''}<div class="bar2"><i style="width:${(u.status === 'done' ? 100 : p).toFixed(1)}%"></i></div></div>`;
   }).join('');
 }
 function totalsLine() {
-  const act = U.filter((u) => !['done', 'skipped', 'cancelled'].includes(u.status));
+  const act = U.filter((u) => !['done', 'skipped', 'cancelled', 'deleted'].includes(u.status));
   const bytes = act.reduce((a, u) => a + u.size, 0), sent = act.reduce((a, u) => a + sentOf(u), 0);
   const eta = speed.v > 1 ? (bytes - sent) / speed.v : null;
   return act.length ? `${fmt.n(act.length)} active · ${esc(fmt.bytes(sent))} of ${esc(fmt.bytes(bytes))} · ${esc(fmt.rate(speed.v))}${eta != null ? ' · ' + esc(fmt.dur(eta)) + ' left' : ''}`
-    : U.length ? `${fmt.n(U.filter((u) => u.status === 'done').length)} uploaded this session` : 'idle';
+    : U.length ? `${fmt.n(U.filter((u) => u.status === 'done').length)} uploaded this session` : '';
 }
 function miniQueue() {
   const act = U.filter((u) => ['queued', 'queued-retry', 'uploading', 'finishing', 'exists', 'error'].includes(u.status));
@@ -1353,7 +1499,13 @@ function miniQueue() {
 Object.assign(ACT, {
   upPolicy(arg) { const [id, p] = arg.split('|'); const u = U.find((x) => x.id === +id); if (u) { u.policy = p; u.status = 'queued'; u.err = ''; upPump(); } },
   upSkip(id) { const u = U.find((x) => x.id === +id); if (u) { u.status = 'skipped'; u.file = null; liveSoon(); } },
-  upRetry(id) { const u = U.find((x) => x.id === +id); if (u && u.file) { u.status = u.sess ? 'uploading' : 'queued'; u.err = ''; u.tries = {}; if (u.sess && !u.pending.length) { u.sess = null; u.status = 'queued'; } upPump(); } },
+  upRetry(id) {
+    const u = U.find((x) => x.id === +id);
+    if (!u?.file) return;
+    // Rebuild the pending list from the server's receipts, including any failed or aborted chunk.
+    u.sess = null; u.status = 'queued'; u.paused = false; u.err = ''; u.tries = {};
+    upPump();
+  },
   upPause(id) { const u = U.find((x) => x.id === +id); if (u) { u.paused = true; Object.values(u.xhrs).forEach((x) => x.abort()); liveSoon(); } },
   upResume(id) { const u = U.find((x) => x.id === +id); if (u) { u.paused = false; upPump(); } },
   async upCancel(id) {
@@ -1364,7 +1516,46 @@ Object.assign(ACT, {
   },
   upPauseAll() { U.forEach((u) => { if (u.status === 'uploading' && u.sess) ACT.upPause(u.id); }); },
   upResumeAll() { U.forEach((u) => { if (u.paused) u.paused = false; }); upPump(); },
-  upClear() { for (let i = U.length - 1; i >= 0; i--) if (['done', 'skipped', 'cancelled', 'error'].includes(U[i].status)) U.splice(i, 1); liveSoon(); render(true); },
+  upClear() { for (let i = U.length - 1; i >= 0; i--) if (['done', 'skipped', 'cancelled', 'error', 'deleted'].includes(U[i].status)) U.splice(i, 1); liveSoon(); render(true); },
+  async upDeleteDone(id) {
+    const u = U.find((x) => x.id === +id); if (!u || u.status !== 'done') return;
+    const reason = await ask({ kicker: 'Move to trash', title: u.dest, danger: true, ok: 'Move to trash',
+      text: 'It goes to the trash with its versions, and can be restored from there.', input: '', placeholder: 'Reason, optional. Shown on the error page' });
+    if (reason === null) return;
+    try {
+      const r = await post('/api/files/delete', { mount: u.mount, paths: [u.dest], reason: reason.trim() });
+      invalidateFolderTree(u.dest, u.mount); u.status = 'deleted'; u.url = '';
+      note('Moved to trash' + cdnNote(r.cdn)); liveSoon(); loadUploadsSrv();
+    } catch (e) { note(e.message); }
+  },
+  async upRenameDone(id) {
+    const u = U.find((x) => x.id === +id); if (!u || u.status !== 'done') return;
+    const old = u.dest.split('/').pop();
+    const r = await ask({ kicker: 'Rename', title: old, input: old, ok: 'Rename',
+      text: 'Type a new name. Use Move… to change the folder.', check: 'Leave a redirect from the old URL', checkDefault: false });
+    const val = ((r && typeof r === 'object' ? r.value : r) || '').trim();
+    if (!val || val === old) return;
+    if (val.includes('/')) return note('A name can’t contain “/”. Use Move… to change the folder.', { err: true });
+    const to = joinPath(parentOf(u.dest), val);
+    try {
+      await post('/api/files/rename', { mount: u.mount, from: u.dest, to, redirect: !!(r && r.checked) });
+      invalidateFolderTree(u.dest, u.mount); invalidateFolderTree(to, u.mount);
+      u.dest = to; u.url = ''; note('Renamed to ' + val); liveSoon();
+    } catch (e) { note(e.message); }
+  },
+  async upMoveDone(id) {
+    const u = U.find((x) => x.id === +id); if (!u || u.status !== 'done') return;
+    const dest = await pickFolder({ title: 'Move ' + u.dest.split('/').pop() + ' to…', mount: u.mount, path: parentOf(u.dest) });
+    if (!dest) return;
+    if (+dest.mount === +u.mount && dest.path === parentOf(u.dest)) return note('It is already in that folder');
+    try {
+      const r = await post('/api/files/move', { mount: u.mount, paths: [u.dest], dest_mount: dest.mount, dest: dest.path });
+      invalidateFolderTree(u.dest, u.mount); invalidateFolderTree(dest.path, dest.mount);
+      const name = u.dest.split('/').pop();
+      u.mount = +dest.mount; u.dest = joinPath(dest.path, name); u.url = '';
+      note(r.job ? 'Working in the background. Progress is under Jobs.' : 'Moved to ' + dest.path); liveSoon();
+    } catch (e) { note(e.message); }
+  },
   upMount(id) { S.upMount = +id; S.upPath = zoneRoots(S.upMount).find((z) => z.access === 'write')?.path || '/'; save(); render(true); },
   upPolicyDefault(p) { S.upPolicy = p; save(); render(true); },
   async upBrowse() { const d = await pickFolder({ title: 'Upload destination', mount: S.upMount, path: S.upPath }); if (d) { if (!canWriteZone(d.path, d.mount)) return note('You can’t upload there. Choose a folder you can write to.', { err: true }); S.upMount = d.mount; S.upPath = d.path; save(); render(true); } },
@@ -1378,7 +1569,7 @@ async function loadUploadsSrv() {
 }
 VIEW_REFRESH.upload = async () => { if (!D.me) await loadMe(); if (!D.drives) await loadDrives(); loadUploadsSrv(); try { D.audit = await get('/api/audit'); } catch { /* ignore */ } render(true); };
 function vUpload() {
-  if (!D.drives) { if (!D.me) loadMe(); loadDrives(); return loading('Loading your storage zones…'); }
+  if (!D.drives) { if (!D.me) loadMe(); loadDrives(); return loading('Checking writable storage zones', { source: 'files zone registry', detail: 'Resolving upload targets and quota capabilities for this account' }); }
   if (!writableServed().length) return `<div class="admin-page"><section class="panel"><div class="empty big">${icon('shield-alert', 'xl')}<b>You can’t upload anywhere yet.</b><span>Ask an administrator for a storage zone with upload access.</span></div></section></div>`;
   const srv = (D.uploadsSrv?.sessions || []).filter((s) => !U.some((u) => u.sess && u.sess.id === s.id));
   const recent = (D.audit?.rows || []).filter((r) => r.action === 'upload' && r.ok).slice(0, 15);
@@ -1435,46 +1626,136 @@ NAV_BADGES.push(() => {
 
 /* ================================================================== analyser */
 
-async function pollAnalyze() {
+const anMountQuery = () => S.anMount === 'all' ? '' : '&mount=' + S.anMount;
+const fetchAnalyzeTree = (mount, path) => get(`/api/analyze/tree?storage=1&mount=${mount}&path=${enc(path)}`);
+
+async function legacyAnalyzeTree(tree, overview, mount, path) {
+  // The earlier API accepts one drive at a time and only returns mixed child rows.
+  const trees = mount === 'all' && tree.error === 'unknown drive'
+    ? await Promise.all(overview.drives.map((drive) => fetchAnalyzeTree(drive.id, '/')))
+    : [tree];
+  const category = (key) => key !== 'page' && Object.hasOwn(CAT_COLOR, key) ? key : 'other';
+  const self = { bytes: 0, files: 0, dirs: 0, categories: {} };
+  const nodes = [];
+  for (const result of trees) {
+    if (result.error || !result.self || !Array.isArray(result.nodes)) {
+      throw new Error(result.error || 'The server returned an incomplete folder index.');
+    }
+    for (const key of ['bytes', 'files', 'dirs']) self[key] += result.self[key];
+    for (const [key, bytes] of Object.entries(result.self.cats || {})) {
+      const item = self.categories[category(key)] ??= { bytes: 0 };
+      item.bytes += bytes;
+    }
+    for (const row of result.nodes) {
+      const node = { ...row, mount: row.mount ?? result.mount };
+      if (node.dir) {
+        node.cats = {};
+        for (const [key, bytes] of Object.entries(row.cats || {})) {
+          const name = category(key);
+          node.cats[name] = (node.cats[name] || 0) + bytes;
+        }
+      }
+      nodes.push(node);
+    }
+  }
+  if (path === '/') {
+    const counts = {};
+    for (const { k, b, c } of overview.cats || []) {
+      const item = counts[category(k)] ??= { bytes: 0, files: 0 };
+      item.bytes += b;
+      item.files += c;
+    }
+    for (const [key, item] of Object.entries(self.categories)) {
+      if (counts[key]?.bytes === item.bytes) item.files = counts[key].files;
+    }
+  }
+  nodes.sort((a, b) => b.size - a.size);
+  return { mount, path, self, nodes: nodes.slice(0, 300), folders: nodes.filter((row) => row.dir && row.size > 0).slice(0, 8) };
+}
+
+let anRequest = 0, anDetailRequest = 0, anScanTs, anRefreshing = false;
+async function pollAnalyze(force = false) {
+  const request = ++anRequest;
+  anRefreshing = true;
   try {
     if (!D.me) await loadMe();
     if (!D.drives) await loadDrives();
     if (!isRootAccount()) {
       const full = served().filter((d) => fullDriveZone(d.mount));
       if (!full.length) { D.an = null; D.anError = 'Analysis needs access to a whole drive. Ask an administrator for one.'; render(true); return; }
-      if (S.anMount === 'all' || !full.some((d) => +d.mount === +S.anMount)) S.anMount = full[0].mount;
+      if (!full.some((d) => +d.mount === +S.anMount)) {
+        S.anMount = full[0].mount; S.anPath = '/';
+      }
     }
-    const m = S.anMount;
+    const m = S.anMount, path = S.anPath, scanTs = D.live?.compress?.last_ts;
     D.anError = '';
-    D.an = await get('/api/analyze/overview' + (m !== 'all' ? '?mount=' + m : ''));
-    const tm = m !== 'all' ? m : (served().find((x) => x.online !== false) || {}).mount;
-    if (tm) D.anTree = await get(`/api/analyze/tree?mount=${tm}&path=${enc(S.anPath)}`);
-    if (S.anTab === 'dupes') D.dupes = await get('/api/analyze/dupes' + (m !== 'all' ? '?mount=' + m : ''));
-    if (S.anTab === 'cold') D.anList = await get('/api/analyze/list?kind=cold' + (m !== 'all' ? '&mount=' + m : ''));
-    if (S.view === 'analyze') render(true);
-  } catch (e) { note(e.message); }
+    const [overview, response] = await Promise.all([
+      get(`/api/analyze/overview?since=${scanTs || 0}${force ? '&force=1' : ''}${anMountQuery()}`),
+      fetchAnalyzeTree(m, path),
+    ]);
+    if (request !== anRequest) return;
+    const tree = Array.isArray(response.folders) ? response : await legacyAnalyzeTree(response, overview, m, path);
+    if (request !== anRequest || m !== S.anMount || path !== S.anPath) return;
+    const mountChanged = D.anTree?.mount !== tree.mount;
+    if (mountChanged) { D.anList = null; D.dupes = null; }
+    const indexChanged = scanTs !== anScanTs;
+    D.an = overview; D.anTree = tree; anScanTs = scanTs;
+    if (S.view === 'analyze') {
+      render(true);
+      if (mountChanged || indexChanged || force || (S.anTab === 'dupes' && !D.dupes) ||
+          (S.anTab === 'cold' && D.anList?.kind !== 'cold')) await loadAnalyzeDetail();
+    }
+  } catch (e) { if (request === anRequest) note(e.message); }
+  finally { if (request === anRequest) anRefreshing = false; }
 }
 VIEW_REFRESH.analyze = pollAnalyze;
-setInterval(() => { if (S.view === 'analyze' && D.live?.compress?.running) pollAnalyze(); }, 10000);
+setInterval(() => {
+  if (S.view !== 'analyze' || anRefreshing) return;
+  const sc = D.live?.compress;
+  if (sc?.last_ts && sc.last_ts !== anScanTs && !sc.hashing) pollAnalyze();
+}, 2000);
+
+async function loadAnalyzeDetail() {
+  const tab = S.anTab, mount = S.anMount;
+  if (tab !== 'dupes' && tab !== 'cold') return;
+  const request = ++anDetailRequest;
+  try {
+    const detail = await get(tab === 'dupes' ? `/api/analyze/dupes?mount=${mount}` : '/api/analyze/list?kind=cold' + anMountQuery());
+    if (request !== anDetailRequest || tab !== S.anTab || mount !== S.anMount || S.view !== 'analyze') return;
+    if (tab === 'dupes') D.dupes = detail;
+    else D.anList = { ...detail, kind: 'cold' };
+    render(true);
+  } catch (e) { if (request === anDetailRequest) note(e.message); }
+}
 
 /* ---- charts: inline SVG and flat boxes, no library. The legend or labels carry the values. */
 function donut(items, o) {
-  items = items.filter((i) => i.v > 0);
-  const total = items.reduce((a, i) => a + i.v, 0);
-  if (!total) return '<div class="empty">Nothing here yet.</div>';
-  if (items.length > 8) items = items.slice(0, 7).concat([{ k: 'other', v: items.slice(7).reduce((a, i) => a + i.v, 0), color: CAT_COLOR.other }]);
+  const slices = items.filter((i) => i.v > 0);
+  const total = slices.reduce((a, i) => a + i.v, 0);
   let off = 25; // the first slice starts at 12 o'clock
-  const arcs = items.map((i) => {
+  const arcs = slices.map((i) => {
     const p = share(i.v, total);
-    const c = `<circle cx="21" cy="21" r="15.9155" fill="none" stroke="${i.color}" stroke-width="6" stroke-dasharray="${p.toFixed(3)} ${(100 - p).toFixed(3)}" stroke-dashoffset="${off.toFixed(3)}"><title>${esc(i.k + ' · ' + o.fmtv(i.v) + ' · ' + fmt.pct(p))}</title></circle>`;
+    const c = `<circle${o.side ? ` data-an-category="${i.k}"` : ''} cx="21" cy="21" r="15.9155" fill="none" stroke="${i.color}" stroke-width="6" stroke-dasharray="${p.toFixed(3)} ${(100 - p).toFixed(3)}" stroke-dashoffset="${off.toFixed(3)}"><title>${esc(i.k + ' · ' + o.fmtv(i.v) + ' · ' + fmt.pct(p))}</title></circle>`;
     off -= p;
     return c;
   }).join('');
   const [big, small] = o.center || [];
-  const svg = `<svg class="dv-donut" viewBox="0 0 42 42" role="img" aria-label="${esc(o.label || 'Share by type')}">${arcs}${big ? `<text x="21" y="21.4" font-size="4.6" font-weight="800">${esc(big)}</text><text x="21" y="26" font-size="2.6" opacity=".6">${esc(small || '')}</text>` : ''}</svg>`;
+  if (!items.length || (!total && !o.side)) return '<div class="empty">Nothing here yet.</div>';
+  const ring = total ? arcs : '<circle cx="21" cy="21" r="15.9155" fill="none" stroke="var(--color-divider)" stroke-width="6"/>';
+  const svg = `<svg class="dv-donut" viewBox="0 0 42 42" role="img" aria-label="${esc(o.label || 'Share by type')}">${ring}${big ? `<text x="21" y="21.4" font-size="4.6" font-weight="800">${esc(big)}</text><text x="21" y="26" font-size="2.6" opacity=".6">${esc(small || '')}</text>` : ''}</svg>`;
+  if (o.side) {
+    const legend = items.map((i) => {
+      const p = share(i.v, total);
+      return `<button type="button" class="dv-row an-category" data-an-legend="${i.k}" data-act="anList" data-arg="cat|${i.k}" style="--category:${i.color}">
+        <i></i><span class="an-category-name ell">${i.k}${i.files == null ? '' : ` <small>${anFileCount(i.files)}</small>`}</span>
+        <b class="r">${esc(o.fmtv(i.v))}</b><span>${fmt.pct(p)}</span>
+        <span class="an-category-bar" aria-hidden="true"><i style="width:${p.toFixed(1)}%"></i></span>
+      </button>`;
+    }).join('');
+    return `<div class="dv-side">${svg}<div class="dv-legend">${legend}</div></div>`;
+  }
   const rows = items.map((i) => `<div class="dv-row"><i style="background:${i.color}"></i><span class="ell" title="${esc(i.k)}">${esc(i.k)}</span><b>${esc(o.fmtv(i.v))}</b><span>${fmt.pct(share(i.v, total))}</span></div>`).join('');
-  // side: the legend sits right of the chart behind a hairline, so the panel stays short; it scrolls when it must
-  return o.side ? `<div class="dv-side">${svg}<div class="dv-legend">${rows}</div></div>` : `${svg}<div>${rows}</div>`;
+  return `${svg}<div>${rows}</div>`;
 }
 function columns(items, fmtv) {
   const max = niceMax(items.map((i) => i.v), 1);
@@ -1482,18 +1763,35 @@ function columns(items, fmtv) {
     <div class="dv-x">${items.map((i) => `<span><b>${esc(i.k)}</b><small>${esc(fmtv(i.v))}</small></span>`).join('')}</div>`;
 }
 // folders as columns, each stacked by file type; a click opens the folder
-function stackCols(rows) {
-  rows = rows.filter((r) => r.bytes > 0);
-  if (!rows.length) return '<div class="empty">No folders indexed yet.</div>';
-  const max = niceMax(rows.map((r) => r.bytes), 1), seen = new Map();
-  rows.forEach((r) => Object.entries(r.cats || {}).forEach(([c, b]) => seen.set(c, (seen.get(c) || 0) + b)));
-  const name = (r) => r.path.split('/').filter(Boolean).pop() || r.path;
-  return `<div class="dv-fill"><div class="dv-box fill"><span class="ymax">${esc(fmt.bytes(max))}</span><div class="dv-cols">${rows.map((r) => `<button class="dv-col" data-act="anGoM" data-arg="${esc(r.mount + '|' + r.path)}" title="${esc(r.path + ' · ' + fmt.bytes(r.bytes))}"><span class="dv-bar" style="height:${share(r.bytes, max).toFixed(1)}%">${Object.entries(r.cats || {}).sort((a, b) => b[1] - a[1]).map(([c, b]) => `<i style="flex:${b};background:${CAT_COLOR[c] || CAT_COLOR.other}" title="${esc(c + ' · ' + fmt.bytes(b))}"></i>`).join('')}</span></button>`).join('')}</div></div>
-    <div class="dv-x">${rows.map((r) => `<span title="${esc(r.path)}"><b>${esc(name(r))}</b><small>${esc(fmt.bytes(r.bytes))}</small></span>`).join('')}</div>
-    <div class="dv-key">${[...seen].sort((a, b) => b[1] - a[1]).map(([c]) => `<span><i style="background:${CAT_COLOR[c] || CAT_COLOR.other}"></i>${esc(c)}</span>`).join('')}</div></div>`;
+function stackCols(rows, categories, showDrive) {
+  if (!rows.length) return '<div class="empty">No child folders with indexed data.</div>';
+  const tallest = rows[0].size;
+  const max = Math.ceil(tallest * 1.08);
+  const label = (r) => (S.anMount === 'all' ? mountName(r.mount) + ':' : '') + r.path;
+  return `<div class="dv-fill"><div class="dv-box fill an-stack"><span class="ymax">${esc(fmt.bytes(max))}</span>
+    <div class="an-stack-grid" aria-hidden="true"><i></i><i></i><i></i></div>
+    <div class="dv-cols">${rows.map((r) => `<button type="button" class="dv-col" data-act="anGoM" data-arg="${esc(r.mount + '|' + r.path)}" aria-label="${esc('Open ' + label(r) + ' · ' + fmt.bytes(r.size))}" title="${esc(label(r) + ' · ' + fmt.bytes(r.size))}">
+      <span class="dv-bar" style="height:${share(r.size, max).toFixed(1)}%">${categories.filter(({ k }) => r.cats[k] > 0).map(({ k, color }) => `<i data-an-category="${k}" style="flex:${r.cats[k]};background:${color}" title="${esc(k + ' · ' + fmt.bytes(r.cats[k]))}"></i>`).join('')}</span>
+    </button>`).join('')}</div></div>
+    <div class="dv-x">${rows.map((r) => `<span title="${esc(label(r))}"><b data-pv="file">${esc(r.name)}</b><small>${esc(fmt.bytes(r.size))}</small>${showDrive ? `<small>${esc(mountName(r.mount))}</small>` : ''}</span>`).join('')}</div></div>`;
 }
-/* ---- layout: drag the gutters between the three top panels and above the lists; sizes are kept in this browser.
-   The page never scrolls: the top row has a height, the lists below take what is left and scroll inside. */
+
+function highlightAnalyzeCategory(event) {
+  const legend = event.target.closest('[data-an-legend]');
+  if (!legend) return;
+  const grid = legend.closest('.angrid');
+  const next = event.type === 'pointerout' || event.type === 'focusout'
+    ? (event.relatedTarget?.closest?.('[data-an-legend]') || grid.querySelector(event.type === 'pointerout'
+      ? '[data-an-legend]:focus-visible' : '[data-an-legend]:hover'))?.dataset.anLegend
+    : legend.dataset.anLegend;
+  for (const slice of grid.querySelectorAll('[data-an-category]')) {
+    slice.classList.toggle('muted-slice', !!next && slice.dataset.anCategory !== next);
+  }
+}
+for (const type of ['pointerover', 'pointerout', 'focusin', 'focusout']) {
+  document.addEventListener(type, highlightAnalyzeCategory);
+}
+/* ---- layout: drag the gutters between the overview panels and above the details. */
 const AN = Object.assign({ h: null, c: [1, 1.5, 1] }, store.get('anLayout', {}));
 if (!Array.isArray(AN.c) || AN.c.length !== 3 || AN.c.some((w) => !(w > 0))) AN.c = [1, 1.5, 1];
 const anFrame = () => $('#main .angrid');
@@ -1513,8 +1811,9 @@ document.addEventListener('pointermove', (e) => {
   if (!grid) return;
   const z = typeof zoomNow === 'number' && zoomNow > 0 ? zoomNow : 1, d = anDrag;
   if (d.k === 'h') {
-    const room = $('#main .an-page').clientHeight - grid.previousElementSibling.offsetHeight - 8 - 150; // keep the lists usable
-    AN.h = Math.round(Math.min(Math.max(120, room), Math.max(120, d.h + (e.clientY - d.y0) / z)));
+    const min = parseFloat(getComputedStyle(grid).minHeight);
+    const max = Math.max(min, $('#main .an-page').clientHeight);
+    AN.h = Math.round(Math.min(max, Math.max(min, d.h + (e.clientY - d.y0) / z)));
     grid.style.height = AN.h + 'px';
   } else {
     const i = +d.k, sum = d.w[i] + d.w[i + 1], w = d.w.slice();
@@ -1536,72 +1835,110 @@ document.addEventListener('dblclick', (e) => {
 document.addEventListener('click', (e) => { if (D.anDD && !e.target.closest('.an-dd')) { D.anDD = false; render(true); } });
 document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && D.anDD) { D.anDD = false; render(true); } });
 
-function vAnalyze() {
-  const A = D.an;
-  if (D.anError) return `<div class="admin-page"><section class="panel"><div class="empty big">${icon('shield-alert', 'xl')}<b>Analyze scope required</b><span>${esc(D.anError)}</span></div></section></div>`;
-  if (!A) return loading('Reading the index…');
-  const t = A.totals, ov = A.overhead || {};
-  const overBytes = Object.values(ov).reduce((a, v) => a + (v.bytes || 0), 0);
-  const tm = S.anMount !== 'all' ? S.anMount : (served().find((x) => x.online !== false) || {}).mount;
-  const parts = S.anPath.split('/').filter(Boolean);
-  const kpi = (k, v, sub, hot) => `<div><div class="cap">${esc(k)}</div><div class="val ${hot ? 'hot' : ''}">${esc(v)}</div><div class="small dim ell">${esc(sub)}</div></div>`;
-  const tabs = [['types', 'Types'], ['largest', 'Largest files'], ['folders', 'Largest folders'], ['dupes', 'Duplicates'], ['cold', 'Cold data'], ['cleanup', 'Cleanup'],
-    ['delivery', 'Delivery'], ['age', 'Age & sizes'], ['hot', 'Hot files'], ['drives', 'Drives']];
+const AN_TABS = [['extensions', 'Extensions'], ['largest', 'Largest files'], ['dupes', 'Duplicates'], ['cold', 'Cold data'],
+  ['cleanup', 'Cleanup'], ['delivery', 'Delivery'], ['age', 'Age & sizes'], ['hot', 'Hot files'], ['drives', 'Drives']];
+const AN_FOLDER_COLS = [{ t: 'Name', w: 74, flex: true, sort: 'name', pv: 'file' },
+  { t: 'Size', w: 66, a: 'r', sort: 'size' }, { t: 'Share', w: 49, a: 'r' }];
+const anOverview = () => String(D.anTree?.mount) === String(S.anMount) ? D.an : null;
+const anReady = () => anOverview() && D.anTree.path === S.anPath;
+const anFileCount = (n) => fmt.n(n) + (n === 1 ? ' file' : ' files');
+
+window.renderAnalyzeScope = function () {
+  if (!D.me || D.anError) return '';
   const sc = D.live?.compress || {};
-  const here = D.anTree?.self || {};
-  const cats = Object.entries(here.cats || {}).sort((a, b) => b[1] - a[1]);
-  const status = sc.running ? 'scanning… ' + fmt.n(sc.scanned || 0) + ' files' : sc.hashing ? 'hashing duplicates…' : 'index from ' + fmt.ago((A.drives[0] || {}).scanned);
   const driveName = S.anMount === 'all' ? 'All drives' : mountName(S.anMount);
-  const driveOpts = (isRootAccount() ? [['all', 'All drives']] : []).concat(served().map((m) => [m.mount, m.name]));
-  const sel = (v) => String(v) === String(S.anMount);
-  const dd = `<span class="an-dd"><button class="an-dd-btn" data-act="anDD" aria-haspopup="listbox" aria-expanded="${D.anDD ? 'true' : 'false'}" title="Choose the drive to analyse">${icon('hard-drive', 'sm')}<span class="ell">${esc(driveName)}</span>${icon('chevron-down', 'sm')}</button>
-    ${D.anDD ? `<div class="an-dd-list" role="listbox">${driveOpts.map(([v, n]) => `<button role="option" aria-selected="${sel(v)}" class="${sel(v) ? 'on' : ''}" data-act="anMount" data-arg="${v}" title="${esc(n)}"><span class="ell">${esc(n)}</span></button>`).join('')}</div>` : ''}</span>`;
-  const gstyle = `style="${AN.h ? `height:${AN.h}px;` : ''}grid-template-columns:${AN.c.map((w) => `minmax(0,${w}fr)`).join(' 8px ')}"`;
-  return `<div class="col-fill an-page">
-    <div class="kpis">
-      ${kpi('Stored', fmt.bytes(t.bytes), fmt.n(t.files) + ' files · ' + fmt.n(t.folders) + ' folders')}
-      ${kpi('Largest file', fmt.bytes(t.largest), (A.largest[0] || {}).path || '')}
-      ${kpi('Duplicates', fmt.bytes(A.duplicates.wasted), fmt.n(A.duplicates.groups) + ' groups · ' + fmt.n(A.duplicates.hashed) + '/' + fmt.n(A.duplicates.candidates) + ' candidates hashed', A.duplicates.wasted > 0)}
-      ${kpi('Cold at origin', fmt.pct(share(A.cold.b, t.bytes)), fmt.bytes(A.cold.b) + ' not requested in 90 days')}
-      ${kpi('Corium overhead', fmt.bytes(overBytes), 'versions ' + fmt.bytes(ov.versions?.bytes) + ' · trash ' + fmt.bytes(ov.trash?.bytes))}
-      ${kpi('Over the cache limit', fmt.n(A.delivery.over_cache_limit.c), fmt.bytes(A.delivery.over_cache_limit.b) + ' · > 512 MB, never cached by Cloudflare', A.delivery.over_cache_limit.c > 0)}
-    </div>
+  const driveOpts = served().filter((m) => isRootAccount() || fullDriveZone(m.mount)).map((m) => [m.mount, m.name]);
+  if (isRootAccount()) driveOpts.unshift(['all', 'All drives']);
+  const scans = (anOverview()?.drives || []).map((d) => d.scanned).filter(Boolean);
+  const freshness = scans.length ? (scans.length > 1 ? 'oldest index ' : 'index ') + fmt.ago(Math.min(...scans)) : 'Index pending';
+  const status = sc.hashing ? 'Hashing duplicates…' : sc.running ? 'Scanning… ' + fmt.n(sc.scanned || 0) : freshness;
+  return `<div class="an-dd"><button type="button" class="an-dd-btn" data-act="anDD" aria-haspopup="listbox" aria-expanded="${!!D.anDD}"
+    aria-label="Volume: ${esc(driveName)}" title="Choose the volume to analyze">${icon('hard-drive', 'sm')}<span class="ell">${esc(driveName)}</span>${icon('chevron-down', 'sm')}</button>
+    ${D.anDD ? `<div class="an-dd-list" role="listbox" aria-label="Volumes">${driveOpts.map(([v, n]) => {
+      const selected = String(v) === String(S.anMount);
+      return `<button type="button" role="option" aria-selected="${selected}" class="${selected ? 'on' : ''}" data-act="anMount" data-arg="${v}">${esc(n)}</button>`;
+    }).join('')}</div>` : ''}</div>
+    <span class="an-freshness small dim">${esc(status)}</span>
+    <button type="button" class="pill" data-act="anReload" title="${hasCap('system.compression') ? 'Rescan the file index' : 'Refresh the indexed totals'}">${icon('refresh-cw', 'sm')}Reload</button>`;
+};
+
+function anKpi(label, value, detail, { tab = '', severity = '', quiet = false, title = '' } = {}) {
+  const active = tab && S.anTab === tab;
+  const body = `<span class="cap">${esc(label)}</span><span class="val">${esc(value)}</span><span class="small dim"${tab === 'largest' ? ' data-pv="file"' : ''}${title ? ` title="${esc(title)}"` : ''}>${esc(detail)}</span>`;
+  const cls = `an-kpi${quiet ? ' quiet' : ''}`;
+  const tone = severity ? ` data-severity="${severity}"` : '';
+  return tab ? `<button type="button" class="${cls}"${tone} data-act="anTab" data-arg="${tab}" aria-pressed="${!!active}" aria-controls="an-diagnostics">${body}</button>`
+    : `<div class="${cls}"${tone}>${body}</div>`;
+}
+
+function analyzeKpis(A) {
+  const t = A?.totals, ov = A?.overhead || {}, dup = A?.duplicates, limit = A?.delivery.over_cache_limit;
+  const overhead = Object.values(ov).reduce((a, v) => a + v.bytes, 0);
+  const severity = (bytes) => bytes > 0 && (bytes >= t.bytes * .25 ? 'critical' : bytes >= t.bytes * .10 ? 'warning' : '');
+  const largest = A?.largest[0]?.path;
+  return `<div class="kpis an-kpis">
+    ${anKpi('Stored', t ? fmt.bytes(t.bytes) : '—', t ? anFileCount(t.files) + ' · ' + fmt.n(t.folders) + ' folders' : 'Reading file index')}
+    ${anKpi('Largest file', t ? fmt.bytes(t.largest) : '—', largest?.split('/').pop() || '', { tab: 'largest', title: largest })}
+    ${anKpi('Duplicates', dup ? fmt.bytes(dup.wasted) : '—', dup ? fmt.n(dup.groups) + ' groups · ' + fmt.n(dup.files) + ' files' : '', { tab: 'dupes', severity: severity(dup?.wasted), title: dup && `${fmt.n(dup.hashed)} of ${fmt.n(dup.candidates)} candidates hashed` })}
+    ${anKpi('Cold at origin', t ? fmt.pct(share(A.cold.b, t.bytes)) : '—', t ? fmt.bytes(A.cold.b) + ' · 90 days' : '', { tab: 'cold' })}
+    ${anKpi('Corium overhead', t ? fmt.bytes(overhead) : '—', t ? fmt.bytes(ov.trash?.bytes || 0) + ' trash' : '', { tab: 'cleanup', severity: severity(overhead) })}
+    ${anKpi('Surpassing Cache Limit', limit ? fmt.n(limit.c) : '—', '> 512 MB · uncached', { quiet: limit?.c === 0, severity: limit?.c > 0 ? 'warning' : '' })}
+  </div>`;
+}
+
+function analyzeFolderTable(tree, showDrive) {
+  const sort = S.sort.anfolder || 'size';
+  const asc = sort === 'name' ? !S.sortDir?.anfolder : !!S.sortDir?.anfolder;
+  const rows = [...tree.nodes].sort((a, b) => {
+    const order = sort === 'name' ? a.name.localeCompare(b.name, undefined, { numeric: true }) : a.size - b.size;
+    return asc ? order : -order;
+  });
+  return table('anfolder', AN_FOLDER_COLS, rows.map((r) => ({
+    cls: 'click', attrs: `data-act="${r.dir ? 'anGoM' : 'anRevealM'}" data-arg="${esc(r.mount + '|' + r.path)}"`,
+    cells: [hcell(`<span class="an-node">${icon(r.dir ? 'folder' : 'file', 'sm')}<span class="ell">${esc(r.name)}</span>
+      ${showDrive ? `<small class="ell dim">${esc(mountName(r.mount))}</small>` : ''}</span>`, '', r.path),
+      cell(fmt.bytes(r.size), 'r h800'), cell(fmt.pct(share(r.size, tree.self.bytes)), 'r dim')],
+  })), { empty: 'Empty folder', sort, desc: !asc });
+}
+
+function vAnalyze() {
+  if (D.anError) return `<div class="admin-page"><section class="panel"><div class="empty big">${icon('shield-alert', 'xl')}<b>Analyze scope required</b><span>${esc(D.anError)}</span></div></section></div>`;
+  const A = anOverview(), tree = anReady() ? D.anTree : null;
+  const here = tree?.self, parts = S.anPath.split('/').filter(Boolean);
+  const showDrive = S.anMount === 'all' && A?.drives.length > 1;
+  const categories = Object.entries(here?.categories || {}).map(([k, item]) => ({ k, v: item.bytes, files: item.files, color: CAT_COLOR[k] })).sort((a, b) => b.v - a.v);
+  const crumbs = `<div class="an-path crumbs" aria-label="Folder path"><button type="button" data-act="anGo" data-arg="/" aria-current="${parts.length ? 'false' : 'location'}">${esc(S.anMount === 'all' ? 'All drives' : mountName(S.anMount))}</button>
+    ${parts.map((p, i) => `<span aria-hidden="true" class="dim">/</span><button type="button" data-act="anGo" data-arg="${esc('/' + parts.slice(0, i + 1).join('/'))}" data-pv="file" aria-current="${i === parts.length - 1 ? 'location' : 'false'}">${esc(p)}</button>`).join('')}</div>`;
+  const gstyle = `style="--an-category-rows:${categories.length};${AN.h ? `height:${AN.h}px;` : ''}grid-template-columns:${AN.c.map((w) => `minmax(0,${w}fr)`).join(' 8px ')}"`;
+  const pending = '<div class="empty">Reading file index…</div>';
+  return `<div class="col-fill an-page" data-scroll="an-page">
+    ${analyzeKpis(A)}
     <div class="grid2 angrid" ${gstyle}>
       <section class="panel an-type">
-        <div class="ph"><h5>${icon('chart-pie')}By type</h5><span class="an-tools"><span class="small dim">${esc(status)}</span><button class="pill" data-act="compressRun" title="Scan the drives again">${icon('refresh-cw', 'sm')}Reload</button></span></div>
-        <div class="an-path">${dd}${parts.length ? `<button class="link" data-act="anGo" data-arg="/" title="Drive root">/</button>` : ''}<span class="crumbs">${parts.map((p, i) => `<span class="dim">/</span><button data-act="anGo" data-arg="${esc('/' + parts.slice(0, i + 1).join('/'))}">${esc(p)}</button>`).join('')}</span></div>
-        ${donut(cats.map(([k, v]) => ({ k, v, color: CAT_COLOR[k] || CAT_COLOR.other })), { fmtv: fmt.bytes, side: true, center: [fmt.bytes(here.bytes), fmt.n(here.files) + ' files'], label: 'Space by file type in this folder' })}
+        <div class="ph"><h5>${icon('chart-pie')}By type</h5></div>
+        ${here ? donut(categories, { fmtv: fmt.bytes, side: true, center: [fmt.bytes(here.bytes), anFileCount(here.files)], label: 'Space by file type in this folder' }) : pending}
       </section>
       <div class="an-grip" data-an-grip="0" role="separator" aria-orientation="vertical" aria-label="Resize panels" title="Drag to resize · double-click to reset"></div>
       <section class="panel">
-        <div class="ph"><h5>${icon('folder-open')}Largest folders</h5><span class="small dim">stacked by type · click to open</span></div>
-        ${stackCols(A.folders.slice(0, 8))}
+        <div class="ph"><h5>${icon('folder-open')}Largest folders</h5><span class="small dim">Direct children · click to open</span></div>
+        ${tree ? stackCols(tree.folders, categories, showDrive) : pending}
       </section>
       <div class="an-grip" data-an-grip="1" role="separator" aria-orientation="vertical" aria-label="Resize panels" title="Drag to resize · double-click to reset"></div>
-      <section class="panel">
-        <div class="ph"><h5>${icon('folder')}This folder</h5><span class="small dim">${esc(fmt.bytes(here.bytes))} · ${fmt.n(here.files)} files · ${fmt.n(here.dirs)} folders</span></div>
-        <div class="scroll" data-scroll="an-details">
-          ${table('anhere', [
-            { t: 'Type', w: 36 },
-            { t: 'Name', w: 320, sort: 'name' },
-            { t: 'Size', w: 100, a: 'r', sort: 'size' }
-          ], (D.anTree?.nodes || []).map(r => ({
-            cells: [
-              hcell(icon(r.dir ? 'folder' : 'file', 'sm'), 'dim'),
-              hcell(`<button class="link ell" data-act="${r.dir ? 'anGo' : 'anReveal'}" data-arg="${esc(r.path)}">${esc(r.name)}</button>`),
-              cell(fmt.bytes(r.size), 'r h800')
-            ]
-          })), { empty: 'Empty folder', sort: S.sort?.anhere || 'size', desc: S.sortDir?.anhere !== 1 })}
-          <div class="act-row"><button class="btn btn-secondary" data-act="anOpenFiles">Open in Files</button></div></div>
+      <section class="panel an-here">
+        <div class="ph"><h5>${icon('folder')}This folder</h5>${here ? `<span class="small dim">${esc(fmt.bytes(here.bytes))} · ${anFileCount(here.files)} · ${fmt.n(here.dirs)} folders</span>` : ''}</div>
+        ${crumbs}
+        ${tree ? analyzeFolderTable(tree, showDrive) : pending}
+        ${tree && tree.mount !== 'all' ? '<div class="act-row"><button type="button" class="btn btn-secondary" data-act="anOpenFiles">Open in Files</button></div>' : ''}
       </section>
     </div>
     <div class="an-hgrip" data-an-grip="h" role="separator" aria-orientation="horizontal" aria-label="Resize rows" title="Drag to resize · double-click to reset"></div>
-    <div class="an-bottom">
-      <div class="tbar">${tabs.map(([k, l]) => `<button class="pill ${S.anTab === k ? 'on' : ''}" data-act="anTab" data-arg="${k}">${l}</button>`).join('')}</div>
-      <div class="antab" data-scroll="antab">${anTabBody()}</div>
-    </div>
+    <section class="an-bottom" id="an-diagnostics" aria-label="Storage diagnostics" tabindex="-1">
+      <div class="tbar" role="group" aria-label="Diagnostics">${AN_TABS.map(([k, l]) => `<button type="button" class="pill ${S.anTab === k ? 'on' : ''}" data-act="anTab" data-arg="${k}" aria-pressed="${S.anTab === k}">${l}</button>`).join('')}</div>
+      <div class="antab">${A ? anTabBody() : pending}</div>
+    </section>
   </div>`;
 }
+
 function pathRows(rows, extra) {
   return rows.map((r) => ({ cells: [cell(mountName(r.mount), 'dim'), cell(r.path, '', r.path), cell(fmt.bytes(r.size), 'r h800'), cell(fmt.dt(r.mtime), 'dim'), cell(r.cat || '', 'dim')].concat(extra ? extra(r) : []),
     cls: 'click', attrs: `data-act="anRevealM" data-arg="${esc(r.mount + '|' + r.path)}"` }));
@@ -1609,22 +1946,18 @@ function pathRows(rows, extra) {
 const PATH_LABELS = [{ t: 'Drive', w: 110 }, { t: 'Path', w: 460 }, { t: 'Size', w: 90, a: 'r' }, { t: 'Modified', w: 120 }, { t: 'Type', w: 70 }];
 function anTabBody() {
   const A = D.an, tab = S.anTab;
-  if (tab === 'types') {
-    return `<div class="grid2 cols-2">
-      <section class="panel"><div class="ph"><h5>${icon('layers')}Categories</h5></div><div class="an-rows">${barList(A.cats, { label: (r) => r.k + ' · ' + fmt.n(r.c) + ' files', value: (r) => r.b, fmtv: (r) => fmt.bytes(r.b) + ' · ' + fmt.pct(share(r.b, A.totals.bytes)), attrs: (r) => `data-act="anList" data-arg="cat|${esc(r.k)}" style="cursor:pointer"` })}</div></section>
-      <section class="panel"><div class="ph"><h5>${icon('file-text')}Extensions</h5><span class="small dim">click for the files</span></div><div class="an-rows">${barList(A.exts, { label: (r) => (r.k ? '.' + r.k : '(none)') + ' · ' + fmt.n(r.c), value: (r) => r.b, fmtv: (r) => fmt.bytes(r.b), attrs: (r) => `data-act="anList" data-arg="ext|${esc(r.k)}" style="cursor:pointer"` })}</div></section>
-    </div>` + (D.anList && D.anList.title ? `<div class="ph px-18 py-10"><h5>${esc(D.anList.title)}</h5></div>` + table('anlist', PATH_LABELS, pathRows(D.anList.rows)) : '');
+  const filtered = D.anList?.title ? `<section class="panel"><div class="ph"><h5>${esc(D.anList.title)}</h5></div>${table('anlist', PATH_LABELS, pathRows(D.anList.rows))}</section>` : '';
+  if (tab === 'extensions') {
+    const label = (r) => r.k ? '.' + r.k : '(no extension)';
+    return filtered + `<section class="panel an-extensions"><div class="ph"><h5>${icon('file-text')}Extensions</h5><span class="small dim">Click to list files</span></div>
+      ${barList(A.exts, { button: true, label, labelHtml: (r) => `${esc(label(r))} <small>${anFileCount(r.c)}</small>`,
+        value: (r) => r.b, fmtv: (r) => fmt.bytes(r.b), attrs: (r) => `data-act="anList" data-arg="ext|${esc(r.k || '')}"` })}
+    </section>`;
   }
   if (tab === 'largest') return table('anlargest', PATH_LABELS, pathRows(A.largest));
-  if (tab === 'folders') {
-    return table('anfolders', [{ t: 'Drive', w: 110 }, { t: 'Folder', w: 380 }, { t: 'Size', w: 90, a: 'r' }, { t: 'Files', w: 70, a: 'r' }, { t: 'Newest', w: 110 }, { t: 'Mix', w: 200 }],
-      A.folders.map((f) => ({ cells: [cell(mountName(f.mount), 'dim'), cell(f.path), cell(fmt.bytes(f.bytes), 'r h800'), cell(fmt.n(f.files), 'r dim'), cell(fmt.dt(f.newest), 'dim'),
-        hcell(`<span class="mix">${Object.entries(f.cats || {}).sort((a, b) => b[1] - a[1]).map(([c, b]) => `<i title="${esc(c)} ${esc(fmt.bytes(b))}" style="flex:${b};background:${CAT_COLOR[c] || CAT_COLOR.other}"></i>`).join('')}</span>`)],
-        cls: 'click', attrs: `data-act="anGoM" data-arg="${esc(f.mount + '|' + f.path)}"` })));
-  }
   if (tab === 'dupes') {
     const G = D.dupes;
-    if (!G) return loading('Grouping duplicates…');
+    if (!G) return loading('Grouping duplicate SHA-256 hashes', { engine: 'index', source: 'file_index hash table', detail: 'Grouping identical content digests across indexed drives to compute reclaimable bytes' });
     if (!G.groups.length) return `<div class="empty">No duplicates among ${fmt.n(A.duplicates.hashed)} hashed files.</div>`;
     return G.groups.map((g) => `<div class="dupe"><div class="ph"><h5>${fmt.n(g.n)} copies · ${esc(fmt.bytes(g.size))} each</h5><span class="small hot">${esc(fmt.bytes(g.wasted))} wasted</span></div>
       ${g.items.map((it, i) => `<div class="logline"><span title="${esc(it.path)}">${i === 0 ? '<b>oldest</b> · ' : ''}${esc(it.drive || '')}:${esc(it.path)}</span><span><button class="link" data-act="anRevealM" data-arg="${esc(it.mount + '|' + it.path)}">reveal</button>${i ? ` · <button class="link" data-act="anTrash" data-arg="${esc(it.mount + '|' + it.path)}">move to trash</button>` : ''}</span></div>`).join('')}</div>`).join('');
@@ -1632,22 +1965,27 @@ function anTabBody() {
   if (tab === 'cold') {
     const L = D.anList && D.anList.kind === 'cold' ? D.anList : null;
     return `<div class="tbar" style="border:0"><span class="small dim">Files nobody requested from the origin in 90 days, largest first. Cloudflare answers cached files without asking the origin, so popular cached media can look cold here. Check Health › Edge before deleting.</span></div>` +
-      (L ? table('ancold', PATH_LABELS, pathRows(L.rows)) : loading());
+      (L ? table('ancold', PATH_LABELS, pathRows(L.rows)) : loading('Matching indexed files against 90-day req history', { engine: 'sqlite', source: 'file_index & req', rangeLabel: '90-day check', detail: 'Finding large stored files with zero origin hits over the last 90 days' }));
   }
   if (tab === 'cleanup') {
-    return Object.entries(A.cleanup).map(([name, c]) => `<div class="dupe"><div class="ph"><h5>${esc(name)} · ${fmt.n(c.c)}</h5><span class="small dim">${esc(fmt.bytes(c.b))} · ${esc(c.why)}</span>
+    const overhead = A.overhead || {};
+    const usage = [['trash', 'Trash'], ['versions', 'File versions'], ...Object.keys(overhead)
+      .filter((k) => k !== 'trash' && k !== 'versions').map((k) => [k, k])];
+    return `<section class="panel"><div class="ph"><h5>${icon('hard-drive')}Corium overhead</h5></div>
+      ${usage.map(([k, label]) => `<div class="logline"><span>${esc(label)} <span class="dim">· ${fmt.n(overhead[k]?.files || 0)} files</span></span><b>${esc(fmt.bytes(overhead[k]?.bytes || 0))}</b></div>`).join('')}
+    </section>` + Object.entries(A.cleanup).map(([name, c]) => `<div class="dupe"><div class="ph"><h5>${esc(name)} · ${fmt.n(c.c)}</h5><span class="small dim">${esc(fmt.bytes(c.b))} · ${esc(c.why)}</span>
       ${c.items.length && !c.items[0].dir ? `<button class="pill danger" data-act="anTrashMany" data-arg="${esc(name)}">Move listed to trash</button>` : ''}</div>
       ${c.items.slice(0, 40).map((it) => `<div class="logline"><span title="${esc(it.path)}">${esc(mountName(it.mount))}:${esc(it.path)}</span><span>${it.dir ? 'folder' : esc(fmt.bytes(it.size))} · <button class="link" data-act="anRevealM" data-arg="${esc(it.mount + '|' + it.path)}">reveal</button></span></div>`).join('') || '<div class="small dim">Nothing found.</div>'}</div>`).join('');
   }
   if (tab === 'delivery') {
     const d = A.delivery;
     return `<div class="grid2 cols-3">
-      <section class="panel"><div class="ph"><h5>${icon('cloud')}Too big for Cloudflare’s cache</h5></div><div class="big-num">${fmt.n(d.over_cache_limit.c)}</div><div class="small dim">${esc(fmt.bytes(d.over_cache_limit.b))} in files over 512 MB. Cloudflare never caches these, so the origin serves every download.</div>
-        <div class="act-row"><button class="btn btn-secondary" data-act="anList" data-arg="over_cache_limit|">List them</button></div></section>
-      <section class="panel"><div class="ph"><h5>${icon('film')}Video</h5></div><div class="big-num">${fmt.n(d.video.c)}</div><div class="small dim">${esc(fmt.bytes(d.video.b))}. Cloudflare’s terms limit serving video through its regular CDN; Stream or R2 are the allowed routes if this grows. <a class="link" href="https://developers.cloudflare.com/fundamentals/reference/policies-compliances/delivering-videos-with-cloudflare/" target="_blank" rel="noopener">Cloudflare’s policy ↗</a></div>
-        <div class="act-row"><button class="btn btn-secondary" data-act="anList" data-arg="video|">List them</button></div></section>
+      <section class="panel"><div class="ph"><h5>${icon('cloud')}Surpassing Cloudflare's Cache limit:</h5></div><div class="big-num">${fmt.n(d.over_cache_limit.c)}</div><div class="small dim">${esc(fmt.bytes(d.over_cache_limit.b))} in files over 512 MB. These assume you are running a free plan, which limits caching to a size of 512MB/File max.</div>
+        <div class="act-row"><button class="btn btn-secondary" data-act="anList" data-arg="over_cache_limit|">List Items</button></div></section>
+      <section class="panel"><div class="ph"><h5>${icon('film')}Video:</h5></div><div class="big-num">${fmt.n(d.video.c)}</div><div class="small dim">...totalling ${esc(fmt.bytes(d.video.b))}. Cloudflare's regular CDN is not intended to be used as an unrestricted video delivery service, and performing so regardless is against their Policy. Please consider using Stream or R2 if scaling is required. <a class="link" href="https://developers.cloudflare.com/fundamentals/reference/policies-compliances/delivering-videos-with-cloudflare/" target="_blank" rel="noopener">Cloudflare’s policy ↗</a></div>
+        <div class="act-row"><button class="btn btn-secondary" data-act="anList" data-arg="video|">List Items</button></div></section>
       <section class="panel"><div class="ph"><h5>${icon('hard-drive')}Over 100 MB</h5></div><div class="big-num">${fmt.n(d.over_upload_limit.c)}</div><div class="small dim">${esc(fmt.bytes(d.over_upload_limit.b))}. Too large for one Cloudflare request. The uploader splits them into chunks.</div></section>
-    </div>` + (D.anList && D.anList.title ? `<div class="ph" style="padding:10px 18px"><h5>${esc(D.anList.title)}</h5></div>` + table('anlist', PATH_LABELS, pathRows(D.anList.rows)) : '');
+    </div>` + filtered;
   }
   if (tab === 'age') {
     const col = (rows, color) => columns(rows.map((r) => ({ k: r.k, v: r.b, sub: fmt.n(r.c) + ' files', color })), fmt.bytes);
@@ -1667,6 +2005,13 @@ function anTabBody() {
       <span class="mix smt-2">${Object.entries(d.cats || {}).sort((a, b) => b[1] - a[1]).map(([c, b]) => `<i title="${esc(c)} ${esc(fmt.bytes(b))}" style="flex:${b};background:${CAT_COLOR[c] || CAT_COLOR.other}"></i>`).join('')}</span>
       <div class="small dim smt-2">scanned ${esc(fmt.ago(d.scanned))}</div></section>`).join('')}</div>`;
 }
+function openAnalyzeFolder(mount, path) {
+  if (String(mount) !== String(S.anMount)) { S.anMount = mount; save(); }
+  if (D.anList?.kind === 'cat') D.anList = null;
+  S.anPath = path;
+  render(true);
+  return pollAnalyze();
+}
 Object.assign(ACT, {
   anMount(m) {
     if (!isRootAccount()) {
@@ -1674,29 +2019,46 @@ Object.assign(ACT, {
       if (m === 'all') m = allowed[0]?.mount;
       else if (!allowed.some((d) => +d.mount === +m)) return note('You can’t analyze that drive. Ask an administrator for access.', { err: true });
     }
-    D.anDD = false; S.anMount = m === 'all' ? 'all' : +m; S.anPath = '/'; D.anList = null; D.dupes = null; save(); pollAnalyze();
+    D.anDD = false;
+    if (String(m) === String(S.anMount) && S.anPath === '/') { render(true); return; }
+    return openAnalyzeFolder(m === 'all' ? 'all' : +m, '/');
   },
   anDD() { D.anDD = !D.anDD; render(true); },
-  anGo(p) { S.anPath = p || '/'; pollAnalyze(); },
-  anGoM(arg) { const i = arg.indexOf('|'); S.anMount = +arg.slice(0, i); S.anPath = arg.slice(i + 1); save(); pollAnalyze(); },
-  anReveal(p) { const tm = S.anMount !== 'all' ? S.anMount : (served().find((x) => x.online !== false) || {}).mount; S.fmount = tm; go('files'); ACT.freveal(p); },
+  async anReload() {
+    if (hasCap('system.compression')) await ACT.compressRun();
+    await pollAnalyze(true);
+  },
+  anGo(p) {
+    if (p !== S.anPath) return openAnalyzeFolder(S.anMount, p);
+  },
+  anGoM(arg) {
+    const i = arg.indexOf('|'), m = +arg.slice(0, i);
+    return openAnalyzeFolder(m, arg.slice(i + 1));
+  },
   anRevealM(arg) { const i = arg.indexOf('|'); S.fmount = +arg.slice(0, i); go('files'); ACT.freveal(arg.slice(i + 1)); },
-  anOpenFiles() { const tm = S.anMount !== 'all' ? S.anMount : (served().find((x) => x.online !== false) || {}).mount; S.fmount = tm; go('files'); ACT.fgo(S.anPath); },
-  async anTab(t) {
+  anOpenFiles() { S.fmount = S.anMount; go('files'); ACT.fgo(S.anPath); },
+  anTab(t, el) {
+    anDetailRequest++;
     S.anTab = t; D.anList = null; render(true);
-    try {
-      if (t === 'dupes') D.dupes = await get('/api/analyze/dupes' + (S.anMount !== 'all' ? '?mount=' + S.anMount : ''));
-      if (t === 'cold') D.anList = Object.assign(await get('/api/analyze/list?kind=cold' + (S.anMount !== 'all' ? '&mount=' + S.anMount : '')), { kind: 'cold' });
-      render(true);
-    } catch (e) { note(e.message); }
+    if (el?.closest('.an-kpis')) {
+      $('#an-diagnostics').focus({ preventScroll: true });
+      $('#an-diagnostics').scrollIntoView({ block: 'start', behavior: 'instant' });
+    }
+    if (anOverview()) return loadAnalyzeDetail();
   },
   async anList(arg) {
-    const [kind, value] = arg.split('|');
+    const split = arg.indexOf('|'), kind = arg.slice(0, split), value = arg.slice(split + 1);
+    const mount = S.anMount, path = S.anPath, tab = kind === 'cat' ? 'extensions' : S.anTab;
+    const request = ++anDetailRequest;
+    if (S.anTab !== tab) { S.anTab = tab; D.anList = null; render(true); }
     try {
-      const r = await get(`/api/analyze/list?kind=${kind}&value=${enc(value)}` + (S.anMount !== 'all' ? '&mount=' + S.anMount : ''));
-      D.anList = Object.assign(r, { kind, title: { ext: 'Files with .' + value, cat: 'Category: ' + value, over_cache_limit: 'Files over 512 MB', video: 'Video files' }[kind] });
+      const r = await get(`/api/analyze/list?kind=${kind}&value=${enc(value)}` + anMountQuery() + (kind === 'cat' ? '&path=' + enc(path) : ''));
+      if (request !== anDetailRequest || mount !== S.anMount || path !== S.anPath || tab !== S.anTab || S.view !== 'analyze') return;
+      const extTitle = value ? 'Files with .' + value : 'Files without an extension';
+      D.anList = { ...r, kind, title: { ext: extTitle, cat: 'Category: ' + value, over_cache_limit: 'Files over 512 MB', video: 'Video files' }[kind] };
       render(true);
-    } catch (e) { note(e.message); }
+      if (kind === 'cat') $('#an-diagnostics').scrollIntoView({ block: 'start', behavior: 'instant' });
+    } catch (e) { if (request === anDetailRequest) note(e.message); }
   },
   async anTrash(arg) {
     const i = arg.indexOf('|'), mount = +arg.slice(0, i), p = arg.slice(i + 1);

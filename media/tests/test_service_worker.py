@@ -525,12 +525,30 @@ class TestImageJobs(Base):
         self.assertEqual(self.job(j1)["state"], "done")
         self.mon.mem = 2000.0                       # above worker.mem_min_mb, below imaging.LOW_MEM_MB
         j2 = self.enqueue("image", "/big.png")
-        with mock.patch.object(imaging, "encode_auto", side_effect=imaging.TooLarge(200.0, 150.0)):
+        with mock.patch.object(imaging, "encode_auto", side_effect=imaging.TooLarge(200.0, 150.0, "avif")), \
+                mock.patch.object(imaging, "total_ram_mb", return_value=16000.0):
             self.step(w, "encode")
         self.assertIsNone(self.db.variant(self.key(w, "/big.png", "auto:avif:v1")))
         self.assertEqual((self.job(j2)["state"], self.job(j2)["error_kind"]), ("queued", "low_memory"))
+        self.assertIn("GB free memory", self.job(j2)["error"])      # the reason, not just "exceeds the limit"
         reasons = sorted(e["detail"]["reason"] for e in self.events(w, "image.skipped"))
         self.assertEqual(reasons, ["low_memory", "too_large"])
+
+    def test_too_large_for_this_machine_is_final(self):
+        """Within bg_max_mp but beyond what the machine's whole RAM can hold: a decision with the reason, not a
+        'low memory' job that fails again after every restart."""
+        self.put("/giant.png", noise_png())
+        w = self.make_worker()
+        self.mon.mem = 2000.0
+        j = self.enqueue("image", "/giant.png")
+        with mock.patch.object(imaging, "encode_auto", side_effect=imaging.TooLarge(200.0, 60.0, "webp")), \
+                mock.patch.object(imaging, "total_ram_mb", return_value=4096.0):
+            self.step(w, "encode")
+        self.assertEqual(self.job(j)["state"], "done")
+        row = self.db.variant(self.key(w, "/giant.png", "auto:avif:v1"))
+        self.assertEqual((row["beneficial"], row["reason"]), (0, "too_large"))
+        ev = [e for e in self.events(w, "image.skipped") if e["detail"]["reason"] == "too_large"]
+        self.assertIn("this machine has 4.0 GB", ev[0]["detail"]["detail"])
 
     def test_decode_error_retries_then_not_beneficial(self):
         now = [2_000_000.0]
@@ -617,14 +635,14 @@ class TestVideoJobs(Base):
                 mock.patch.object(video, "probe", return_value=video_info(full, 4096)), \
                 mock.patch.object(video, "transcode", self.fake_transcode(1000)):
             self.step(w, "encode")
-        row = self.db.variant(self.key(w, "/clip.mp4", "auto:webm:v1"))
+        row = self.db.variant(self.key(w, "/clip.mp4", "auto:webm:v2"))
         self.assertEqual((row["beneficial"], row["fmt"], row["kind"], row["bytes"]), (1, "webm", "vid", 1000))
         self.assertTrue(row["file"].startswith("/vid/") and w.cache.exists(row["file"]))
         self.assertEqual(self.job(jid)["state"], "done")
         self.assertEqual(os.listdir(w.cache.tmp_dir), [])
 
     def test_mp4_job(self):
-        """{"want": "mp4"}: planned, transcoded and stored as MP4 under auto:mp4:v1 (the key media.py looks up)."""
+        """{"want": "mp4"}: planned, transcoded and stored as MP4 under auto:mp4:v2 (the key media.py looks up)."""
         full = self.put("/clip.mov", b"\0" * 4096)
         jid = self.enqueue("video", "/clip.mov", params='{"want":"mp4"}')
         w = self.make_worker()
@@ -639,7 +657,7 @@ class TestVideoJobs(Base):
             self.step(w, "encode")
         self.assertEqual((seen["plan"]["format"], seen["plan"]["codec"]), ("mp4", "h264"))
         self.assertTrue(seen["dst"].endswith(".mp4"))
-        row = self.db.variant(self.key(w, "/clip.mov", "auto:mp4:v1"))
+        row = self.db.variant(self.key(w, "/clip.mov", "auto:mp4:v2"))
         self.assertEqual((row["beneficial"], row["fmt"], row["file"].rsplit(".", 1)[-1]), (1, "mp4", "mp4"))
         self.assertEqual(self.job(jid)["result"]["variant"], "mp4")
 
@@ -726,7 +744,7 @@ class TestVideoJobs(Base):
                 mock.patch.object(video, "probe", return_value=video_info(full, 4096)), \
                 mock.patch.object(video, "transcode", self.fake_transcode(3900)):
             self.step(w, "encode")
-        row = self.db.variant(self.key(w, "/clip.mp4", "auto:webm:v1"))
+        row = self.db.variant(self.key(w, "/clip.mp4", "auto:webm:v2"))
         self.assertEqual((row["beneficial"], row["file"], row["bytes"]), (0, None, 3900))
         self.assertEqual(os.listdir(w.cache.tmp_dir), [])
         full2 = self.put("/av1.mkv", b"\0" * 4096)
@@ -738,7 +756,7 @@ class TestVideoJobs(Base):
                 mock.patch.object(video, "transcode", side_effect=AssertionError("must not transcode")):
             self.step(w, "encode")
         self.assertEqual(self.job(jid)["result"], {"variant": "orig", "reason": "already_av1"})
-        self.assertEqual(self.db.variant(self.key(w, "/av1.mkv", "auto:webm:v1"))["beneficial"], 0)
+        self.assertEqual(self.db.variant(self.key(w, "/av1.mkv", "auto:webm:v2"))["beneficial"], 0)
 
 
 # ---------------------------------------------------------------------------------------------------- housekeeping

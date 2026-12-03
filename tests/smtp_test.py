@@ -25,12 +25,12 @@ class SMTP_SSL(Fake): pass
 
 
 smtplib.SMTP, smtplib.SMTP_SSL = SMTP, SMTP_SSL
-args = ("Corium <alerts@example.com>", ["a@x.org", "b@x.org"], "[Corium] Test", "plain", "<p>html</p>")
+args = ("Strata <alerts@example.com>", ["a@x.org", "b@x.org"], "[Strata] Test", "plain", "<p>html</p>")
 
 alerts.send_smtp({"host": "mail.example.com", "user": "u", "password": "p"}, *args)
 assert calls[:3] == [("open", "SMTP", "mail.example.com", 587), ("starttls",), ("login", "u", "p")], calls
 m = calls[3][1]
-assert m["To"] == "a@x.org, b@x.org" and m["Subject"] == "[Corium] Test" and m["Message-ID"].endswith("@example.com>")
+assert m["To"] == "a@x.org, b@x.org" and m["Subject"] == "[Strata] Test" and m["Message-ID"].endswith("@example.com>")
 assert [p.get_content_type() for p in m.iter_parts()] == ["text/plain", "text/html"]
 
 calls.clear()

@@ -7,7 +7,8 @@ Configure in strata.json (or Security › Alerts › Delivery):
 Mail goes out over SMTP when smtp.host is set (any provider or a self-hosted server), otherwise through the Resend API
 ("resend_api_key": "re_..."). Without either everything still works - alerts are kept in the database and listed in
 the Alerts view.
-"webhooks": ["https://..."] also posts each batch to Discord, Slack, ntfy (by host name) or any other URL as JSON.
+"webhooks": ["https://..."] also posts to Discord, Slack, ntfy (by host name) or any other URL as JSON; what each
+one gets and how it looks is set per hook (hooks.py, Settings › Webhooks).
 """
 import collections
 import json
@@ -20,11 +21,13 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from email.message import EmailMessage
-from email.utils import formatdate, make_msgid
+from email.utils import formatdate, make_msgid, parseaddr
 
 import core
+import hooks
 import mailtpl
 from core import CFG, connect, get_meta, log, rows_of, set_meta
+from hooks import hook_kind
 
 SEV = {"info": 0, "warning": 1, "critical": 2}
 RESEND = "https://api.resend.com/emails"
@@ -45,6 +48,14 @@ def mail_ready(a=None):
     """Sign-in codes and invitations can be sent: a provider and a sender address."""
     a = CFG["alerts"] if a is None else a
     return bool(provider(a) and a.get("from"))
+
+
+def alert_sender(a=None):
+    a = CFG["alerts"] if a is None else a
+    if a.get("alert_from"):
+        return a["alert_from"]
+    address = parseaddr(a.get("from") or "")[1]
+    return "corium@" + address.rsplit("@", 1)[1] if "@" in address else a.get("from", "")
 
 
 def send_smtp(smtp, sender, recipients, subject, text, body_html):
@@ -69,42 +80,14 @@ def send_smtp(smtp, sender, recipients, subject, text, body_html):
         raise RuntimeError("SMTP %s:%s: %s" % (host, port, e))
 
 
-def hook_kind(url):
-    # ponytail: picked by host name; a self-hosted ntfy needs "ntfy" in its host name, everything else gets JSON
-    host = (urllib.parse.urlsplit(url).hostname or "").lower()
-    if host in ("discord.com", "discordapp.com"):
-        return "discord"
-    if host == "hooks.slack.com":
-        return "slack"
-    if host == "ntfy.sh" or "ntfy" in host.split(".")[0]:
-        return "ntfy"
-    return "json"
-
-
 def post_hook(url, title, text, severity="warning"):
-    """One webhook POST in the format its service expects. Raises on any failure."""
-    kind = hook_kind(url)
-    headers = {"User-Agent": "Corium/1", "Content-Type": "application/json"}
-    if kind == "ntfy":
-        data = text.encode()
-        headers.update({"Content-Type": "text/plain; charset=utf-8", "Title": title.encode("ascii", "replace").decode(),
-                        "Priority": NTFY_PRIORITY.get(severity, "3")})
-    elif kind == "discord":
-        data = json.dumps({"content": ("**%s**\n%s" % (title, text))[:2000]}).encode()
-    elif kind == "slack":
-        data = json.dumps({"text": "*%s*\n%s" % (title, text)}).encode()
-    else:  # title + message also suit Gotify, Home Assistant and n8n
-        data = json.dumps({"title": title, "message": text, "severity": severity, "source": "strata"}).encode()
-    u = urllib.parse.urlsplit(url)
-    if u.scheme not in ("http", "https") or not u.hostname:
-        raise RuntimeError("%s webhook: only http(s) URLs" % kind)
-    import files  # here, not at the top: files imports core like we do, and this keeps start-up order untouched
-    req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-    try:  # the pinned opener refuses loopback / private / metadata addresses, also after DNS tricks and redirects
-        with files._pinned_opener().open(req, timeout=15) as r:
-            r.read(1024)
-    except urllib.error.HTTPError as e:
-        raise RuntimeError("%s webhook answered %s" % (kind, e.code))
+    """One plain webhook POST (title + text) in the format its service expects. Raises on any failure."""
+    fmt = hook_kind(url)
+    body = {"discord": {"content": ("**%s**\n%s" % (title, text))[:2000], "allowed_mentions": {"parse": []}},
+            "slack": {"text": "*%s*\n%s" % (title, text)},
+            "ntfy": {"title": title, "message": text, "priority": NTFY_PRIORITY.get(severity, "3")}}.get(
+        fmt, {"title": title, "message": text, "severity": severity, "source": "strata"})
+    hooks.post(url, fmt, body)
 
 
 class Alerts(threading.Thread):
@@ -147,7 +130,7 @@ class Alerts(threading.Thread):
             n = len(q)
         if n in (5, 20, 100):
             self.raise_("login", "warning" if n < 20 else "critical", "%d failed logins from %s" % (n, ip),
-                        "Last attempted user name: %r. The address is locked out after 8 failures in 15 minutes." % user[:40],
+                        "Last attempted user name: %r. Blacklisting after 8 failures in 15 minutes." % user[:40],
                         "loginfail:%s:%d" % (ip, n))
 
     def login_ok(self, ip, user):
@@ -158,7 +141,7 @@ class Alerts(threading.Thread):
         finally:
             db.close()
         if not seen:
-            self.raise_("login", "info", "New sign-in from %s" % ip, "User %s signed in from an address not seen before." % user,
+            self.raise_("login", "info", "New sign-in from %s" % ip, "User %s signed in from an unknown address!" % user,
                         "newip:%s" % ip, coalesce_minutes=24 * 60)
 
     # -- periodic checks
@@ -202,9 +185,9 @@ class Alerts(threading.Thread):
         a = CFG["alerts"]
         return bool(mail_ready(a) and a.get("to"))
 
-    def send(self, subject, text, body_html):
+    def send(self, subject, text, body_html, kind="mail"):
         a = CFG["alerts"]
-        return self.send_to(a["to"], subject, text, body_html)
+        return self.send_to(a["to"], subject, text, body_html, kind=kind)
 
     def send_to(self, recipients, subject, text, body_html, kind="mail"):
         a = CFG["alerts"]
@@ -217,11 +200,12 @@ class Alerts(threading.Thread):
             if len(q) >= limit:
                 raise RuntimeError("hourly e-mail limit reached")
             q.append(now)
+        sender = alert_sender(a) if kind == "alert" else a["from"]
         if provider(a) == "smtp":
-            send_smtp(a["smtp"], a["from"], list(recipients or []), subject, text, body_html)
+            send_smtp(a["smtp"], sender, list(recipients or []), subject, text, body_html)
             return
         req = urllib.request.Request(RESEND, method="POST", data=json.dumps({
-            "from": a["from"], "to": list(recipients or []), "subject": subject, "text": text, "html": body_html}).encode(),
+            "from": sender, "to": list(recipients or []), "subject": subject, "text": text, "html": body_html}).encode(),
             headers={"Authorization": "Bearer " + a["resend_api_key"], "Content-Type": "application/json",
                      "User-Agent": "Corium/1"})
         try:
@@ -233,12 +217,19 @@ class Alerts(threading.Thread):
     def hooks(self):
         return [u for u in CFG["alerts"].get("webhooks") or [] if u]
 
-    def notify(self, subject, text, body_html, severity="warning"):
-        """E-mail and every webhook; one channel failing doesn't stop the others. Raises only if all of them fail."""
+    def notify(self, subject, text, body_html, severity="warning", event=None):
+        """E-mail and every webhook; one channel failing doesn't stop the others. Raises only if all of them fail.
+        `event` ("test", {"requested_by": ...}) lets each hook render its own message; without it they get the
+        subject and text (and a public hook nothing: the text isn't checked for what the public may see)."""
         errors, sent = [], 0
         for url in self.hooks():
             try:
-                post_hook(url, subject, text, severity)
+                if event and event[0] == "test":
+                    hooks.deliver_test(url, event[1].get("requested_by") or "owner")
+                elif hooks.profile(hooks.hook_id(url))["mode"] == "public":
+                    continue
+                else:
+                    post_hook(url, subject, text, severity)
                 sent += 1
             except Exception as e:
                 errors.append("%s: %s" % (urllib.parse.urlsplit(url).hostname, e))
@@ -255,28 +246,8 @@ class Alerts(threading.Thread):
         return sent
 
     def deliver(self):
-        if not (self.configured() or self.hooks()):
-            return
-        minsev = SEV.get(CFG["alerts"].get("min_severity"), 1)
-        db = connect()
-        try:
-            rows = rows_of(db.execute("SELECT * FROM alert WHERE sent=0 AND ts > ? ORDER BY id LIMIT 20",
-                                      [time.time() - 6 * 3600]))
-            todo = [r for r in rows if SEV.get(r["severity"], 0) >= minsev]
-            if not todo:
-                if rows:
-                    with db:
-                        db.executemany("UPDATE alert SET sent=2 WHERE id=?", [(r["id"],) for r in rows])
-                return
-            m = mailtpl.build("alert", mailtpl.alert_vars(todo))
-            top = max((r["severity"] for r in todo), key=lambda v: SEV.get(v, 0))
-            self.notify(m["subject"], m["text"], m["html"], top)
-            with db:
-                db.executemany("UPDATE alert SET sent=1 WHERE id=?", [(r["id"],) for r in rows])
-        except Exception as e:
-            log("alert delivery failed: %s" % e)
-        finally:
-            db.close()
+        import automation
+        automation.deliver(self)
 
     def digest(self):
         a = CFG["alerts"]
@@ -309,22 +280,31 @@ class Alerts(threading.Thread):
                  ("Suspicious requests (not in the error counts)", "%s from %s addresses" % (figures["suspicious"], figures["suspicious_ips"])),
                  ("New blacklist entries", figures["bans"]), ("Alerts", alerts_)]
         weekly = span > 86400
-        try:
-            m = mailtpl.build("digest", dict(figures, period="Weekly" if weekly else "Daily", span="week" if weekly else "day",
-                                             **mailtpl.stats_vars(lines)))
-            self.notify(m["subject"], m["text"], m["html"], "info")
-        except Exception as e:
-            log("digest failed: %s" % e)
+        if self.configured():
+            try:
+                m = mailtpl.build("digest", dict(figures, period="Weekly" if weekly else "Daily", span="week" if weekly else "day",
+                                                 **mailtpl.stats_vars(lines)))
+                self.send(m["subject"], m["text"], m["html"])
+            except Exception as e:
+                log("digest failed: %s" % e)
+        for url in self.hooks():  # each hook its own figures (public: the public page's) and look
+            try:
+                hooks.deliver_digest(url, weekly)
+            except Exception as e:
+                log("digest to %s failed: %s" % (urllib.parse.urlsplit(url).hostname, e))
+
+    def tick(self):
+        # One broken health probe or digest must not prevent independent delivery work.
+        for name in ("checks", "deliver", "digest"):
+            try:
+                getattr(self, name)()
+            except Exception:
+                log("alerts %s error:\n" % name + traceback.format_exc())
 
     def run(self):
         time.sleep(30)
         while True:
-            try:
-                self.checks()
-                self.deliver()
-                self.digest()
-            except Exception:
-                log("alerts error:\n" + traceback.format_exc())
+            self.tick()
             time.sleep(30)
 
 
@@ -339,11 +319,13 @@ def q_alerts(q):
     smtp = a.get("smtp") or {}
     return {"alerts": rows, "open": dict(open_), "config": {
         "configured": bool(mail_ready(a) and a.get("to")), "provider": provider(a), "choice": a.get("provider") or "",
-        "key_set": bool(a.get("resend_api_key")), "from": a.get("from", ""), "to": a.get("to", []),
+        "key_set": bool(a.get("resend_api_key")), "from": a.get("from", ""), "alert_from": a.get("alert_from", ""),
+        "default_alert_from": alert_sender(dict(a, alert_from="")), "to": a.get("to", []),
         "smtp": {"host": smtp.get("host", ""), "port": smtp.get("port") or "", "security": smtp.get("security") or "starttls",
                  "user": smtp.get("user", ""), "password_set": bool(smtp.get("password"))},
         "min_severity": a.get("min_severity"), "digest": a.get("digest"), "digest_hour": a.get("digest_hour"),
-        "max_per_hour": a.get("max_per_hour"),
+        "max_per_hour": a.get("max_per_hour"), "max_per_alert_per_hour": a.get("max_per_alert_per_hour", 1),
+        "mail_silenced": a.get("mail_silenced", False), "silenced_alerts": a.get("silenced_alerts", []),
         # the URLs carry their own secret (Discord, Slack): only host and format leave the server
         "webhooks": [{"host": urllib.parse.urlsplit(u).hostname, "kind": hook_kind(u)} for u in a.get("webhooks") or []]}}
 

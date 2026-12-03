@@ -12,7 +12,7 @@ $site    = $PSScriptRoot
 $tele    = Split-Path $site -Parent                               # <install folder>\telemetry
 $static  = Join-Path $tele 'static'
 $backups = Join-Path (Split-Path (Split-Path $tele -Parent) -Parent) 'backups'
-$task    = 'Strata Telemetry'  # the task keeps its old name (docs/RENAMING.md)
+$task    = 'Strata Telemetry'
 $local   = 'http://127.0.0.1:8082'
 $py      = (Get-Command python -ErrorAction Stop).Source
 
@@ -29,9 +29,20 @@ function Test-Live {
     if ($r.StatusCode -ne 200) { return "GET / returned $($r.StatusCode)" }
     if (-not $r.Headers['Content-Security-Policy']) { return 'no Content-Security-Policy header' }
     $assets = (Get-Content (Join-Path $static 'manifest.json') -Raw | ConvertFrom-Json).assets
-    foreach ($a in $assets) {
-        if ($r.Content -notmatch [regex]::Escape($a) -and $a -notlike 'fonts/*') { return "index.html does not reference $a" }
-        $c = Get-Code "$local/$a"; if ($c -ne 200) { return "/$a returned $c" }
+    $sha = [System.Security.Cryptography.SHA384]::Create()
+    try {
+        foreach ($a in $assets) {
+            $asset = Invoke-WebRequest "$local/$a" -UseBasicParsing -TimeoutSec 5
+            if ($asset.StatusCode -ne 200) { return "/$a returned $($asset.StatusCode)" }
+            if ($a -match '\.(js|css)$') {
+                $ref = [regex]::Match($r.Content, '(?:href|src)="/' + [regex]::Escape($a) + '" integrity="sha384-([^"]+)"')
+                if (-not $ref.Success) { return "index.html has no integrity reference for /$a" }
+                $digest = [Convert]::ToBase64String($sha.ComputeHash($asset.RawContentStream.ToArray()))
+                if ($digest -cne $ref.Groups[1].Value) { return "/$a failed its integrity check" }
+            }
+        }
+    } finally {
+        $sha.Dispose()
     }
     foreach ($p in '/api/live', '/api/stats?range=24h') { $c = Get-Code "$local$p"; if ($c -ne 200) { return "$p returned $c" } }
     return $null
@@ -58,7 +69,9 @@ Get-ChildItem $static -Recurse -File | ForEach-Object {
 
 Write-Host '4/5 restarting the service'
 $up = Restart-Telemetry
-$problem = if ($up) { Test-Live } else { 'service did not come back within 20 s' }
+$problem = if ($up) {
+    try { Test-Live } catch { $_.Exception.Message }
+} else { 'service did not come back within 20 s' }
 
 if ($problem) {
     Write-Host "5/5 FAILED: $problem - rolling back" -ForegroundColor Red

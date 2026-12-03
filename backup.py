@@ -16,6 +16,19 @@ import zipfile
 import core
 
 SECRET = re.compile(r"secret|password|_hash|api_key|api_token|admin_token|recovery|totp|webhooks", re.I)
+# sign-in state is never part of a backup: restoring a session, an e-mailed code or an invite / reset link from a
+# snapshot could undo a sign-out, revocation or password reset done after it. New backups leave these tables empty,
+# a restore empties them (older backups still carry them), and everyone signs in again.
+AUTH_STATE = ("session", "account_code", "account_invite")
+
+
+def clear_auth_state(db):
+    """Empty the sign-in tables in the open sqlite3 connection `db` (tables an older backup lacks are skipped)."""
+    have = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    with db:
+        for t in AUTH_STATE:
+            if t in have:
+                db.execute("DELETE FROM %s" % t)
 
 
 def strip(d):
@@ -33,12 +46,15 @@ def write(out):
     if os.path.exists(core.CONFIG_PATH):
         with open(core.CONFIG_PATH, encoding="utf-8-sig") as f:
             raw = json.load(f)
+    raw.pop("usage", None)  # consent and the reporting identity belong to this installation
     fd, tmp = tempfile.mkstemp(prefix=".strata-backup-", suffix=".db", dir=os.path.dirname(core.DB_PATH))
     os.close(fd)
     try:
         src, dst = core.connect(), sqlite3.connect(tmp)
         try:
             src.backup(dst)  # a consistent snapshot while other threads keep writing
+            clear_auth_state(dst)
+            dst.execute("VACUUM")  # the deleted rows' pages too
         finally:
             dst.close()
             src.close()
@@ -69,6 +85,7 @@ def restore(zpath):
             cfg = {}
         if not isinstance(cfg, dict):
             raise ValueError("strata.json in the backup is not a settings object")
+        cfg.pop("usage", None)
         max_db = shutil.disk_usage(os.path.dirname(core.DB_PATH)).free // 2
         size = z.getinfo("strata.db").file_size
         if size > max_db:
@@ -101,9 +118,11 @@ def restore(zpath):
                 ok, has = "not a database", None
             if ok != "ok" or not has:
                 raise ValueError("the database in the backup is damaged or not Corium's (%s)" % ok)
+            clear_auth_state(src)  # an older backup's sessions, codes and invites never reach the live database
             live = core.connect()
             try:
                 src.backup(live)
+                clear_auth_state(live)  # and nothing signed in before the restore survives it
             finally:
                 live.close()
         finally:

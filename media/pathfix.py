@@ -11,7 +11,8 @@ import site
 import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))          # <install folder>\media
-VENDOR = os.path.join(os.path.dirname(HERE), "vendor")      # <install folder>\vendor
+ROOT = os.path.dirname(HERE)                              # <install folder>
+VENDOR = os.path.join(ROOT, "vendor")                     # <install folder>\vendor
 DIAG = {}
 
 
@@ -37,6 +38,8 @@ def apply():
         user_site = os.path.join(_roaming_appdata(), "Python", "Python%d%d" % sys.version_info[:2], "site-packages")
         if os.path.isdir(user_site) and user_site not in sys.path:
             site.addsitedir(user_site)
+        if os.path.isdir(ROOT) and ROOT not in sys.path:
+            sys.path.append(ROOT)
         DIAG.update(vendor=VENDOR, vendor_exists=os.path.isdir(VENDOR), user_site=user_site,
                     user_site_exists=os.path.isdir(user_site))
     except Exception as e:  # never fatal

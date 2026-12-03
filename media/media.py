@@ -57,6 +57,10 @@ import events as events_mod
 import imaging
 import store as store_mod
 import video
+import video_stream
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from media_transcode import DEFAULTS as TRANSCODING, IMAGE_OUTPUTS, Limit, quality, requested_format
 
 VERSION = "1.0"
 PROC = "media"
@@ -106,7 +110,7 @@ def spec_auto(want, width=None, profile=None):
 
 def parse_spec(spec):
     """{"want", "width"} of an auto spec (worker jobs carry the spec, not the request)."""
-    m = re.fullmatch(r"auto:(avif|webp):(?:w=(\d+|full):[^:]*:v2|v1)", spec or "")
+    m = re.fullmatch(r"auto:(avif|webp):(?:w=(\d+|full):[^:]*:v2|v1)(?::m=[0-9a-f]+)?", spec or "")
     if not m:
         return None
     return {"want": m.group(1), "width": int(m.group(2)) if m.group(2) and m.group(2) != "full" else None}
@@ -284,22 +288,24 @@ class Ctx:
     """One media request: mount, paths, stat, query, the cache values Caddy passed in and the request facts the
     optimizer needs (method, validators, bypass)."""
     __slots__ = ("conf", "mid", "mount", "rel", "full", "src", "st", "q", "browser", "edge", "ver", "method", "inm",
-                 "conditional", "bypass", "negotiated")
+                 "conditional", "bypass", "negotiated", "client_format_ip", "host")
 
     def __init__(self, conf, mid, mount, rel, full, q, browser, edge, method="GET", inm="", conditional=False,
-                 bypass=None):
+                 bypass=None, host=""):
         self.conf, self.mid, self.mount, self.rel, self.full, self.q = conf, mid, mount, rel, full, q
         self.src, self.st, self.ver = full, None, None
         self.browser = _hv(browser or "") or FALLBACK_CC
         self.edge = _hv(edge or "")          # "" = older rules.py: single-header behaviour
         self.method, self.inm, self.conditional, self.bypass = method, inm or "", conditional, bypass
         self.negotiated = False              # the answer depends on Accept (-> Vary: Accept)
+        self.client_format_ip = None
+        self.host = host or ""
 
     def cc(self, short=False):
         """(browser value, CDN value) for an accel/orig answer; both always non-empty.
         short=True: the CDN keeps it briefly (deferred / bypassed encode). short="nostore": nobody stores it - an
         answer that depends on a request header which is not part of the cache key (Cache-Control: no-transform)."""
-        if short == "nostore":
+        if short == "nostore" or "f" in self.q:
             return "private, no-store", "no-store"
         if not short:
             return self.browser, self.edge or self.browser
@@ -311,6 +317,7 @@ class Ctx:
 
 class Service:
     def __init__(self, conf_path=None, monitor=None):
+        self.client_formats = Limit()
         self.conf_path = conf_path or config.CONF_PATH
         self.started = time.time()
         c = config.load(self.conf_path)
@@ -335,6 +342,7 @@ class Service:
         self.verdicts, self.verdicts_ci = {}, {}
         self.v_seen, self.v_at, self.v_full_ts, self.v_full_at = 0.0, None, None, float("-inf")
         self.jobs = queue.Queue(maxsize=2000)
+        self.video_limit = Limit()
         self.q_lock = threading.Lock()
         self.recent = {}                           # enqueue dedupe key -> monotonic ts
         self.hashes = {}                           # (mount, rel, size, mtime) -> (monotonic ts, verdict | None)
@@ -669,7 +677,10 @@ class Service:
         self.count("bypass." + kind)
         self.events.emit_every(BYPASS_EVERY, "bypass." + kind, severity, ctx.mid, ctx.rel,
                                key=(ctx.mid, ctx.rel), **detail)
-        return ("orig", "deferred" if kind == "deferred" else "bypass;kind=%s" % kind, True)
+        # X-CDN-Image-Reason: why the original went out ("deferred:budget" = being encoded in the background)
+        why = detail.get("why")
+        return ("orig", "deferred" if kind == "deferred" else "bypass;kind=%s" % kind, True,
+                {"reason": kind + (":" + str(why) if why else "")})
 
     # ------------------------------------------------------------ lifecycle
     def start(self):
@@ -833,6 +844,17 @@ class Service:
             self.count("enqueue.dropped")
             return False
         return True
+
+    def request_video_part(self, ctx, params, priority, ip, opts, viewer):
+        def admit():
+            if not self.video_limit.admit({"jobs": 1, "per_minute": 48, "global_per_minute": 240}, ip):
+                return False
+            self.video_limit.release()
+            return True
+
+        return self.store.enqueue("video", ctx.mid, ctx.rel, size=ctx.st.st_size, mtime=ctx.st.st_mtime,
+                                  params=params, priority=priority, demand_s=opts["idle_seconds"],
+                                  demand_limit=opts["segment_queue"], renew_done=True, admit=admit, viewer=viewer)
 
     def _enqueuer(self):
         while True:
@@ -1001,8 +1023,10 @@ class Service:
             except ValueError as e:
                 return ("text", 400, str(e))
         # a video only gets here from Caddy's video matcher (redirect mode): its WebM / MP4, once there is one
-        want = (video.video_conf(ctx.conf)["format"] if ext in config.VIDEO_EXT and not width else
+        want = (video.effective_format(ctx.conf) if ext in config.VIDEO_EXT and not width else
                 negotiate_format(accept) if ext in config.NEGOTIABLE or width else "orig")
+        if want == "avif" and video.prefer_webp_images(ctx.conf) and parse_accept(accept).get("image/webp", 0) > 0:
+            want = "webp"
         self.count("negotiate." + want)
         self.metric("image_optimizer_negotiations_total", format=want)
         keep = [(k, v) for k, v in ctx.q.items() if k not in ("w", "_v")]
@@ -1152,7 +1176,10 @@ class Service:
                 return self.bypass(ctx, "decode_error", error="%s: %s" % (e.__class__.__name__, str(e)[:200]))
             if sw and width < sw:
                 target = width   # else the rung is not smaller than the source: same variant as full size
-        spec = imaging.auto_spec(want, target, ctx.conf)
+        policy, stamp, mtok = config.resolve_metadata(
+            ctx.conf, ctx.mid, ctx.rel, ctx.host, config.url_path_for(ctx.mount, ctx.rel)
+        )
+        spec = imaging.auto_spec(want, target, ctx.conf) + ((":m=" + mtok) if mtok else "")
         key = self.cache.key(ctx.mid, ctx.rel, ctx.st.st_size, ctx.st.st_mtime, spec)
         ans = self.lookup(key, ctx)
         if ans:
@@ -1161,6 +1188,8 @@ class Service:
             return ans
         self.metric("image_optimizer_cache_misses_total")
         params = {"want": want, "width": target, "spec": spec}
+        if mtok and ctx.host:
+            params["host"] = ctx.host
         if ctx.method == "HEAD" or ctx.conditional:
             # metadata-only / revalidation requests never pay for an encode on the request path
             return self.defer(ctx, params, "head" if ctx.method == "HEAD" else "conditional")
@@ -1172,7 +1201,7 @@ class Service:
             if not first:
                 ans = self.lookup(key, ctx)
                 return ans or self.bypass(ctx, "inflight", "info")
-            return self._auto_miss(ctx, want, spec, key, ic, target, info, params)
+            return self._auto_miss(ctx, want, spec, key, ic, target, info, params, meta_policy=policy, stamp=stamp)
 
     def sync_budget(self, ic, src_bytes):
         """Seconds a first request may spend encoding: image.sync_budget_s, raised up to sync_budget_max_s when
@@ -1185,7 +1214,7 @@ class Service:
             budget = max(budget, min(cap, 0.5 * src_bytes / (mbps * 1e6 / 8)))
         return budget
 
-    def _auto_miss(self, ctx, want, spec, key, ic, target, info, params):
+    def _auto_miss(self, ctx, want, spec, key, ic, target, info, params, meta_policy=None, stamp=None):
         c = ctx.conf
         try:
             info = info or imaging.probe(ctx.full, c)
@@ -1213,7 +1242,8 @@ class Service:
             return self.defer(ctx, params, why, est=round(est, 3), mp=mp)
 
         def run():
-            return imaging.encode_auto(ctx.full, info, plan, c, sync=True, model=self.model, mem_avail_mb=self.mem())
+            return imaging.encode_auto(ctx.full, info, plan, c, sync=True, model=self.model,
+                                      mem_avail_mb=self.mem(), meta_policy=meta_policy, stamp=stamp)
         return self.encode(ctx, key, spec, est, run, check_benefit=not out, width=out[0] if out else None,
                            params=params)
 
@@ -1253,7 +1283,10 @@ class Service:
             g = self.gate_check(ctx)
             if g:
                 return g
-        spec = spec_tf(p, ctx.ver)
+        policy, stamp, mtok = config.resolve_metadata(
+            c, ctx.mid, ctx.rel, ctx.host, config.url_path_for(ctx.mount, ctx.rel)
+        )
+        spec = spec_tf(p, ctx.ver) + ((":m=" + mtok) if mtok else "")
         key = self.cache.key(ctx.mid, ctx.rel, ctx.st.st_size, ctx.st.st_mtime, spec)
         ans = self.lookup(key)
         if ans:
@@ -1264,28 +1297,42 @@ class Service:
                 ans = self.lookup(key)
                 if ans:
                     return ans
+            if ctx.client_format_ip is None:
+                return self.encode_explicit_miss(ctx, p, key, spec, ic, meta_policy=policy, stamp=stamp)
+            if not self.client_formats.admit(c.get("transcoding") or TRANSCODING, ctx.client_format_ip):
+                return ("text", 429, "image processing limit reached; try again shortly")
             try:
-                info = imaging.probe(ctx.src, c)
-            except imaging.ImagingError as e:
-                return self.bypass(ctx, e.kind, error=str(e)[:200])
-            except Exception as e:
-                return self.bypass(ctx, "decode_error", error="%s: %s" % (e.__class__.__name__, str(e)[:200]))
-            if info.get("too_large"):
-                return self.bypass(ctx, "too_large", mp=info.get("mp"))
-            est, fm, out_mp = self._est_explicit(info, p, c)
-            mp = float(info.get("mp") or 0)
-            why = ("mp" if mp > float(ic["sync_max_mp"]) or mp > float(ic["max_mp"]) else
-                   "budget" if est > float(ic["sync_budget_s"]) else "")
-            if why:
-                return self.defer(ctx, {"tf": p}, why, est=est, mp=mp)
+                return self.encode_explicit_miss(ctx, p, key, spec, ic, meta_policy=policy, stamp=stamp)
+            finally:
+                self.client_formats.release()
 
-            def run():
-                data, fmt = imaging.encode_explicit(ctx.src, ctx.q, c)
-                if fmt in ("avif", "webp"):
-                    t = imaging.last_timing()
-                    self.model.observe(fmt, imaging.speed_for(fmt, c, True), out_mp, t.get("encode_s"))
-                return data, fmt
-            return self.encode(ctx, key, spec, est, run, check_benefit=False)
+    def encode_explicit_miss(self, ctx, p, key, spec, ic, meta_policy=None, stamp=None):
+        c = ctx.conf
+        try:
+            info = imaging.probe(ctx.src, c)
+        except imaging.ImagingError as e:
+            return self.bypass(ctx, e.kind, error=str(e)[:200])
+        except Exception as e:
+            return self.bypass(ctx, "decode_error", error="%s: %s" % (e.__class__.__name__, str(e)[:200]))
+        if info.get("too_large"):
+            return self.bypass(ctx, "too_large", mp=info.get("mp"))
+        est, fm, out_mp = self._est_explicit(info, p, c)
+        mp = float(info.get("mp") or 0)
+        why = ("mp" if mp > float(ic["sync_max_mp"]) or mp > float(ic["max_mp"]) else
+               "budget" if est > float(ic["sync_budget_s"]) else "")
+        if why:
+            dpar = {"tf": p, "spec": spec}
+            if meta_policy is not None and ctx.host:
+                dpar["host"] = ctx.host
+            return self.defer(ctx, dpar, why, est=est, mp=mp)
+
+        def run():
+            data, fmt = imaging.encode_explicit(ctx.src, ctx.q, c, meta_policy=meta_policy, stamp=stamp)
+            if fmt in ("avif", "webp"):
+                t = imaging.last_timing()
+                self.model.observe(fmt, imaging.speed_for(fmt, c, True), out_mp, t.get("encode_s"))
+            return data, fmt
+        return self.encode(ctx, key, spec, est, run, check_benefit=False)
 
     def family(self, ctx, width):
         """?w= without a negotiated format (edge mode for clients without AVIF/WebP, _v=orig): resize to the rung in
@@ -1304,12 +1351,17 @@ class Service:
             return self.bypass(ctx, "decode_error", error="%s: %s" % (e.__class__.__name__, str(e)[:200]))
         if not sw or width >= sw:   # never upscale: the rung covers the whole source -> the original itself
             return ("orig", "orig;reason=width_covers_source", False, {"cache": "decision", "source": "original"})
-        spec = "fam:w=%d:%s:v2" % (width, imaging.profile_token(ctx.conf))
+        policy, stamp, mtok = config.resolve_metadata(
+            ctx.conf, ctx.mid, ctx.rel, ctx.host, config.url_path_for(ctx.mount, ctx.rel)
+        )
+        spec = "fam:w=%d:%s:v2%s" % (width, imaging.profile_token(ctx.conf), (":m=" + mtok) if mtok else "")
         key = self.cache.key(ctx.mid, ctx.rel, ctx.st.st_size, ctx.st.st_mtime, spec)
         ans = self.lookup(key, ctx)
         if ans:
             return ans
         params = {"family": True, "width": width, "spec": spec}
+        if mtok and ctx.host:
+            params["host"] = ctx.host
         if ctx.method == "HEAD" or ctx.conditional:
             return self.defer(ctx, params, "head" if ctx.method == "HEAD" else "conditional")
         if self.backoff(key):
@@ -1328,7 +1380,7 @@ class Service:
                 return self.defer(ctx, params, "budget", est=est)
 
             def run():
-                return imaging.encode_family(ctx.full, info, width, ctx.conf)
+                return imaging.encode_family(ctx.full, info, width, ctx.conf, meta_policy=policy, stamp=stamp)
             return self.encode(ctx, key, spec, est, run, check_benefit=False, width=tw, params=params)
 
     def encode(self, ctx, key, spec, est, fn, check_benefit, width=None, params=None):
@@ -1393,7 +1445,13 @@ class Service:
         g = self.gate_check(ctx)
         if g:
             return g
-        key = self.cache.key(ctx.mid, ctx.rel, ctx.st.st_size, ctx.st.st_mtime, spec_video(fmt, ctx.conf))
+        if video_stream.options(ctx.conf)["strategy"] not in ("complete", "background"):
+            return ("redirect", "orig", False)
+        policy, stamp, mtok = config.resolve_metadata(
+            ctx.conf, ctx.mid, ctx.rel, ctx.host, config.url_path_for(ctx.mount, ctx.rel)
+        )
+        vspec = spec_video(fmt, ctx.conf) + ((":m=" + mtok) if mtok else "")
+        key = self.cache.key(ctx.mid, ctx.rel, ctx.st.st_size, ctx.st.st_mtime, vspec)
         try:
             row = self.store.variant(key)
         except Exception as e:
@@ -1405,8 +1463,14 @@ class Service:
             self.cache.touch(key)
             return ("accel", row["file"], fmt, "hit")
         vc = video.video_conf(ctx.conf)
-        if vc["enabled"] and fmt == vc["format"]:
-            self.enqueue("video", ctx.mid, ctx.rel, ctx.st, {"want": fmt}, 40)
+        eff_fmt = video.effective_format(ctx.conf)
+        if not explicit and fmt == "webm" and eff_fmt == "mp4":
+            return ("redirect", "mp4", False)
+        if vc["enabled"] and fmt == eff_fmt:
+            vpar = {"want": fmt, "spec": vspec}
+            if mtok and ctx.host:
+                vpar["host"] = ctx.host
+            self.enqueue("video", ctx.mid, ctx.rel, ctx.st, vpar, 40)
         return ("redirect", "orig", False)
 
     # ------------------------------------------------------------ /_stats
@@ -1505,12 +1569,21 @@ class Handler(BaseHTTPRequestHandler):
             fmt, src, w = config.ext_of(ctx.rel) or "original", "original", "full"
             cache = meta.get("cache") or ("deferred" if "deferred" in ans[1] else
                                           "bypass" if ans[1].startswith("bypass") else "original")
-        return [("X-CDN-Image-Format", "jpeg" if fmt == "jpg" else fmt), ("X-CDN-Image-Cache", cache),
-                ("X-CDN-Image-Source", src), ("X-CDN-Image-Width", str(w))]
+        out = [("X-CDN-Image-Format", "jpeg" if fmt == "jpg" else fmt), ("X-CDN-Image-Cache", cache),
+               ("X-CDN-Image-Source", src), ("X-CDN-Image-Width", str(w))]
+        if src == "original":   # never a path or an error text: the kind of reason only
+            reason = meta.get("reason") or (ans[1].split("reason=", 1)[1] if "reason=" in str(ans[1]) else "")
+            if reason:
+                out.append(("X-CDN-Image-Reason", re.sub(r"[^a-z0-9_:.;=-]", "", str(reason).lower())[:60]))
+        return out
 
     def render(self, ctx, ans):
         """accel / orig (empty 200s for Caddy's handle_response), 304, redirect, held, pending or a text error."""
         kind = ans[0]
+        if kind == "orig" and ctx.client_format_ip is not None:
+            if ans[1] in WAIT_KINDS:
+                return self.text(503, "image variant not ready; try again shortly", [("Retry-After", "15")])
+            return self.text(422, "could not convert this image")
         # ?_wait=1 (the gallery's thumbnails): load shedding answers 503 instead of the original, so a folder of
         # 640 px tiles never turns into the whole library at source size; the page retries, the variant gets built
         if kind == "orig" and ctx.q.get("_wait") and ans[1] in WAIT_KINDS:
@@ -1556,7 +1629,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.held()
         if kind == "pending":
             return self.pending(ctx.conf)
-        return self.text(ans[1], ans[2])
+        return self.text(ans[1], ans[2], [("Retry-After", "15")] if ans[1] == 429 else ())
 
     # ------------------------------------------------------------ dispatch
     def do_GET(self):
@@ -1647,25 +1720,147 @@ class Handler(BaseHTTPRequestHandler):
         full, rel = config.resolve(m, path)
         if not full:
             return self.text(404, "not found")
-        q = {k: v[-1] for k, v in urllib.parse.parse_qs(query, keep_blank_values=True).items()}
+        try:
+            q = {k: v[-1] for k, v in urllib.parse.parse_qs(query, keep_blank_values=True, max_num_fields=64).items()}
+        except ValueError:
+            return self.text(400, "too many query modifiers")
         inm = self.headers.get("If-None-Match") or ""
+        host = (self.headers.get("X-Forwarded-Host") or self.headers.get("Host") or "").split(",")[0].strip()
         ctx = Ctx(c, int(hdr), m, rel, full, q, self.headers.get("X-Strata-Cache"),
                   self.headers.get("X-Strata-Edge-Cache"), method=self.command, inm=inm,
                   conditional=bool(inm or self.headers.get("If-Modified-Since")),
-                  bypass=bypass_reason(q, self.headers))
+                  bypass=bypass_reason(q, self.headers), host=host)
         if self.headers.get("X-Strata-Throttle") == "1":
             ctx.st = self._stat(full)
             return None if ctx.st is None else self.lane(ctx)
+        if "f" in q and not ctx.bypass:
+            try:
+                q["fm"] = requested_format(q, c.get("transcoding") or TRANSCODING, IMAGE_OUTPUTS)
+                q["q"] = str(quality(q, 82, {"low": 65, "medium": 82, "high": 92}, range(1, 101)))
+            except PermissionError as e:
+                return self.text(403, str(e))
+            except ValueError as e:
+                return self.text(400, str(e))
+            ctx.client_format_ip = self.headers.get("X-Strata-Client-Ip", "")
         if q.get("ver"):
             return self.version(ctx)
         ctx.st = self._stat(full)
         if ctx.st is None:
             return None
+        if (q.get("video") in ("play", "timeline", "part", "stop", "signal")
+                and config.ext_of(ctx.rel) in video.SOURCE_EXT | {"webm"}):
+            return self.video_playback(ctx)
         # redirect-mode negotiation: Caddy only sends query-less (or ?w= only + unrelated parameters) images, and
         # query-less videos requested by a <video> player, here
         if self.headers.get("X-Strata-Negotiate") == "1" and not any(q.get(k) for k in ("_v",) + TF_KEYS[1:]):
             return self.render(ctx, svc.negotiate(ctx, self.headers.get("Accept")))
         return self.render(ctx, svc.variant(ctx))
+
+    def video_playback(self, ctx):
+        svc = self.svc
+        opts = video_stream.options(ctx.conf)
+        if (opts["strategy"] not in ("segmented", "auto") or ctx.bypass or ctx.q.get("ver")
+                or config.ext_of(ctx.rel) not in video.SOURCE_EXT | {"webm"}):
+            return self.text(404, "Segmented video is unavailable")
+        gate = svc.gate_check(ctx)
+        if gate:
+            return self.render(ctx, gate)
+        q = ctx.q
+        action = q.get("video")
+        ip = self.headers.get("X-Strata-Client-Ip", "")
+        viewer = q.get("viewer", "")
+        viewer = (hashlib.sha256(json.dumps([ctx.mid, ctx.rel, ip, viewer]).encode()).hexdigest()
+                  if re.fullmatch(r"[0-9a-f]{32}", viewer) else None)
+        if action == "stop":
+            if viewer and self.command == "GET":
+                svc.store.release_video_viewer(viewer)
+            return self._empty(204, [("Cache-Control", "private, no-store")])
+        if action == "signal":
+            name, value = q.get("signal"), q.get("ms", "")
+            if (self.command != "GET" or not viewer or name not in ("first_frame", "buffering")
+                    or not re.fullmatch(r"[0-9]{1,6}", value)):
+                return self.text(400, "Invalid video timing")
+            svc.count("video.browser." + name)
+            svc.count("video.browser." + name + "_ms", int(value))
+            return self._empty(204, [("Cache-Control", "private, no-store")])
+        if action == "play":
+            with open(os.path.join(os.path.dirname(__file__), "video_player.html"), "rb") as f:
+                body = f.read()
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "private, no-store")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            if self.command != "HEAD":
+                self.wfile.write(body)
+            return None
+        if action not in ("timeline", "part"):
+            return self.text(400, "Invalid video request")
+        source_id = video_stream.fingerprint(ctx.conf, ctx.mount, ctx.st)
+        if action == "part" and not q.get("rendition", "").startswith(source_id + "-"):
+            return self.text(409, "Video changed. Reload the player.")
+        params = video_stream.job_params(source_id, "timeline")
+        row = svc.store.video_demand(ctx.mid, ctx.rel, params)
+        timeline = ((row or {}).get("result") or {})
+        if timeline.get("error"):
+            return self.text(415, "This source cannot be prepared for segmented playback")
+        if (row or {}).get("state") == "failed":
+            return self.text(503, "Video preparation is unavailable")
+        if "duration" not in timeline:
+            if action == "part":
+                return self.text(409, "Refresh the video timeline")
+            return self.queue_video_part(ctx, params, 10, ip, opts, viewer)
+        rend = video_stream.rendition_id(source_id, timeline)
+        if action == "timeline":
+            return self.send_json(200, {"rendition": rend, "duration": timeline["duration"],
+                                       "direct": timeline.get("direct", False), "parts": timeline.get("parts", 0),
+                                       "partSeconds": timeline.get("part_seconds"),
+                                       "mime": video_stream.MIME_AUDIO if timeline.get("audio") else video_stream.MIME_VIDEO})
+        if q.get("rendition") != rend:
+            return self.text(409, "Video rendition changed. Reload the player.")
+        raw = q.get("part", "")
+        if not re.fullmatch(r"[0-9]{1,6}", raw) or not 0 <= int(raw) < timeline.get("parts", 0):
+            return self.text(404, "Video part not found")
+        index = int(raw)
+        params = video_stream.job_params(rend, index)
+        seconds = min(timeline["part_seconds"], timeline["duration"] - index * timeline["part_seconds"])
+        initial = self.command == "GET" and q.get("waited") != "1" and not self.headers.get("Range")
+        if initial:
+            svc.count("video.segment_requests")
+            svc.count("video.requested_seconds", seconds)
+        if viewer and q.get("demand") == "seek" and self.command == "GET":
+            svc.store.release_video_viewer(viewer, keep_params=params)
+        key = video_stream.part_key(svc.cache, ctx.mid, ctx.rel, ctx.st, rend, index)
+        cached = svc.store.variant(key)
+        file = svc.cache._path((cached or {}).get("file"))
+        if file:
+            try:
+                st = os.stat(file)
+            except FileNotFoundError:
+                pass
+            else:
+                svc.store.touch_variants([key])
+                if initial:
+                    svc.count("video.segment_cache_hits")
+                if self.command == "GET" and not self.headers.get("Range"):
+                    svc.count("video.delivered_bytes", st.st_size)
+                    estimate = round(ctx.st.st_size * seconds / timeline["duration"]) - st.st_size
+                    svc.count("video.estimated_bytes_saved", estimate)
+                return self.stream(file, st, "video/mp4", [("Cache-Control", "private, no-store")])
+        job = svc.store.video_demand(ctx.mid, ctx.rel, params)
+        if (job or {}).get("state") == "failed" or ((job or {}).get("result") or {}).get("error"):
+            return self.text(503, "Video encoding failed. Try the original file.")
+        priority = {"next": 12, "seek": 11, "steady": 10}.get(q.get("demand"), 10)
+        return self.queue_video_part(ctx, params, priority, ip, opts, viewer)
+
+    def queue_video_part(self, ctx, params, priority, ip, opts, viewer):
+        if self.command == "HEAD":
+            return self.text(202, "Video is not ready", [("Retry-After", "1")])
+        if self.svc.request_video_part(ctx, params, priority, ip, opts, viewer) is None:
+            return self.text(429, "Video queue is busy", [("Retry-After", "2")])
+        self.svc.count("video.segment_pending")
+        return self.text(202, "Preparing video", [("Retry-After", "1")])
 
     # ------------------------------------------------------------ /_scan (forward_auth)
     def scan(self):

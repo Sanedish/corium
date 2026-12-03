@@ -1,4 +1,4 @@
-# Corium Media: UI hooks (`static/media.js`)
+# Strata Media: UI hooks (`static/media.js`)
 
 The Media view is complete in `static/media.js`, and every piece of logic lives there. Integration needs **one
 line in `index.html`** and nothing else in the shared front-end files. The server side (`strata.py` dispatching
@@ -88,7 +88,7 @@ maps built from server keys have no prototype.
 
 The endpoints are exactly DESIGN 13.2. Errors come back as `{"error": "..."}` with a 4xx/5xx status, and
 app.js `get()`/`post()` show that text. The view reads every field defensively: a missing or oddly typed field
-renders as "—" and never throws. The shapes below are what it reads first.
+renders as "–" and never throws. The shapes below are what it reads first.
 
 ### 4.1 Not deployed (media.enabled = false is the default kill switch)
 

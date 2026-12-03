@@ -1,4 +1,4 @@
-"""Security regression suite for the Corium DEV instance (127.0.0.1:8190, scratchpad home only).
+"""Security regression suite for the Strata DEV instance (127.0.0.1:8190, scratchpad home only).
 
 Creates an admin and an employee through root's API, activates them through /enroll, then checks that the
 escalation paths found in the 2026-10-10 audit are closed. Exit code 1 if any check fails."""
@@ -157,6 +157,8 @@ st, r, _ = call("POST", "/api/alerts/config", a, {"resend_api_key": "re_attacker
 check("admin cannot swap the OTP e-mail sender key", st == 403, (st, r))
 st, r, _ = call("POST", "/api/alerts/config", a, {"smtp": {"host": "smtp.attacker.example", "user": "x", "password": "y"}})
 check("admin cannot point OTP mail at their own SMTP server", st == 403, (st, r))
+st, r, _ = call("POST", "/api/alerts/config", a, {"alert_from": "attacker@example.test"})
+check("admin cannot change the alert sender alias", st == 403, (st, r))
 st, r, _ = call("POST", "/api/2fa/begin", a, {})
 check("admin cannot touch root 2FA", st == 403, (st, r))
 st, r, _ = call("POST", "/api/settings/signups", a, {"allowed": True})
@@ -193,7 +195,15 @@ st2, css, _ = call("GET", "/custom.css")
 st3, page, _ = call("GET", "/login")
 check("branding reaches custom.css and the sign-in page", st == 200 and ".lock" in css and "Acme &lt;b&gt;" in page
       and "Staff only" in page, (st, r, css[:80]))
-call("POST", "/api/branding", root, {"brand": "", "login_text": "", "css": ""})
+st, r, _ = call("POST", "/api/branding", root, {"login_background": "#123456", "login_accent": "#aabbcc"})
+st3, page, _ = call("GET", "/login")
+st4, logo, _ = call("GET", "/brand.png")
+check("sign-in colors and public brand logo", st == 200 and st3 == 200 and st4 == 200 and
+      "background-color:#123456" in page and "--color-accent:#aabbcc" in page and
+      'class="brand-logo' in page and page.index("background-color:#123456") < page.index('/custom.css'), (st, st3, st4))
+st, r, _ = call("POST", "/api/branding", root, {"login_background": "#fff; } body { display:none"})
+check("sign-in colors reject CSS injection", st == 400, (st, r))
+call("POST", "/api/branding", root, {"brand": "", "login_text": "", "css": "", "login_background": "", "login_accent": ""})
 st, css, _ = call("GET", "/custom.css")
 check("empty custom CSS falls back to the built-in file", st == 200 and ".lock" not in css, css[:80])
 
@@ -271,7 +281,15 @@ req = urllib.request.Request(BASE + "/api/backup/restore", data=blob, method="PO
 with urllib.request.urlopen(req, timeout=60) as resp:
     st, r = resp.status, json.loads(resp.read())
 st2, me2, _ = call("GET", "/api/me", root)
-check("owner can restore a backup and stays signed in", st == 200 and r.get("restored") and st2 == 200, (st, r, st2))
+st3, _, _ = call("GET", "/api/me", e)
+# sign-in state is never restored: everyone signs in again, the owner too (a restore can't undo a later sign-out)
+check("owner can restore a backup, and every session ends", st == 200 and r.get("restored") and r.get("signin")
+      and st2 == 401 and st3 == 401, (st, r, st2, st3))
+c = sqlite3.connect(DB)
+check("the restored database holds no sessions, codes or invites", all(
+    c.execute("SELECT COUNT(*) FROM %s" % t).fetchone()[0] == 0 for t in ("session", "account_code", "account_invite")))
+c.close()
+root, a, e = session("dev"), session(adm), session(emp)  # signed in again
 try:
     urllib.request.urlopen(urllib.request.Request(BASE + "/api/backup/restore", data=b"not a zip", method="POST", headers={
         "X-Strata": "1", "Cookie": "%s=%s" % (COOKIE, root), "Content-Type": "application/zip"}), timeout=20)
@@ -313,6 +331,13 @@ check("disabled employee's session is dead", st == 401, (st, r))
 st, _, h = call("GET", "/login")
 check("pages send CSP + COOP + Permissions-Policy", "frame-ancestors 'none'" in (h.get("Content-Security-Policy") or "")
       and h.get("Cross-Origin-Opener-Policy") == "same-origin" and h.get("Permissions-Policy"), dict(h))
+for path, expected in (("/login", 200), ("/", 303)):
+    st, _, h = call("GET", path, headers={"Host": "192.168.1.2:8090"})
+    check("LAN HTTP omits COOP for " + path, st == expected and not h.get("Cross-Origin-Opener-Policy")
+          and h.get("Cross-Origin-Resource-Policy") == "same-origin", (st, dict(h)))
+    st, _, h = call("GET", path, headers={"Host": "manage.example.test", "X-Forwarded-Proto": "https"})
+    check("proxied HTTPS retains COOP for " + path, st == expected and h.get("Cross-Origin-Opener-Policy") == "same-origin",
+          (st, dict(h)))
 
 # clean up the test accounts
 for u in (adm, emp):

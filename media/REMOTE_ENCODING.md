@@ -3,7 +3,7 @@
 This document is the implementation contract for moving background video jobs to GPU nodes. The current
 `media/worker.py` remains the local scan and image worker; `media/video.py` can use the local GPUs for MP4 when
 configured (NVENC, Quick Sync, AMF or VAAPI through `media/gpu.py`, DESIGN.md 7.6). Remote execution is **not yet wired**. Do not put `media.db` on SMB/NFS or copy it to another node:
-SQLite, the variant cache, and the public Caddy route stay on the Corium origin.
+SQLite, the variant cache, and the public Caddy route stay on the Strata origin.
 
 ## Goals and scheduling
 
@@ -19,7 +19,7 @@ Scans and image requests stay local initially; the remote protocol is for backgr
 
 ## Two source transports
 
-* **Shared mount**: a node has read-only access to the same media share. Its configuration maps a Corium mount ID
+* **Shared mount**: a node has read-only access to the same media share. Its configuration maps a Strata mount ID
   to a local root, rather than accepting a path from the coordinator. It resolves the mount-relative path with the
   same traversal and symlink checks as `config.resolve`, then compares size, mtime, and a source fingerprint before
   and after encoding. This is the preferred transport when both Proxmox clusters can read the NAS.

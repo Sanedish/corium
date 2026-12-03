@@ -28,6 +28,12 @@ CREATE TABLE IF NOT EXISTS job(id INTEGER PRIMARY KEY, kind TEXT NOT NULL, mount
   attempts INTEGER DEFAULT 0, lease_until REAL, not_before REAL DEFAULT 0, worker TEXT, created REAL,
   started REAL, finished REAL, error TEXT, error_kind TEXT, result TEXT, UNIQUE(kind, mount, path, params));
 CREATE INDEX IF NOT EXISTS job_pick ON job(state, priority, created);
+CREATE TABLE IF NOT EXISTS video_watch(job INTEGER NOT NULL, viewer TEXT NOT NULL, until REAL NOT NULL,
+  PRIMARY KEY(job,viewer)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS video_watch_viewer ON video_watch(viewer);
+CREATE TRIGGER IF NOT EXISTS video_watch_delete AFTER DELETE ON job BEGIN
+  DELETE FROM video_watch WHERE job=OLD.id;
+END;
 CREATE TABLE IF NOT EXISTS variant(key TEXT PRIMARY KEY, mount INTEGER, path TEXT, src_size INTEGER,
   src_mtime REAL, kind TEXT, fmt TEXT, spec TEXT, file TEXT, bytes INTEGER, src_bytes INTEGER, secs REAL,
   beneficial INTEGER, created REAL, last_used REAL);
@@ -55,7 +61,7 @@ TIERS = ("ephemeral", "persistent", "evicted")
 # lease  opaque token of the current claim: heartbeat / finish / fail by a holder that passes it only touch the job
 #        while that claim is still the job's, so a run whose lease expired and was re-claimed (by another lane of the
 #        same worker, another worker or later a GPU node, REMOTE_ENCODING.md) cannot extend or settle the new one
-JOB_COLS = (("lease", "TEXT"),)
+JOB_COLS = (("lease", "TEXT"), ("demand_until", "REAL"))
 JSON_COLS = ("findings", "engines", "detail", "data", "result")
 VERDICT_STATES = ("pending", "clean", "flagged", "held", "released", "error", "skipped")
 SEVERITY = {"low": 1, "medium": 2, "high": 3}
@@ -272,7 +278,7 @@ class Store:
 
     # ------------------------------------------------------------ jobs
     def enqueue(self, kind, mount, path, *, size=None, mtime=None, params="", priority=50, not_before=0,
-                force=False):
+                force=False, demand_s=None, demand_limit=64, renew_done=False, admit=None, viewer=None):
         """Queue a job; returns its id, or None when nothing was queued.
 
         Dedupe on (kind, mount, path, params): a queued/running job only gets its priority number lowered (and,
@@ -280,25 +286,37 @@ class Store:
         force; failed/cancelled/done-but-changed jobs are requeued (an unchanged failed job at most once per
         FAILED_REQUEUE_S, never after a NO_RETRY kind of error, unless force)."""
         m, params, now = _mid(mount), _params(params), self.clock()
+        demand_until = None if demand_s is None else now + demand_s
         with self._tx() as db:
             row = db.execute("SELECT * FROM job WHERE kind=? AND mount IS ? AND path IS ? AND params=?",
                              (kind, m, path, params)).fetchone()
+            active = row is not None and (row["state"] == "running" or
+                     (row["state"] == "queued" and (row["demand_until"] or 0) > now))
+            if demand_until is not None and not active:
+                depth = db.execute("SELECT count(*) FROM job WHERE demand_until IS NOT NULL AND "
+                                   "(state='running' OR (state='queued' AND demand_until>?))", (now,)).fetchone()[0]
+                if depth >= demand_limit or (admit is not None and not admit()):
+                    return None
             if row is None:
                 cur = db.execute("INSERT INTO job(kind, mount, path, params, size, mtime, priority, state, attempts, "
-                                 "not_before, created) VALUES(?,?,?,?,?,?,?,'queued',0,?,?)",
-                                 (kind, m, path, params, size, mtime, int(priority), not_before or 0, now))
+                                 "not_before, created, demand_until) VALUES(?,?,?,?,?,?,?,'queued',0,?,?,?)",
+                                 (kind, m, path, params, size, mtime, int(priority), not_before or 0, now, demand_until))
+                self._watch_video_job(db, cur.lastrowid, viewer, demand_until, now)
                 return cur.lastrowid
             jid, state = row["id"], row["state"]
             same = row["size"] == size and row["mtime"] == mtime
             if state in ("queued", "running"):
                 db.execute("UPDATE job SET priority=min(priority, ?) WHERE id=?", (int(priority), jid))
+                if demand_until is not None:
+                    db.execute("UPDATE job SET demand_until=? WHERE id=?", (demand_until, jid))
+                    self._watch_video_job(db, jid, viewer, demand_until, now)
                 if state == "queued" and (size is not None or mtime is not None):
                     db.execute("UPDATE job SET size=?, mtime=? WHERE id=?", (size, mtime, jid))
                 if state == "queued" and force:      # admin "rescan now": skip any retry backoff
                     db.execute("UPDATE job SET not_before=? WHERE id=?", (not_before or 0, jid))
                 return jid
             if not force and same:
-                if state == "done":
+                if state == "done" and not renew_done:
                     return None
                 if state == "failed":
                     if row["error_kind"] in NO_RETRY:
@@ -306,8 +324,49 @@ class Store:
                     not_before = max(not_before or 0, (row["finished"] or 0) + FAILED_REQUEUE_S)
             db.execute("UPDATE job SET state='queued', priority=?, size=?, mtime=?, attempts=0, not_before=?, "
                        "lease_until=NULL, lease=NULL, worker=NULL, started=NULL, finished=NULL, error=NULL, "
-                       "error_kind=NULL, result=NULL, created=? WHERE id=?", (int(priority), size, mtime, not_before or 0, now, jid))
+                       "error_kind=NULL, result=NULL, created=?, demand_until=? WHERE id=?",
+                       (int(priority), size, mtime, not_before or 0, now, demand_until, jid))
+            self._watch_video_job(db, jid, viewer, demand_until, now)
             return jid
+
+    @staticmethod
+    def _watch_video_job(db, jid, viewer, until, now):
+        if until is None:
+            return
+        viewer = viewer or "anonymous"
+        n = db.execute("UPDATE video_watch SET until=? WHERE job=? AND viewer=?", (until, jid, viewer)).rowcount
+        if not n:
+            count = db.execute("SELECT count(*) FROM video_watch WHERE job=? AND until>?", (jid, now)).fetchone()[0]
+            if count >= 64:
+                viewer = "anonymous"
+            db.execute("INSERT INTO video_watch(job,viewer,until) VALUES(?,?,?) "
+                       "ON CONFLICT(job,viewer) DO UPDATE SET until=excluded.until", (jid, viewer, until))
+
+    def release_video_viewer(self, viewer, keep_params=None):
+        now = self.clock()
+        with self._tx() as db:
+            ids = [r[0] for r in db.execute("SELECT w.job FROM video_watch w JOIN job j ON j.id=w.job "
+                                           "WHERE w.viewer=? AND j.params<>?", (viewer, _params(keep_params)))]
+            for jid in ids:
+                db.execute("DELETE FROM video_watch WHERE job=? AND viewer=?", (jid, viewer))
+                until = db.execute("SELECT max(until) FROM video_watch WHERE job=?", (jid,)).fetchone()[0] or now
+                db.execute("UPDATE job SET demand_until=? WHERE id=? AND state IN ('queued','running')", (until, jid))
+
+    def video_demand(self, mount, path, params):
+        return _row(self._db().execute("SELECT * FROM job WHERE kind='video' AND mount=? AND path=? AND params=?",
+                                       (mount, path, _params(params))).fetchone())
+
+    def video_timelines(self, limit):
+        return _rows(self._db().execute("SELECT mount,path,params,result FROM job WHERE kind='video' AND state='done' "
+                       "AND demand_until IS NOT NULL AND CASE WHEN json_valid(params) THEN "
+                       "json_extract(params,'$.part') END = 'timeline' ORDER BY finished DESC LIMIT ?", (limit,)))
+
+    def video_segment_work(self, since):
+        count, total, speculative, elapsed = self._db().execute(
+            "SELECT count(*),sum(json_extract(detail,'$.transcoded_s')),sum(json_extract(detail,'$.speculative_s')),"
+            "sum(json_extract(detail,'$.seconds')) FROM event WHERE kind='video.segments' AND ts>?", (since,)).fetchone()
+        return {"sessions": count, "transcoded_seconds": total or 0, "speculative_seconds": speculative or 0,
+                "encode_seconds": elapsed or 0, "throughput": total / elapsed if elapsed else None}
 
     def claim(self, worker, kinds, lease_s=900):
         """Atomically take the most urgent runnable job of one of `kinds` (attempts counts claims, so a file that
@@ -318,6 +377,10 @@ class Store:
             return None
         now = self.clock()
         with self._tx() as db:
+            if "video" in kinds:
+                db.execute("DELETE FROM video_watch WHERE until <= ?", (now,))
+                db.execute("UPDATE job SET state='cancelled', finished=? WHERE state='queued' AND kind='video' "
+                           "AND demand_until <= ?", (now, now))
             row = db.execute("SELECT id FROM job WHERE state='queued' AND kind IN (%s) AND not_before <= ? "
                              "ORDER BY priority, created, id LIMIT 1" % ",".join("?" * len(kinds)),
                              (*kinds, now)).fetchone()
@@ -577,7 +640,8 @@ class Store:
     def variant_totals(self):
         n, good, b, sb = self._db().execute(
             "SELECT count(*), coalesce(sum(beneficial=1), 0), coalesce(sum(CASE WHEN beneficial=1 THEN bytes END), 0), "
-            "coalesce(sum(CASE WHEN beneficial=1 THEN src_bytes END), 0) FROM variant").fetchone()
+            "coalesce(sum(CASE WHEN beneficial=1 THEN src_bytes END), 0) FROM variant "
+            "WHERE spec IS NULL OR spec NOT LIKE 'stream:%'").fetchone()
         out = {"count": n, "beneficial": good, "bytes": b, "src_bytes": sb, "saved": max(0, sb - b), "tiers": {}}
         for tier, cnt, nbytes, hits, served, saved in self._db().execute(
                 "SELECT coalesce(tier, 'ephemeral'), count(*), coalesce(sum(CASE WHEN file IS NOT NULL THEN bytes END), 0), "
@@ -586,6 +650,9 @@ class Store:
             out["tiers"][tier] = {"count": cnt, "bytes": nbytes, "hits": hits, "served": served, "saved": saved}
         out["served"] = sum(t["served"] for t in out["tiers"].values())
         out["bytes_saved_served"] = sum(t["saved"] for t in out["tiers"].values())
+        count, size = self._db().execute("SELECT count(*),coalesce(sum(bytes),0) FROM variant "
+                                       "WHERE spec LIKE 'stream:%' AND file IS NOT NULL AND file != ''").fetchone()
+        out["video_segments"] = {"count": count, "bytes": size}
         return out
 
     # ------------------------------------------------------------ events / samples / meta

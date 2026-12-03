@@ -1,4 +1,4 @@
-# Corium Media — edge processing for the :8080 CDN
+# Strata Media – edge processing for the :8080 CDN
 
 Status: design contract (v1). Every module below is implemented against this document; if code and this
 file disagree, fix one of them in the same change.
@@ -42,7 +42,7 @@ file disagree, fix one of them in the same change.
 
 ## 1. Existing system (do not break)
 
-Corium (`<home>`) is the control plane:
+Strata (`<home>`) is the control plane:
 
 | process | port | owns |
 |---|---|---|
@@ -60,15 +60,15 @@ reload (rules.apply), 4-space Python, comment density like the existing files.
 
 | process | file | port | privileges |
 |---|---|---|---|
-| **Corium Media** (hot path) | `media/media.py` | 127.0.0.1:8083 (replaces transform.py, same port, same features) | reads mounts, `media.db`, writes `<cache_root>/cache`. No strata.db, no CF token. |
-| **Corium Media Worker** (background) | `media/worker.py` | none | BELOW_NORMAL priority; reads mounts, `media.db`, writes cache + sandbox. No strata.db, no CF token. |
-| bridge (thread inside strata.py) | `media_bridge.py` | — | has strata.db + CF token: supervision, discovery, purge, alerts, capacity advice, admin API |
+| **Strata Media** (hot path) | `media/media.py` | 127.0.0.1:8083 (replaces transform.py, same port, same features) | reads mounts, `media.db`, writes `<cache_root>/cache`. No strata.db, no CF token. |
+| **Strata Media Worker** (background) | `media/worker.py` | none | BELOW_NORMAL priority; reads mounts, `media.db`, writes cache + sandbox. No strata.db, no CF token. |
+| bridge (thread inside strata.py) | `media_bridge.py` | – | has strata.db + CF token: supervision, discovery, purge, alerts, capacity advice, admin API |
 
 `transform/transform.py` stays on disk for rollback but is no longer started. `media.py` must stay
 drop-in compatible with it (`/_gate`, `?ver=`, `?w=...`).
 
 Supervision: `media_bridge.Supervisor` (in strata.py) starts `media.py` / `worker.py` with the same
-interpreter that runs Corium (pythonw), restarts them with backoff (10 s, 30 s, 60 s, max 5 min) and records
+interpreter that runs Strata (pythonw), restarts them with backoff (10 s, 30 s, 60 s, max 5 min) and records
 `supervisor.restart` events. Single instance: media.py exits if it cannot bind its port; worker.py holds an
 exclusive lock on `data/media-worker.lock` (msvcrt.locking) and exits if it cannot get it. Health: media =
 `GET /_stats` answers within 2 s; worker = `meta.worker_heartbeat.ts` younger than 30 s.
@@ -76,12 +76,12 @@ Child stdout/stderr -> `data/media.out|err`, `data/worker.out|err` (append).
 
 ## 3. Files and ownership
 
-Other Claude sessions edit Corium concurrently. Therefore **all logic goes into NEW files**; shared files
+Other Claude sessions edit Strata concurrently. Therefore **all logic goes into NEW files**; shared files
 only get tiny anchored hooks (Edit tool, re-read immediately before, never a full-file Write):
 
 ```
 strata/
-  core.py            DEFAULTS["media"] (section 12) — already in place
+  core.py            DEFAULTS["media"] (section 12) – already in place
   rules.py           hooks only: render() calls media_rules.render_*; apply() calls media_rules.write_media_config
   media_rules.py     NEW: file policy / media routes / gate / lane rendering, write_media_config(),
                      file_policy_preview()                                                 [rules]
@@ -114,7 +114,7 @@ strata/
 ```
 
 All `media/*.py` modules import each other as plain modules (`import store`), because media.py and
-worker.py are started with `media/` as the script directory. Corium imports them by adding
+worker.py are started with `media/` as the script directory. Strata imports them by adding
 `os.path.join(core.ROOT, "media")` to `sys.path` inside `media_bridge.py` only.
 
 **Import path fix (mandatory in media.py and worker.py, before importing PIL):** Task Scheduler starts
@@ -129,7 +129,7 @@ drive handle does).
 
 ## 4. Request flow at the origin (generated cdn.caddy)
 
-Route order inside the `:8080` `route { }` (literal order — Caddy does not re-sort inside `route`):
+Route order inside the `:8080` `route { }` (literal order – Caddy does not re-sort inside `route`):
 
 0. `request_header -X-Strata-Lane`, `-X-Strata-Throttle`, `-X-Strata-Negotiate`, `-X-Strata-Mount`,
    `-X-Strata-Cache` (clients can never inject internal headers).
@@ -164,14 +164,14 @@ media.py never streams large bodies on the hot path. It answers one of:
 | answer | status | headers set by media | Caddy does |
 |---|---|---|---|
 | **accel** | 200, empty body | `X-Strata-Accel: /img/ab/<key>.avif` (path under `<cache_root>/cache`, URL-safe), `X-Strata-Cache-Control`, `X-Strata-Disposition`, `X-Strata-Media` | `handle_response`: `root * <cache_root>/cache`, `rewrite * {rp.header.X-Strata-Accel}`, copy the three headers, `file_server` (Range, ETag, sendfile) |
-| **orig** | 200, empty body | `X-Strata-Orig: 1`, `X-Strata-Cache-Control`, `X-Strata-Media` | `handle_response`: `root * <mount path>` (+ `uri strip_prefix` for prefixed mounts), copy headers, `file_server` — i.e. the untouched original |
+| **orig** | 200, empty body | `X-Strata-Orig: 1`, `X-Strata-Cache-Control`, `X-Strata-Media` | `handle_response`: `root * <mount path>` (+ `uri strip_prefix` for prefixed mounts), copy headers, `file_server` – i.e. the untouched original |
 | redirect | 302 | `Location: <request path>?_v=<fmt>` (relative), `Cache-Control: private, no-store`, `Vary: Accept` | passes through |
 | held | 403 | `Cache-Control: no-store`, text body "This file is being held for review." | passes through |
 | pending | 503 | `Retry-After: <gate.pending_retry_after>`, `Cache-Control: no-store`, text body | passes through |
 | small direct body | 200 | normal headers | passes through (only `?ver=` streaming, `/_stream`, errors) |
 
-**Port decision (after coordination):** Corium Transform stays on 127.0.0.1:8083 as its own scheduled task
-("Corium Transform") and keeps `?ver=` and `/_gate` (signed links). **media.py listens on
+**Port decision (after coordination):** Strata Transform stays on 127.0.0.1:8083 as its own scheduled task
+("Strata Transform") and keeps `?ver=` and `/_gate` (signed links). **media.py listens on
 `CFG.media.listen` = 127.0.0.1:8084** and receives everything else in this document: `?_v=`, explicit
 `?w ?h ?fit ?fm ?q` (now cached + breaker-admitted), negotiation, `/_scan`, the lane. media.py still
 implements `/_gate` and `?ver=` for compatibility, but rules route those to 8083.
@@ -201,7 +201,7 @@ Header values: `X-Strata-Media` = `hit`, `miss`, `bypass;kind=<kind>`, `deferred
 Cache-Control: accel and "not beneficial" orig answers use the mount's `X-Strata-Cache` value (immutable);
 bypass/deferred orig answers use `image.short_ttl` (`public, max-age=60`) so Cloudflare asks again soon.
 
-Expected generated fragment for mount 1 (prefix `/`) — the rules agent must produce exactly this shape
+Expected generated fragment for mount 1 (prefix `/`) – the rules agent must produce exactly this shape
 and prove it with `caddy validate`:
 
 ```
@@ -282,7 +282,7 @@ if legacy and gate.legacy_while_pending: allow("legacy")
 else: pending (503)
 lane = "throttle" if lane.enabled and st.st_size >= lane.min_bytes
 ```
-`birth_time(st) = max(st.st_mtime, st.st_birthtime or st.st_ctime)` — a copy made today of an old file is
+`birth_time(st) = max(st.st_mtime, st.st_birthtime or st.st_ctime)` – a copy made today of an old file is
 new; an overwritten file (new mtime) is new. `quick_hash` = compress.quick_hash algorithm (sha1 of size +
 first 64 KB + last 64 KB), computed only on a verdict miss.
 The verdict cache is an in-memory dict refreshed every 2 s from `store.verdicts_since(last_updated)` plus
@@ -367,7 +367,7 @@ backoff 60 s, 10 min, 1 h up to `worker.max_attempts` (3), then `failed`.
 
 ### 7.2 Worker loop
 
-Lanes (threads): **scan lane** (`scan` jobs — they gate content, never starved by video), **encode lane**
+Lanes (threads): **scan lane** (`scan` jobs – they gate content, never starved by video), **encode lane**
 (`image`, and `video` while no GPU is in use for video) and the **video lane**: one slot thread per GPU encode
 slot (7.6). Before each claim a lane checks: `cpu_ewma < worker.cpu_max` (65),
 `mem_avail > worker.mem_min_mb`, media breaker (`meta.breaker.state`) not `open`. Otherwise it sleeps
@@ -489,6 +489,59 @@ Edge rule for video (edge mode only): query-less `mp4|m4v|mov` with `Sec-Fetch-D
 Firefox UA (not `CriOS`/`FxiOS` = iOS WebKit) -> `_v=webm`. `mkv avi wmv flv` are never auto-swapped (they
 are downloads); `?fm=webm` makes them playable in browsers explicitly.
 
+### 7.7 Demand-driven playback
+
+Choose **On demand** or **Automatic** in Media settings, then add `?video=play` to a video URL. Use
+`&video=play` if the URL already contains a signed-link query. The player, JSON timeline, segment, and
+player status requests keep the source path and pass through the same Caddy rules. Bare URLs and
+download links retain file responses and HTTP range support. Existing installations keep their complete-file
+strategy until the setting changes. **Precompress uploads** queues complete-file background jobs for new
+uploads through Corium.
+
+The timeline probes the source and describes all logical parts without encoding them. Automatic mode
+can use the original for a compatible H.264/AAC MP4 within the playback budget. Otherwise the player
+requests independently initialized H.264/AAC fMP4 parts through Media Source Extensions. Each encode
+starts with an input-side seek and uses a closed part boundary, fixed frame rate, and consistent rendition
+settings. The startup screen clears after the first part, and later misses use the player's buffering
+state. The original-file control carries the current playback position when the browser can seek it.
+
+The default part length is four seconds. Continuous playback can request a bounded FFmpeg session
+covering the requested part and up to eight seconds of speculative work. Startup and seek requests do
+not speculate. Queue pressure, preceding encode time, and the browser's Data Saver or very slow
+connection signal reduce speculation. Viewer leases combine overlapping requests and withdraw stale
+queued work on a seek, departure, or idle timeout. A session that has begun can finish its bounded
+window so another viewer can use its output. Queued explicit demand suppresses new speculative work.
+
+Segments use the media worker's CPU and GPU slots, process limits, SQLite store, and disk cache. Each
+cache key includes the source stamp, encoding policy, rendition encoder, and part number. Segments are
+published by atomic rename, and recently accessed parts get a short eviction grace period. Missing
+parts can be rebuilt after eviction. The configured storage budget is shared with other media variants.
+Keep the same encoder family for one rendition. GPU decoding may fall back to CPU decoding while
+keeping the GPU encoder. Selecting a GPU and disabling GPU decoding uses CPU decode with GPU encode.
+
+The coverage panel shows cached intervals and bytes for recent renditions. Worker events record
+encoded and speculative duration, elapsed time, and throughput. Request counters reset when the
+media service restarts. Browser timing is client-reported, and estimated bandwidth savings compare
+the returned part size with the source's average bitrate over the requested interval. The uncached
+timeline is coverage information and can include segments encoded and evicted earlier.
+
+The player currently uses a same-origin JSON timeline and MSE instead of a native HLS playlist. It
+uses one video and the first audio track for segmented playback. Automatic mode presently chooses
+between direct play and full segmented encoding. Video-copy remux and audio-only conversion are
+pending separate keyframe and timing validation. All streaming responses use private/no-store, so
+segment reuse is at the origin. Cloudflare rules that override origin cache headers must continue to
+bypass caching for the `video` query. GPU utilization is not collected per job. A source that encodes
+slower than real time can still buffer on uncached intervals.
+
+In a local Chromium run with the five-minute 160×90 CPU test source, 15 seconds of viewing led to
+28 seconds of encoding, including 16 speculative seconds across two batches. First picture appeared
+in approximately 2.1 seconds. An uncached seek to 263 seconds recovered in 1.1 seconds. Encoding the
+whole test source with the same H.264/AAC settings and sandbox CPU limit took 21.0 seconds of wall time.
+The synthetic source was already small, so its observed average-bitrate comparison did not show
+bandwidth savings. On a separate 4K120 HEVC clip, the T1000 encoded and hardware-decoded an eight-second
+window in 8.05 seconds. The result used 1080p H.264/AAC, and both parts decoded independently. These are
+local measurements from those sources and settings.
+
 ## 8. Circuit breaker and admission (`breaker.py`)
 
 * `Monitor` thread samples every 1 s: system CPU % (GetSystemTimes, like core.host_sample), EWMA with ~5 s
@@ -519,7 +572,7 @@ Current token: purge/WAF/lists missing. Needed (all zone-scoped to example.com):
 |---|---|---|
 | Zone › Transform Rules › Edit | edge negotiation rules (6.1, 7.6) | redirect mode (one extra tiny round trip per image view) |
 | Zone › Cache Purge › Purge | purge a file (and its `?_v=` variants) the moment a scan holds it or it is replaced | a legacy file flagged after Cloudflare cached it stays at the edge until its TTL (1 year!) |
-| (existing) Zone WAF Edit, Account Filter Lists Edit | Corium's edge blacklist | unchanged |
+| (existing) Zone WAF Edit, Account Filter Lists Edit | Strata's edge blacklist | unchanged |
 
 Recommended dashboard toggles (no API permission needed): Caching › Tiered Cache › Smart Tiered Cache
 (fewer origin fetches across colos), Speed › Optimization › Polish **off** (we already optimize).
@@ -794,7 +847,7 @@ become 403 unless an `allow` access rule covers them; allowed executables still 
 ## 13. Bridge (media_bridge.py, inside strata.py)
 
 **Never call `rules.ALERT_HOOK` (or anything that opens a strata.db connection) while holding an open
-strata.db transaction** — alerts.raise_ opens its own connection and deadlocks into "database is locked"
+strata.db transaction** – alerts.raise_ opens its own connection and deadlocks into "database is locked"
 (found by the credential-crawler session in autoban). Collect alerts, commit/close, then raise.
 
 Thread `Bridge` (daemon), loops with independent timers:
@@ -833,13 +886,13 @@ cache usage. Advice rows `{resource, level: watch|upgrade, evidence, recommendat
 
 ### 13.2 Admin API (strata.py dispatches `/api/media/*` to `media_bridge.api_get(user, path, q)` / `api_post(user, ip, path, body)`; existing login + CSRF apply)
 
-GET  `/api/media/status` — processes, breaker, monitor, tools, cache usage, negotiation (configured,
+GET  `/api/media/status` – processes, breaker, monitor, tools, cache usage, negotiation (configured,
      effective, edge rule state), counts (verdicts by state, jobs by kind/state, oldest ages), capacity advice,
      event counts (24 h) by kind, savings (variant totals).
 GET  `/api/media/holds?state=flagged,held,error,pending&q=&limit=&offset=`
 GET  `/api/media/events?kind=&since=&limit=`
 GET  `/api/media/jobs?state=&kind=`
-GET  `/api/media/policy` — `rules.file_policy_preview`
+GET  `/api/media/policy` – `rules.file_policy_preview`
 POST `/api/media/release {mount, path, note}` · `/api/media/hold {mount, path, note}` ·
      `/api/media/rescan {mount, path}` · `/api/media/retry {kind}` ·
      `/api/media/settings {negotiation?, gate_legacy?, hold_threshold?}` (save_config + apply) ·
@@ -855,19 +908,19 @@ Every POST is audited (`core.audit`).
   control under the label when narrow; control heights `--ctl` 32px (panels/header) and `--ctl-sm` 28px
   (`.pill/.seg-row/.tbar` inputs; `.tbar .input` is width:auto); dialogs cap at 88 % of the viewport and scroll
   inside; use `calc(N * var(--vh))` instead of `Nvh`; a `.split` with an inline `grid-template-columns:
-  1fr <N>px` gets a draggable, remembered side panel from layout.js — use it for the Media view's aside.
+  1fr <N>px` gets a draggable, remembered side panel from layout.js – use it for the Media view's aside.
 
 ## 14. media.py endpoints
 
-* `GET|HEAD /_gate` — signed links (unchanged).
-* `GET|HEAD /_scan` — forward_auth gate (5.2). Needs `X-Strata-Mount`, `X-Forwarded-Uri`.
+* `GET|HEAD /_gate` – signed links (unchanged).
+* `GET|HEAD /_scan` – forward_auth gate (5.2). Needs `X-Strata-Mount`, `X-Forwarded-Uri`.
   Allow -> `200`, empty body, optional `X-Strata-Lane: throttle`. File missing -> `200` (file_server
   then produces the normal 404 page).
 * `GET|HEAD <path>` with `X-Strata-Mount` -> variants / explicit transforms / `?ver=` / negotiation
   (`X-Strata-Negotiate: 1`) / throttled lane (`X-Strata-Throttle: 1`).
-* `GET /_stats` — JSON status (loopback only, no token): breaker, monitor, counters, cache, gate cache
+* `GET /_stats` – JSON status (loopback only, no token): breaker, monitor, counters, cache, gate cache
   size, negotiation, version, uptime, recent events.
-* `POST /_admin/breaker` — `X-Strata-Admin-Token` required; `{"state": "open|closed|auto", "seconds": n}`.
+* `POST /_admin/breaker` – `X-Strata-Admin-Token` required; `{"state": "open|closed|auto", "seconds": n}`.
 * Anything else -> 404/405. Non-loopback peers -> 403 (as transform.py).
 * Server: `ThreadingHTTPServer`, `daemon_threads`, `request_queue_size = 64`, `--config <path>` and
   `--listen host:port` CLI overrides for tests.

@@ -1,91 +1,162 @@
-# Usage statistics
+# Corium Pulse
 
-Corium can send anonymous usage statistics to its developers. **It is off unless the owner of an instance says
-yes.** This page lists everything that is sent, why, and what happens to it. The code is [`usage.py`](../usage.py);
-it is short and meant to be read.
+Corium Pulse is Corium's opt-in usage reporting. With the owner's consent, an instance sends one aggregate report a
+day to a collector run by the Corium developer: which versions and platforms are in use, which features are switched
+on, and how much storage and traffic installations handle. Work then goes where installations actually are.
 
-> Not to be confused with **Corium Telemetry** (`telemetry/`): that is the optional public statistics page
-> (`stats.<your domain>`) an instance can publish about *its own* traffic. It never sends anything to the Corium
-> developers.
+> [!IMPORTANT]
+> Corium Pulse is **off** until the owner of an instance opts in. Nothing is sent before that, and `DO_NOT_TRACK=1`
+> or `CORIUM_NO_USAGE=1` in the service's environment keeps it off regardless of the setting.
 
-## Why
+The whole client is [`usage.py`](../usage.py), about 400 lines, written to be read. Configuration keys, the endpoint
+and environment variables keep their original `usage` names, so existing installations keep their choice.
 
-To know how many Corium instances exist, what they run on and how they are used, so that work goes where it
-matters: which operating systems and Python versions to support, which features are used, what file sizes and
-amounts of traffic Corium has to handle well.
+> [!NOTE]
+> Corium Pulse is not **Corium Telemetry**. Corium Telemetry is the optional public statistics page an instance can
+> publish about its own traffic ([telemetry/site/README.md](../telemetry/site/README.md)); it sends nothing to the
+> Corium developers.
 
-## How you are asked
+- [How it fits together](#how-it-fits-together)
+- [Consent](#consent)
+- [What a report contains](#what-a-report-contains)
+- [What a report never contains](#what-a-report-never-contains)
+- [When and how it is sent](#when-and-how-it-is-sent)
+- [Inspecting, disabling and deleting](#inspecting-disabling-and-deleting)
+- [The collector](#the-collector)
+- [What you can and cannot verify](#what-you-can-and-cannot-verify)
 
-* `setup.py` asks once: *Send anonymous usage statistics? (y/N)*. Pressing Enter means **no**.
-* Instances installed or upgraded without that question: the owner account is asked once in the dashboard
-  (**Yes** / **No thanks** / **Preview report**). Closing the question without answering keeps it off and asks again
-  on the next visit.
-* Only the owner (root) account can see or change the setting: **System › Usage statistics**. Administrators can't.
-* `DO_NOT_TRACK=1` or `CORIUM_NO_USAGE=1` in the environment of the Corium process turns it off for good, whatever
-  the setting says.
+## How it fits together
 
-## What is sent
+```mermaid
+flowchart LR
+    DB[("Instance database<br/>rollups, file index, metrics")] --> B["usage.py build()"]
+    B -->|"once a day, HTTPS POST (JSON)"| COL["Collector<br/>POST /v1/report"]
+    B -->|on request| P["Preview in the dashboard<br/>or usage.py --show"]
+    O[Owner] -->|Delete submitted statistics| D["POST /v1/delete<br/>with the installation's key"]
+    D --> COL
+```
 
-Once a day (at most once every 20 hours), one HTTPS `POST` with a JSON body to the collector at
-`https://usage.boykisser.cloud/v1/report` (run by the Corium developer; an instance can point `usage.endpoint` in
-`strata.json` elsewhere). To see the exact
-report your instance would send, without sending it:
+`usage.py` builds the report from data the instance already keeps for its own dashboard: hourly traffic rollups, the
+file index and host metrics. It reads no log lines and no request rows. The report is assembled in one function,
+`build()`, and the preview in the dashboard shows the output of that same function, so what you inspect is what is
+sent.
 
-* **System › Usage statistics › Preview report** in the dashboard, or
-* `python usage.py --home <instance home> --show`
+## Consent
 
-| Field | Example | What it is |
-|---|---|---|
+- **Installer:** `setup.py` asks once. Pressing Enter answers no.
+- **Dashboard:** on an instance installed or upgraded without an answer, the owner sees a prompt after signing in,
+  with **Share statistics**, **Don't share** and a full preview of the report. Closing the prompt leaves Corium Pulse
+  off and asks again on the next visit.
+- **Owner only:** only the owner account can see or change the setting, under **Health › System › Corium Pulse**.
+  Administrators cannot, whatever their permissions.
+- **Environment:** `DO_NOT_TRACK=1` ([consoledonottrack.com](https://consoledonottrack.com)) or `CORIUM_NO_USAGE=1`
+  in the environment of the Corium process turns it off; the dashboard then shows which variable is set and disables
+  the opt-in button.
+
+Opting in creates a random 128-bit installation ID and a separate random deletion key. Neither is derived from the
+machine, the site or anything else. The key is stored with the other secrets in `data/.env` (`STRATA_USAGE_KEY`).
+
+## What a report contains
+
+Every value is a number, a boolean, `null` or one of a fixed set of words. Large totals are rounded to three
+significant digits (12 345 becomes 12 300); hardware sizes and installation age are reported in buckets.
+
+| Field | Example | Meaning |
+| --- | --- | --- |
 | `schema` | `1` | Report format version |
-| `id` | `9d5f…cc25` | Random id, made when you switch usage statistics on. Not derived from the machine, the site or anything else. |
-| `key` | — | Random deletion key (sent, never shown). The collector stores only its SHA-256 and uses it so that only you can replace or delete your reports. Kept in `data/.env`. |
-| `corium.version` | `0.5.1` | Corium version |
+| `id` | `9d5f…cc25` | Random installation ID, created at opt-in |
+| `key` | | Random deletion key. Sent with every report, never shown in the preview. The collector stores only its SHA-256 |
+| `corium.version` | `0.6.0` | Corium version |
 | `corium.python` | `3.12` | Python major.minor |
-| `corium.days_installed` | `30` | Age of the install, bucketed (1, 7, 30, 90, 180, 365, 730, more) |
+| `corium.days_installed` | `30` | Installation age, bucketed: 1, 7, 30, 90, 180, 365, 730, more |
 | `machine.family` | `Windows` | Windows, Linux, Darwin, FreeBSD or other |
-| `machine.release` | `11` | Windows 10/11, or the kernel's major.minor (`6.8`). No build numbers, no distribution name. |
+| `machine.release` | `11` | Windows 10 or 11, otherwise the kernel's major.minor (`6.8`). No build numbers or distribution names |
 | `machine.arch` | `x86_64` | x86_64, arm64, x86 or other |
-| `machine.cpu_threads` | `8` | Logical CPUs, bucketed (1, 2, 4, 8, 12, 16, 24, 32, 64, 128, more) |
-| `machine.ram_gb` | `16` | RAM, bucketed (1, 2, 4, 8, 16, 32, 64, 128, 256, more) |
-| `resources_24h.cpu_pct`, `.mem_pct`, `.caddy_cpu_pct` | `{"avg": 4.8, "p95": 11.3}` | Machine CPU and memory load and Caddy's CPU over the last 24 hours (average, 95th percentile) |
-| `features.*` | `true` / `false` | Which parts are switched on: media pipeline, precompression, auto-ban, bot challenge, Cloudflare API, Cloudflare Tunnel, public stats page, alerts, two-factor sign-in. `video_encoder`: cpu, nvenc, qsv, amf, auto or other |
-| `features.public_hosts`, `.drives`, `.rules`, `.share_links`, `.accounts` | `3`, `{"files": 2, "proxy": 1}` | How many public host names, drives per kind, custom rules and share links there are (counts only). Accounts bucketed (1, 2, 5, 10, 25, 50, 100, 1000, more). |
-| `storage.files`, `.bytes`, `.avg_file_bytes` | `3540`, `10200000000` | Files Corium serves: how many, total size, average size |
-| `storage.categories` | `{"image": {"files": 2890, "bytes": 7300000000}}` | The same per file type (image, video, audio, 3d, web, text, font, archive, document, other) |
-| `storage.sizes` | `{"<100KB": 2460, …}` | How many files fall into each size class (<100 KB, <1 MB, <10 MB, <100 MB, <1 GB, ≥1 GB) |
-| `traffic_24h.requests`, `.bytes`, `.visitors` | `2520`, `164000000`, `55` | Requests, bytes served and distinct visitors (an estimate) in the last 24 hours |
-| `traffic_24h.errors_4xx`, `.errors_5xx`, `.bot_requests`, `.probe_requests` | `19` | Counts of client errors, server errors, bot requests and vulnerability probes |
+| `machine.cpu_threads` | `8` | Logical CPUs, bucketed: 1, 2, 4, 8, 12, 16, 24, 32, 64, 128, more |
+| `machine.ram_gb` | `16` | RAM, bucketed: 1, 2, 4, 8, 16, 32, 64, 128, 256, more |
+| `resources_24h.cpu_pct`, `.mem_pct`, `.caddy_cpu_pct` | `{"avg": 4.8, "p95": 11.3}` | Host CPU and memory load and Caddy's CPU over the last 24 hours |
+| `features.media`, `.compression`, `.autoban`, `.bot_challenge`, `.cloudflare_api`, `.tunnel`, `.public_stats_page`, `.alerts`, `.two_factor` | `true` | Whether each part is switched on. Never its settings |
+| `features.video_encoder` | `nvenc` | cpu, nvenc, qsv, amf, auto or other |
+| `features.public_hosts`, `.drives`, `.rules`, `.share_links` | `3`, `{"files": 2, "proxy": 1}` | Counts of public hostnames, enabled drives per kind, custom rules and share links |
+| `features.accounts` | `5` | Enabled accounts, bucketed: 1, 2, 5, 10, 25, 50, 100, 1000, more |
+| `storage.files`, `.bytes`, `.avg_file_bytes` | `3540`, `10200000000` | Files the instance serves: count, total and average size |
+| `storage.categories` | `{"image": {"files": 2890, "bytes": 7300000000}}` | The same per file type: image, video, audio, 3d, web, text, font, archive, document, other |
+| `storage.sizes` | `{"<100KB": 2460}` | Files per size class: <100 KB, <1 MB, <10 MB, <100 MB, <1 GB, ≥1 GB |
+| `traffic_24h.requests`, `.bytes`, `.visitors` | `2520`, `164000000`, `55` | Requests, bytes served and estimated distinct visitors (HyperLogLog) over 24 hours |
+| `traffic_24h.errors_4xx`, `.errors_5xx`, `.bot_requests`, `.probe_requests` | `19` | Client errors, server errors, bot requests and vulnerability probes |
 | `traffic_24h.compression_saved_bytes`, `.compressed_responses` | `2950000` | What precompression saved |
-| `traffic_24h.categories`, `.status` | `{"image": {"requests": 31, "bytes": 95700000}}`, `{"2xx": 2490}` | Requests and bytes per file type; responses per status class |
+| `traffic_24h.categories`, `.status` | `{"image": {"requests": 31}}`, `{"2xx": 2490}` | Requests and bytes per file type (plus `pages`); responses per status class |
 | `traffic_24h.latency_ms` | `{"p50": 0.9, "p95": 2.2}` | Response time percentiles |
 
-Every number of 1000 or more is **rounded to 3 significant digits** (12 345 → 12 300), so a report can't be matched
-to a site by its exact figures.
+## What a report never contains
 
-## What is never sent
+The report is built from counts and fixed vocabularies, so it has no field that could carry IP addresses, host or
+domain names, URLs or paths, file or folder names, user names, e-mail addresses or other account details, user
+agents, countries, configuration values, credentials of the installation, or log lines.
 
-No IP addresses (of visitors or of your machine - the collector does not store the address a report came from), no
-host or domain names, no URLs or paths, no file or folder names, no user names, e-mail addresses or account details,
-no user agents, countries or anything else about visitors, no keys, tokens or passwords, no configuration values,
-no log lines. Every value is a number, `true`/`false`, `null`, or one of the fixed words listed above; the
-collector rejects any report that contains anything else.
+The HTTP request itself carries a `User-Agent: Corium/<version>` header, and the network path sees the sending
+machine's IP address; see [the collector](#the-collector) for what happens to it.
 
-## What happens to it
+## When and how it is sent
 
-* The collector keeps one report per instance per day, the hour it arrived and the hash of the deletion key. It
-  keeps no IP address, no request headers and no access log. Rate limits use the sender's address in memory only.
-* Reports are deleted after 400 days.
-* They are read only by the Corium developers, as totals and distributions (how many instances, which versions,
-  median traffic, …). They are not sold or shared, and not combined with other data.
-* The collector has no read API: the data can only be viewed on the machine it is stored on.
+- **Trigger:** Corium's hourly housekeeping calls `usage.send()`. Opting in also sends the first report right away.
+- **Rate:** after a successful delivery the next report waits at least 20 hours; after a failed one, it is retried on
+  the next hourly run.
+- **Transport:** one `POST` with a JSON body to `usage.endpoint` (default
+  `https://usage.boykisser.cloud/v1/report`), with a 20-second timeout. Redirects are not followed. The endpoint must
+  be HTTPS; plain HTTP is accepted only for a collector on the same machine (`127.0.0.1`, `localhost`, `::1`), for
+  testing.
+- **Local record:** the instance keeps the last attempt and the last successful report in its own database (`meta`
+  table, keys `usage_last` and `usage_last_success`), so the dashboard can show exactly what was delivered.
 
-## Switching off, deleting
+To send to a collector of your own, set `usage.endpoint` in `strata.json`; deletion requests then go to the same
+host (`/v1/delete` beside `/v1/report`).
 
-**System › Usage statistics**:
+## Inspecting, disabling and deleting
 
-* **Switch off** stops sending. Reports already sent stay until they expire.
-* **Switch off and delete sent data** (or **Delete sent data** once it is off) asks the collector to erase every
-  report sent under your id, then forgets the id. Switching on again later starts a new, unrelated id. If the
-  collector can't be reached, the id is kept so you can try again.
+**Health › System › Corium Pulse** in the dashboard (owner only):
 
-Uninstalling Corium simply stops the reports; to also erase what was sent, use *Switch off and delete* first.
+| Control | What it does |
+| --- | --- |
+| **Preview report** | Builds the report now and shows it as an overview or raw JSON, without sending it. The deletion key is hidden |
+| **View last submitted report** | Shows the report saved locally after the collector acknowledged it |
+| **Last submission**, **Latest attempt** | When the last report was delivered, and the outcome of the last attempt, failures included |
+| **Disable reporting** | Stops sending. Reports already delivered stay at the collector until they expire |
+| **Delete submitted statistics** | Disables reporting, asks the collector to erase every report stored under this installation ID, then forgets the ID and key. Opting in again later starts a new, unrelated ID. If the collector cannot be reached, the ID and key are kept so the deletion can be retried |
+
+From the command line, without sending anything:
+
+```bash
+python usage.py --home <instance-folder> --show
+```
+
+Backups never carry Corium Pulse state: a backup leaves out the `usage` settings, and a restore keeps the destination
+installation's own consent, ID and key. Before uninstalling, use **Delete submitted statistics** if you want earlier
+reports removed.
+
+## The collector
+
+The default collector is operated by the Corium developer. Its source is not part of this repository. As operated,
+it:
+
+- accepts only `POST /v1/report` and `POST /v1/delete` (JSON, at most 32 KB) and answers every other request with 404;
+- re-validates every report against a fixed schema: unknown keys are dropped, and a wrong type, an out-of-range number
+  or a string outside the expected vocabulary rejects the whole report;
+- stores, per installation ID, one report per UTC day, the hour it arrived and the SHA-256 of the deletion key, and
+  never the raw request body, headers or sender IP address;
+- writes no access log, and uses the sender's address only in memory, for rate limiting;
+- deletes reports after 400 days, and erases everything stored under an ID when it receives that ID's deletion key;
+- has no read API. The data is viewed only on the collector's own machine, as totals and distributions; it is not
+  sold, shared or combined with other data.
+
+The endpoint is reached through Cloudflare and a Cloudflare Tunnel, which handle the connection and see the sender's
+IP address under Cloudflare's own policies. A collector configured through `usage.endpoint` can log and retain data
+differently.
+
+## What you can and cannot verify
+
+Everything that leaves your installation can be checked locally: read `usage.py`, compare **Preview report** or
+`usage.py --show` with **View last submitted report**, or point `usage.endpoint` at a collector you run yourself and
+look at what arrives. What happens after the report reaches the developer's collector, described in
+[the collector](#the-collector), is a statement of how it is operated; you cannot verify it from your side. If that
+is not acceptable, leave Corium Pulse off or set `CORIUM_NO_USAGE=1`.

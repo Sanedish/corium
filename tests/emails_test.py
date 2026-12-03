@@ -75,7 +75,8 @@ for who in ("emails_admin", "mara", "lena"):
     tok = session(who)
     s, _ = call(tok, "/api/emails")
     s2, _ = call(tok, "/api/emails/save", {"kind": "invite", "subject": "pwned {{link}}"})
-    check("%s can't read or edit the templates" % who, s == 403 and s2 == 403, (s, s2))
+    s3, _ = call(tok, "/api/emails/test", {"kind": "invite"})
+    check("%s can't read, edit or send demos of the templates" % who, s == 403 and s2 == 403 and s3 == 403, (s, s2, s3))
 
 s, r = call(owner, "/api/emails/preview", {"kind": "login_code"})
 check("preview fills the sample data", s == 200 and "482915" in r.get("html", "") and "482915" in r.get("text", ""), (s, r))

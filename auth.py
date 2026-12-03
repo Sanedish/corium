@@ -2,6 +2,7 @@
 
     python auth.py <username>      # prompts for the password (or reads it from stdin) and stores the hash
     python auth.py --api-key <name>  # prints a new API key once; only its sha256 is stored (auth.api_keys)
+    python auth.py --cors-password [off]  # password (from stdin) for cross-origin API use; PBKDF2 only
     python auth.py --totp [off]    # sets up (or removes) the owner's authenticator app, which replaces the e-mailed code
 """
 import base64
@@ -66,6 +67,31 @@ def api_key_name(keys, token):
         if hmac.compare_digest(h, str(k.get("hash", ""))) and hit is None:
             hit = str(k.get("name") or "key")
     return hit
+
+
+# ---------------------------------------------------------------- CORS password (Authorization: Bearer <password>)
+# A human-chosen password that works like an API key (user "api:cors") for browser apps on other LAN origins.
+# Stored as PBKDF2 (auth.cors_password_hash), unlike the high-entropy keys; verified passwords are remembered by
+# SHA-256 for this process so every API call does not pay the 600k iterations again.
+
+_CORS_OK = {}   # sha256(password) -> the stored hash it verified against
+_CORS_LOCK = threading.Lock()
+
+
+def cors_password_ok(stored, token):
+    if not stored or not token or len(token) > 200:
+        return False
+    h = token_hash(token)
+    with _CORS_LOCK:
+        if _CORS_OK.get(h) == stored:
+            return True
+    if not verify_password(token, stored):
+        return False
+    with _CORS_LOCK:
+        if len(_CORS_OK) > 16:
+            _CORS_OK.clear()
+        _CORS_OK[h] = stored
+    return True
 
 
 # ---------------------------------------------------------------- TOTP (RFC 6238: SHA-1, 30 s, 6 digits)
@@ -285,6 +311,17 @@ if __name__ == "__main__":
         save_config({"auth": {"api_keys": keep + [{"name": sys.argv[2], "hash": token_hash(key), "created": int(time.time())}]}})
         print(key)
         print("stored as API key %r (replaces any key of that name) - restart Corium to load it" % sys.argv[2])
+        sys.exit(0)
+    if len(sys.argv) in (2, 3) and sys.argv[1] == "--cors-password":  # the password comes from stdin, never argv
+        if sys.argv[2:] == ["off"]:
+            save_config({"auth": {"cors_password_hash": ""}})
+            print("CORS password removed - restart Corium to apply")
+            sys.exit(0)
+        pw = getpass.getpass("CORS password: ") if sys.stdin.isatty() else sys.stdin.readline().rstrip("\r\n")
+        if len(pw) < 8:
+            sys.exit("the password must have at least 8 characters")
+        save_config({"auth": {"cors_password_hash": hash_password(pw)}})
+        print("stored the CORS password (PBKDF2) - restart Corium to apply")
         sys.exit(0)
     if len(sys.argv) == 3 and sys.argv[1] == "--email":
         new_email = sys.argv[2].strip().lower()

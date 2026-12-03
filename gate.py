@@ -131,7 +131,7 @@ def set_cookie(name, value, max_age, samesite="Lax"):
 
 
 PAGE = """<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>%(title)s</title><style>
+<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="same-origin"><title>%(title)s</title><style>
 :root{color-scheme:light dark;--bg:#f4f3f7;--card:#fff;--text:#1d1b22;--dim:#6b6875;--line:#d9d6e0;--acc:#6d4aff;--err:#c62a3d}
 @media (prefers-color-scheme:dark){:root{--bg:#141318;--card:#1e1c24;--text:#ece9f2;--dim:#9a96a6;--line:#34313d;--acc:#9b85ff;--err:#ff6b7d}}
 *{box-sizing:border-box}body{margin:0;min-height:100vh;display:grid;place-items:center;background:var(--bg);color:var(--text);
@@ -169,7 +169,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Cloudflare-CDN-Cache-Control", "no-store")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Referrer-Policy", "same-origin")
         self.send_header("Content-Security-Policy", CSP)
         self.end_headers()
         if self.command != "HEAD":
@@ -202,7 +202,9 @@ class Handler(BaseHTTPRequestHandler):
         origin = self.headers.get("Origin")
         if origin and origin != "null":
             return (urllib.parse.urlsplit(origin).hostname or "").lower() == host
-        return origin != "null"
+        if origin == "null":
+            return site == "same-origin"
+        return True
 
     def form(self):
         import files

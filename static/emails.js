@@ -11,14 +11,22 @@ const emTag = (v) => v.html ? '{{{' + v.name + '}}}' : '{{' + v.name + '}}';
 
 async function emLoad() { EM.data = await get('/api/emails'); }
 
-function emailsPanel(row) {
+// "send me a demo" next to whatever causes an e-mail (Delivery, Accounts, Settings › Account): the saved template with
+// sample data, to the owner's own address. Empty for everyone else, like the E-mails tab.
+function emDemoBtn(kind, label = 'Demo e-mail', cls = 'pill') {
   if (!emCan()) return '';
+  return `<button class="${cls} em-demo" data-act="emTest" data-arg="${esc(kind)}" title="Send yourself this e-mail with sample data">${icon('send', 'sm')}<span>${esc(label)}</span></button>`;
+}
+
+function emailsPanel(row) {
+  const alertConfig = typeof emailConfigPanel === 'function' ? emailConfigPanel(row) : '';
+  if (!emCan()) return alertConfig;
   if (!EM.data) {
     if (!EM.loading) {
       EM.loading = true;
       emLoad().catch((e) => note('Couldn’t load the e-mails: ' + e.message)).finally(() => { EM.loading = false; if (S.view === 'settings') render(true); });
     }
-    return '<section class="panel span2"><div class="empty">Loading the e-mails…</div></section>';
+    return alertConfig + '<section class="panel span2"><div class="empty">Loading the e-mails…</div></section>';
   }
   const d = EM.data;
   const rows = d.kinds.map((k) => {
@@ -28,7 +36,7 @@ function emailsPanel(row) {
       <button class="pill" data-act="emTest" data-arg="${k.id}" ${d.mail_ready && d.test_to ? '' : 'disabled'} title="Send it with sample data to ${esc(d.test_to || 'your address')}">${icon('send', 'sm')}Test</button>
       <button class="pill" data-act="emReset" data-arg="${k.id}" ${parts.length ? '' : 'disabled'} title="Back to the built-in e-mail">${icon('rotate-ccw', 'sm')}Default</button>`);
   }).join('');
-  return `<section class="panel span2">
+  return alertConfig + `<section class="panel span2">
     <div class="ph"><h5>${icon('mail')}E-mails</h5><span class="small dim">${d.mail_ready ? 'tests go to ' + esc(d.test_to || 'nobody: add an address to your account') : 'delivery isn’t set up (Alerts › Delivery)'}</span></div>
     <p class="small dim em-intro">Every message Corium sends, in the look of the error pages with this site’s name and accent colour. Change any part of one; the parts you leave alone stay built-in and follow updates.</p>
     ${rows}</section>`;
@@ -106,6 +114,7 @@ Object.assign(ACT, {
     try { if (!EM.data) await emLoad(); } catch (e) { return note('Couldn’t load the e-mails: ' + e.message); }
     const k = emKind(id);
     if (!k) return;
+    const editorReady = await window.loadCodeMirror().then(() => true, () => false);
     const draft = EM.drafts[id], cur = draft || k.current;
     EM.kind = id; EM.tab = 'html'; EM.last = null; EM.cms = {};
     openSheet('E-mails', k.label, emBody(k, cur), `<button class="btn btn-primary" data-act="emSave">Save</button>
@@ -115,7 +124,7 @@ Object.assign(ACT, {
     for (const [p, , mode] of EM_PARTS) {
       const host = $('#em_cm_' + p);
       if (!host) continue;
-      if (!window.CodeMirror) {  // the editor library failed to load: a plain text area still works
+      if (!editorReady) {  // A plain text area allows editing while CodeMirror is unavailable.
         host.innerHTML = `<textarea class="input mono em-ta" spellcheck="false">${esc(cur[p])}</textarea>`;
         const ta = host.firstChild;
         EM.cms[p] = { getValue: () => ta.value, setValue: (v) => { ta.value = v; emChanged(); }, refresh() {}, focus: () => ta.focus(),
@@ -176,7 +185,7 @@ Object.assign(ACT, {
     catch (e) { note('Couldn’t send the test: ' + e.message); }
   },
   async emTest(id) {
-    try { const r = await post('/api/emails/test', { kind: id }); note('Test sent to ' + r.to); }
+    try { const r = await post('/api/emails/test', { kind: id }); note('Demo e-mail sent to ' + r.to); }
     catch (e) { note('Couldn’t send the test: ' + e.message); }
   },
   async emReset(id) {

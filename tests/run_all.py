@@ -1,4 +1,4 @@
-"""Run every Corium test suite against a fresh, throwaway instance. Nothing outside a temp folder is touched.
+"""Run every Strata test suite against a fresh, throwaway instance. Nothing outside a temp folder is touched.
 
     python tests/run_all.py            all suites
     python tests/run_all.py --keep     leave the temp instance (and its server) running afterwards for poking around
@@ -78,7 +78,8 @@ def make_home(root, owner=True):
         "cloudflared_config": os.path.join(home, "cloudflared.yml"),
         "access_log": os.path.join(home, "data", "access.log"),
         "storage_paths": [files], "public": {"hosts": ["cdn.dev.example.com"]},
-        "auth": {"user": "dev", "password_hash": auth.hash_password(PASSWORD)},
+        "auth": {"user": "dev", "password_hash": auth.hash_password(PASSWORD),
+                 "cors_password_hash": auth.hash_password("cors test password 7")},  # cors_test.py
         "alerts": {"to": ["dev@example.test"]},
     }
     if not owner:  # a fresh install: no owner, no mail sender yet
@@ -154,7 +155,7 @@ def main():
     db = os.path.join(home, "data", "strata.db")
     log = open(os.path.join(root, "server.log"), "w")
     env = dict(os.environ, STRATA_HOME=home, PYTHONIOENCODING="utf-8")
-    # the media unit tests expect default settings and a database as Corium leaves it after its first start
+    # the media unit tests expect default settings and a database as Strata leaves it after its first start
     # (one production drive on its own hostname, the built-in rules): they copy it and add their own test drive
     media_home = os.path.join(root, "media-home")
     os.makedirs(os.path.join(media_home, "files"))
@@ -213,13 +214,20 @@ def main():
         suites = [
             ("smtp sender", py + [os.path.join(TESTS, "smtp_test.py")]),
             ("security", py + [os.path.join(TESTS, "sec_regress.py"), db]),
+            ("administration health", py + [os.path.join(TESTS, "admin_health_http_test.py"), db]),
+            ("administration health unit", py + [os.path.join(TESTS, "admin_health_test.py")]),
+            ("automation and design HTTP", py + [os.path.join(TESTS, "automation_design_http_test.py"), db]),
+            ("automation unit", py + [os.path.join(TESTS, "automation_test.py")]),
+            ("design unit", py + [os.path.join(TESTS, "design_studio_test.py")]),
             ("audit regressions", py + [os.path.join(TESTS, "audit_test.py")]),
             ("audit regressions (Nov 2026)", py + [os.path.join(TESTS, "audit_nov_test.py")]),
+            ("session revocation", py + [os.path.join(TESTS, "auth_revocation_test.py")]),
             ("usage statistics", py + [os.path.join(TESTS, "usage_test.py")]),
-            ("public statistics page", py + [os.path.join(TESTS, "stats_page_test.py")]),
             ("caddy config", py + [os.path.join(TESTS, "caddy_test.py"), db]),
+            ("metadata privacy", py + [os.path.join(TESTS, "metadata_test.py")]),
             ("stacked drives", py + [os.path.join(TESTS, "stacked_test.py")]),
             ("bot protection", py + [os.path.join(TESTS, "anubis_test.py")]),
+            ("Cloudflare edge sync", py + [os.path.join(TESTS, "cloudflare_sync_test.py")]),
             ("gallery listings", py + [os.path.join(TESTS, "gallery_listing_test.py")]),
             ("permissions", py + [os.path.join(TESTS, "granular_regress.py"), db, files]),
             ("team", py + [os.path.join(TESTS, "office_regress.py"), db]),
@@ -227,6 +235,7 @@ def main():
             ("installer", py + [os.path.join(TESTS, "installer_test.py")]),
             ("auto-ban ranges", py + [os.path.join(TESTS, "autoban_test.py")]),
             ("secrets in data/.env", py + [os.path.join(TESTS, "secrets_test.py")]),
+            ("cross-origin API", py + [os.path.join(TESTS, "cors_test.py")]),
             ("e-mail templates", py + [os.path.join(TESTS, "emails_test.py"), db]),
         ]
         local = os.path.join(CODE, "local")   # dev-only, git-ignored: absent in production checkouts

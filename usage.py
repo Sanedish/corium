@@ -1,16 +1,15 @@
-"""Corium usage statistics: opt-in, anonymous, aggregate numbers about how Corium is used.
+"""Corium Pulse: opt-in usage statistics, aggregate numbers about how Corium is used.
 
-Off unless the owner says yes (setup.py asks, Settings › System can change it at any time). docs/USAGE-STATISTICS.md
+Off unless the owner says yes (setup.py asks, Health › System › Corium Pulse can change it at any time). docs/USAGE-STATISTICS.md
 lists every field, why it is collected and what happens to it. In short:
 
   * once a day, one HTTPS POST of the JSON built by `build()` to `usage.endpoint`. Nothing else, nothing in between.
   * only counts, sums, averages and fixed words (OS family, CPU architecture, file category, feature name).
     Never: IP addresses, host or domain names, paths, file or folder names, user names, e-mail addresses, user agents,
     countries, keys, tokens, passwords, config values, log lines.
-  * big numbers are rounded to 3 significant digits and machine sizes to buckets, so a report can't be matched to a
-    machine or a site by its exact numbers.
-  * the instance is identified by a random id made when usage statistics are switched on (not derived from the
-    machine or the site). Switching off with "delete" asks the collector to erase everything sent under that id
+  * big numbers are rounded to 3 significant digits and machine sizes to buckets to reduce detail.
+  * reports share a random installation id made when usage statistics are switched on. Switching off with "delete"
+    asks the configured collector to erase the reports stored under that id
     and forgets the id; switching on again starts a new one.
   * DO_NOT_TRACK=1 or CORIUM_NO_USAGE=1 in the environment turns it off for good, whatever the setting says.
 
@@ -22,8 +21,10 @@ import platform
 import re
 import secrets
 import sys
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import core
@@ -35,6 +36,7 @@ DEFAULT_ENDPOINT = "https://usage.boykisser.cloud/v1/report"
 MIN_GAP = 20 * 3600                      # at most one report per ~day, whatever triggers it
 DOC_URL = "https://github.com/Sanedish/corium/blob/main/docs/USAGE-STATISTICS.md"
 ID_RE = re.compile(r"^[0-9a-f]{32}$")
+_send_lock = threading.Lock()
 SIZE_EDGES = [(100 << 10, "<100KB"), (1 << 20, "<1MB"), (10 << 20, "<10MB"), (100 << 20, "<100MB"),
               (1 << 30, "<1GB"), (None, ">=1GB")]
 
@@ -56,58 +58,78 @@ def conf():
 def endpoint():
     """https only; plain http just for a collector on this machine (testing)."""
     url = str(conf().get("endpoint") or DEFAULT_ENDPOINT)
-    if url.startswith("https://") or re.match(r"^http://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?/", url):
+    try:
+        parsed = urllib.parse.urlsplit(url)
+        parsed.port  # validate the optional port
+    except ValueError:
+        return ""
+    if not parsed.hostname or parsed.username is not None or parsed.query or parsed.fragment or not parsed.path:
+        return ""
+    if parsed.scheme == "https" or (parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1")):
         return url
     return ""
 
 
 def active():
     c = conf()
-    return bool(c.get("enabled")) and not env_blocked() and bool(endpoint()) and bool(ID_RE.match(c.get("id") or ""))
+    return (c.get("enabled") is True and not env_blocked() and bool(endpoint())
+            and bool(c.get("key")) and bool(ID_RE.fullmatch(str(c.get("id") or ""))))
+
+
+def last_delivery(db, key="usage_last"):
+    last = core.get_meta(db, key) or {}
+    report = last.get("report") or {}
+    return last if report.get("id") == conf().get("id") else {}
 
 
 def status():
     """What the dashboard shows: never the key."""
     db = connect()
     try:
-        last = core.get_meta(db, "usage_last") or {}
+        last = last_delivery(db)
+        submitted = last if last.get("ok") else last_delivery(db, "usage_last_success")
     finally:
         db.close()
     c = conf()
     return {"enabled": bool(c.get("enabled")), "asked": bool(c.get("asked")), "active": active(),
             "blocked_by": env_blocked(), "endpoint": endpoint(), "id": c.get("id") or "", "doc": DOC_URL,
-            "last": {k: last.get(k) for k in ("ts", "ok", "error")}, "last_report": last.get("report")}
+            "last": {k: last.get(k) for k in ("ts", "ok", "error")}, "last_report": last.get("report"),
+            "last_submitted": {"ts": submitted["ts"], "report": submitted["report"]} if submitted.get("ok") else None}
 
 
 def enable():
-    c = conf()
-    upd = {"enabled": True, "asked": True}
-    if not ID_RE.match(c.get("id") or "") or not c.get("key"):
-        upd.update(id=secrets.token_hex(16), key=secrets.token_urlsafe(32))
-    core.save_config({"usage": upd})
+    with _send_lock:
+        c = conf()
+        upd = {"enabled": True, "asked": True}
+        if not ID_RE.fullmatch(str(c.get("id") or "")) or not c.get("key"):
+            upd.update(id=secrets.token_hex(16), key=secrets.token_urlsafe(32))
+        core.save_config({"usage": upd})
 
 
 def disable(delete=False):
     """Stop sending. With delete, ask the collector to erase this id's reports, then forget the id (a later
     opt-in starts over as a new, unrelated instance). If the collector can't be reached the id and key are kept,
     so the deletion can be tried again. Returns the collector's answer for delete, else None."""
-    c, answer = conf(), None
-    has_id = bool(ID_RE.match(c.get("id") or "") and c.get("key"))
-    if delete and has_id and endpoint():
-        answer = _post(endpoint().rsplit("/", 1)[0] + "/delete", {"id": c["id"], "key": c["key"]})
-    upd = {"enabled": False, "asked": True}
-    delete = delete and (not has_id or bool((answer or {}).get("ok")))  # nothing sent yet, or erased
-    if delete:
-        upd.update(id="", key="")
-    core.save_config({"usage": upd})
-    if delete:
+    with _send_lock:
+        core.save_config({"usage": {"enabled": False, "asked": True}})
+        if not delete:
+            return None
+        c, answer = conf(), None
+        if ID_RE.fullmatch(str(c.get("id") or "")):
+            url = endpoint()
+            if not url or not c.get("key"):
+                return {"ok": False, "error": "missing collector URL or deletion key"}
+            answer = _post(url.rsplit("/", 1)[0] + "/delete", {"id": c["id"], "key": c["key"]})
+            if not answer.get("ok"):
+                return answer
+        core.save_config({"usage": {"id": "", "key": ""}})
         db = connect()
         try:
             with db:
-                db.execute("DELETE FROM meta WHERE k='usage_last'")
+                db.execute("DELETE FROM meta WHERE k IN ('usage_last', 'usage_last_success')")
         finally:
             db.close()
-    return answer
+        return answer
 
 
 def dismiss():
@@ -320,12 +342,17 @@ def build(now=None):
 
 # ---------------------------------------------------------------- sending
 
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
 def _post(url, body):
     data = json.dumps(body, separators=(",", ":")).encode()
     req = urllib.request.Request(url, data=data, method="POST",
                                  headers={"Content-Type": "application/json", "User-Agent": "Corium/" + VERSION})
     try:
-        with urllib.request.urlopen(req, timeout=20) as r:
+        with urllib.request.build_opener(NoRedirect).open(req, timeout=20) as r:
             return {"ok": 200 <= r.status < 300, "status": r.status}
     except urllib.error.HTTPError as e:
         return {"ok": False, "status": e.code, "error": "HTTP %d" % e.code}
@@ -335,41 +362,51 @@ def _post(url, body):
 
 def send(force=False):
     """Called hourly by Housekeeping; sends at most once per MIN_GAP. Returns what happened (or None: nothing to do)."""
+    with _send_lock:
+        return _send(force)
+
+
+def _send(force):
     if not active():
         return None
     db = connect()
     try:
-        last = core.get_meta(db, "usage_last") or {}
+        last = last_delivery(db)
     finally:
         db.close()
-    if not force and time.time() - (last.get("ts") or 0) < MIN_GAP:
+    gap = MIN_GAP if last.get("ok") else 3600
+    if not force and time.time() - (last.get("ts") or 0) < gap:
         return None
     report = build()
     payload = dict(report, key=conf().get("key") or "")   # the deletion key: the collector keeps only its hash
     res = _post(endpoint(), payload)
+    delivery = {"ts": time.time(), "ok": res.get("ok"), "error": res.get("error"), "report": report}
     db = connect()
     try:
         with db:
-            core.set_meta(db, "usage_last", {"ts": time.time(), "ok": res.get("ok"), "error": res.get("error"),
-                                             "report": report})
+            core.set_meta(db, "usage_last", delivery)
+            if delivery["ok"]:
+                core.set_meta(db, "usage_last_success", delivery)
+            elif last.get("ok"):
+                core.set_meta(db, "usage_last_success", last)
     finally:
         db.close()
     if not res.get("ok"):
-        log("usage statistics: not delivered (%s)" % res.get("error"))
+        log("Corium Pulse: report not delivered (%s)" % res.get("error"))
     return res
 
 
 if __name__ == "__main__":
     import argparse
-    ap = argparse.ArgumentParser(description="Corium usage statistics (see docs/USAGE-STATISTICS.md)")
+    ap = argparse.ArgumentParser(description="Corium Pulse, opt-in usage statistics (see docs/USAGE-STATISTICS.md)")
     ap.add_argument("--home", help="instance home")
     ap.add_argument("--show", action="store_true", help="print the report as it would be sent; send nothing")
     a = ap.parse_args()
     if a.show:
         print(json.dumps(build(), indent=2))
         st = status()
-        print("\nusage statistics are %s%s" % ("ON" if st["active"] else "OFF",
-                                               " (%s is set)" % st["blocked_by"] if st["blocked_by"] else ""),
+        print("\nCorium Pulse is %s%s" % ("ON" if st["active"] else "OFF",
+                                          " (%s is set)" % st["blocked_by"] if st["blocked_by"] else ""),
               file=sys.stderr)
     else:
         ap.print_help()

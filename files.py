@@ -11,6 +11,7 @@ generated Caddy config answers 403 for binned paths and 404 (with Clear-Site-Dat
 and every URL form of the path is queued for a Cloudflare prefix purge (see purge_targets / sync_bin).
 """
 import collections
+import contextlib
 import hashlib
 import io
 import json
@@ -26,6 +27,7 @@ import time
 import urllib.parse
 
 import core
+import file_metadata
 from core import CFG, category, connect, get_meta, rows_of
 
 try:
@@ -50,9 +52,10 @@ MiB = 1024 * 1024
 
 
 class FileError(Exception):
-    def __init__(self, code, msg):
+    def __init__(self, code, msg, extra=None):
         super().__init__(msg)
         self.code = code
+        self.extra = extra or {}   # more fields for the JSON error body (strata.py fail())
 
 
 # ---------------------------------------------------------------- paths
@@ -530,6 +533,7 @@ def move_cfile(db, old, new):
 # ---------------------------------------------------------------- uploads (single request + chunked/resumable)
 
 UPLOCKS = collections.defaultdict(threading.Lock)
+UPLOAD_INIT_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 
 def max_chunk():
@@ -701,15 +705,16 @@ def up_init(user, d):
     if full is None:
         return {"skipped": True, "path": rel_of(parts)}
     fp = "%s|%s|%d|%s|%s" % (m["id"], rel_of(parts), size, d.get("mtime"), d.get("name"))
-    db = connect()
-    try:
-        row = db.execute("SELECT * FROM upload WHERE fingerprint=? AND user=?", [fp, user]).fetchone()
-        if row:
-            r = rows_of(db.execute("SELECT * FROM upload WHERE id=?", [row[0]]))[0]
+    lock = UPLOAD_INIT_LOCKS[hash((user, fp)) % len(UPLOAD_INIT_LOCKS)]
+    with lock, contextlib.closing(connect()) as db:
+        rows = rows_of(db.execute("SELECT * FROM upload WHERE fingerprint=? AND user=? "
+                                  "ORDER BY json_array_length(received) DESC, updated DESC", [fp, user]))
+        for r in rows:
             if os.path.exists(r["tmp"]):
                 return {"id": r["id"], "chunk": r["chunk"], "chunks": r["chunks"], "received": json.loads(r["received"]),
                         "path": r["path"], "resumed": True}
-            db.execute("DELETE FROM upload WHERE id=?", [r["id"]])
+            with db:
+                db.execute("DELETE FROM upload WHERE id=?", [r["id"]])
         check_space(m, size)
         chunk = int(min(max_chunk(), max(MiB, int(d.get("chunk_mb") or CFG["upload"]["chunk_mb"]) * MiB)))
         chunks = max(1, -(-size // chunk))
@@ -717,16 +722,20 @@ def up_init(user, d):
         parent = os.path.dirname(full)
         os.makedirs(parent, exist_ok=True)
         tmp = os.path.join(parent, PART_PREFIX + uid + ".part")
-        with open(tmp, "wb") as f:
-            f.truncate(size)
-        with db:
-            db.execute("INSERT INTO upload(id,mount,path,size,chunk,chunks,received,policy,fingerprint,user,tmp,created,"
-                       "updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                       [uid, m["id"], rel_of(parts), size, chunk, chunks, "[]", policy, fp, user, tmp, time.time(),
-                        time.time()])
+        # On network drives extending the file can allocate the entire upload before the browser sends a byte.
+        with open(tmp, "xb"):
+            pass
+        try:
+            with db:
+                db.execute("INSERT INTO upload(id,mount,path,size,chunk,chunks,received,policy,fingerprint,user,tmp,created,"
+                           "updated) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           [uid, m["id"], rel_of(parts), size, chunk, chunks, "[]", policy, fp, user, tmp, time.time(),
+                            time.time()])
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+            raise
         return {"id": uid, "chunk": chunk, "chunks": chunks, "received": [], "path": rel_of(parts), "resumed": False}
-    finally:
-        db.close()
 
 
 def up_row(uid, user):
@@ -1238,7 +1247,7 @@ def read_text(mid, rel):
             "size": len(raw), "crlf": b"\r\n" in raw[:65536]}
 
 
-def write_text(user, mid, rel, text, expect_mtime=None, create=False):
+def write_text(user, mid, rel, text, expect_mtime=None, create=False, exclusive_create=False):
     m = get_mount(mid)
     full, parts = resolve(m, rel)
     if not parts:
@@ -1246,6 +1255,19 @@ def write_text(user, mid, rel, text, expect_mtime=None, create=False):
     data = text.encode("utf-8")
     if len(data) > MAX_TEXT:
         raise FileError(413, "too large (limit 2 MiB)")
+    if exclusive_create:
+        if not create:
+            raise FileError(400, "exclusive creation requires create")
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        try:
+            with open(full, "xb") as f:  # atomically refuse an existing path, including a competing creator
+                f.write(data)
+        except FileExistsError:
+            raise FileError(409, "exists")
+        except OSError:
+            raise FileError(500, "could not finish creating the file; inspect its path before retrying")
+        return {"path": rel_of(parts), "size": len(data), "mtime": os.path.getmtime(full), "full": full,
+                "urls": [], "purge": purge_targets(m, [(rel_of(parts), False)])}
     exists = os.path.exists(full)
     if create and exists:
         raise FileError(409, "exists")
@@ -1266,6 +1288,47 @@ def write_text(user, mid, rel, text, expect_mtime=None, create=False):
     return {"path": rel_of(parts), "size": len(data), "mtime": os.path.getmtime(full), "full": full,
             "urls": urls_for(m, rel_of(parts)) if exists else [],
             "purge": purge_targets(m, [(rel_of(parts), False)]) if exists else []}
+
+
+def edit_metadata(user, mid, rel, fields=None, strip_all=False, strip_location=False, tools=None):
+    """Edit or scrub embedded file metadata in place (keeping a version snapshot before atomic replace)."""
+    m = get_mount(mid)
+    full, parts = resolve(m, rel)
+    if not parts or not os.path.isfile(full):
+        raise FileError(404, "file not found")
+    ext = os.path.splitext(parts[-1])[1][1:].lower()
+    norm = rel_of(parts)
+    tmp = os.path.join(os.path.dirname(full), PART_PREFIX + secrets.token_hex(6) + ("." + ext if ext else ""))
+    try:
+        try:
+            file_metadata.edit_file_metadata(
+                full, tmp, ext, updates=fields, strip_all=strip_all, strip_location=strip_location, tools=tools
+            )
+        except ValueError as e:
+            raise FileError(400, str(e)) from e
+        except (RuntimeError, OSError) as e:
+            raise FileError(422, str(e)) from e
+        db = connect()
+        try:
+            with db:
+                keep_version(db, m, norm, full, user, "metadata")
+                os.replace(tmp, full)
+        finally:
+            db.close()
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return {
+        "path": norm,
+        "size": os.path.getsize(full),
+        "mtime": os.path.getmtime(full),
+        "full": full,
+        "urls": urls_for(m, norm),
+        "purge": purge_targets(m, [(norm, False)]),
+    }
 
 
 # ---------------------------------------------------------------- info, raw, thumbnails, zip

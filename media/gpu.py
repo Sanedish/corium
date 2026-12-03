@@ -32,7 +32,13 @@ import time
 WIN = sys.platform == "win32"
 BACKENDS = ("nvenc", "qsv", "amf", "vaapi")   # "auto" preference order
 ENCODER = {"nvenc": "h264_nvenc", "qsv": "h264_qsv", "amf": "h264_amf", "vaapi": "h264_vaapi"}
+ENCODER_AV1 = {"nvenc": "av1_nvenc", "qsv": "av1_qsv", "amf": "av1_amf", "vaapi": "av1_vaapi"}
+ENCODER_VP9 = {"qsv": "vp9_qsv", "vaapi": "vp9_vaapi"}
+ENCODER_HEVC = {"nvenc": "hevc_nvenc", "qsv": "hevc_qsv", "amf": "hevc_amf", "vaapi": "hevc_vaapi"}
+CODEC_MAP = {"h264": ENCODER, "av1": ENCODER_AV1, "vp9": ENCODER_VP9, "hevc": ENCODER_HEVC}
 CODECS = frozenset(ENCODER.values())
+WEBM_HW_CODECS = frozenset(ENCODER_AV1.values()) | frozenset(ENCODER_VP9.values())
+ALL_HW_CODECS = CODECS | WEBM_HW_CODECS
 LABEL = {"nvenc": "NVENC", "qsv": "Quick Sync", "amf": "AMF", "vaapi": "VAAPI"}
 VENDOR = {"nvenc": "NVIDIA", "qsv": "Intel", "amf": "AMD", "vaapi": "VAAPI"}
 ID_RX = re.compile(r"^(nvenc|qsv|amf|vaapi):[A-Za-z0-9_.-]{1,32}$")
@@ -96,22 +102,53 @@ def pix_fmt(dev):
     return None if b == "vaapi" else "nv12" if b == "qsv" else "yuv420p"
 
 
-def video_args(dev, vc):
-    """-c:v ... for one device from the shared GPU settings (nvenc_cq 0-51, nvenc_preset p1-p7)."""
+def backend_for_codec(codec):
+    for fam_map in CODEC_MAP.values():
+        for b, c in fam_map.items():
+            if c == codec:
+                return b
+    return None
+
+
+def video_args_for(dev, vc, family="h264", *, target_kbps=None):
+    """-c:v ... for one device & codec family (h264|av1|vp9|hevc) from the shared GPU settings."""
     b = (dev or {}).get("backend") or "nvenc"
     preset = vc.get("nvenc_preset") if vc.get("nvenc_preset") in PRESETS else "p5"
     cq = str(max(0, min(51, int(vc.get("nvenc_cq", 25)))))
+    target = ["-b:v", "%dk" % target_kbps] if target_kbps else []
+    codec = (CODEC_MAP.get(family) or ENCODER).get(b) or ENCODER.get(b, "h264_nvenc")
     if b == "qsv":
-        return ["-c:v", "h264_qsv", "-preset", QSV_PRESET[preset], "-global_quality", cq, "-profile:v", "high"]
+        args = ["-c:v", codec, "-preset", QSV_PRESET[preset]] + (target or ["-global_quality", cq])
+        if family == "h264":
+            args += ["-profile:v", "high"]
+        return args
     if b == "amf":
-        return ["-c:v", "h264_amf", "-usage", "transcoding", "-quality", AMF_QUALITY[preset], "-rc", "cqp",
-                "-qp_i", cq, "-qp_p", cq, "-qp_b", cq, "-profile:v", "high"]
+        args = ["-c:v", codec, "-usage", "transcoding", "-quality", AMF_QUALITY[preset]]
+        if target:
+            args += ["-rc", "vbr_peak"] + target
+        else:
+            args += ["-rc", "cqp", "-qp_i", cq, "-qp_p", cq]
+            if family != "av1":
+                args += ["-qp_b", cq]
+        if family == "h264":
+            args += ["-profile:v", "high"]
+        return args
     if b == "vaapi":
-        return ["-c:v", "h264_vaapi", "-qp", cq, "-profile:v", "high"]
-    args = ["-c:v", "h264_nvenc", "-preset", preset, "-rc", "vbr", "-cq", cq, "-b:v", "0", "-profile:v", "high"]
+        args = ["-c:v", codec] + (["-rc_mode", "VBR"] + target if target else ["-qp", cq])
+        if family == "h264":
+            args += ["-profile:v", "high"]
+        return args
+    args = ["-c:v", codec, "-preset", preset, "-rc", "vbr", "-cq", cq] + (target or ["-b:v", "0"])
+    if family == "h264":
+        args += ["-profile:v", "high"]
     if (dev or {}).get("index") is not None:
         args += ["-gpu", str(dev["index"])]
     return args
+
+
+def video_args(dev, vc):
+    """-c:v ... for one device from the shared GPU settings (nvenc_cq 0-51, nvenc_preset p1-p7)."""
+    return video_args_for(dev, vc, "h264")
 
 
 def hwaccel(dev):
@@ -160,14 +197,19 @@ def decode_failed(dev_id, src, mode):
         _nodecode[(dev_id, src, mode)] = time.monotonic() + NO_DECODE_S
 
 
-def probe_cmd(ffmpeg, dev, vc):
+def probe_codec_cmd(ffmpeg, dev, vc, family="h264"):
     """One black 256x256 frame through the device's real encoder settings into the null muxer."""
     vf = filters(dev)
     pf = pix_fmt(dev)
     return ([ffmpeg, "-hide_banner", "-nostdin", "-loglevel", "error"] + input_args(dev)
             + ["-f", "lavfi", "-i", "color=c=black:s=256x256:r=1:d=1", "-frames:v", "1"]
             + (["-vf", ",".join(vf)] if vf else []) + (["-pix_fmt", pf] if pf else [])
-            + video_args(dev, vc) + ["-f", "null", "-"])
+            + video_args_for(dev, vc, family) + ["-f", "null", "-"])
+
+
+def probe_cmd(ffmpeg, dev, vc):
+    """One black 256x256 frame through the device's real H.264 encoder settings into the null muxer."""
+    return probe_codec_cmd(ffmpeg, dev, vc, "h264")
 
 
 # ---------------------------------------------------------------- error messages
@@ -332,6 +374,18 @@ def _test(ffmpeg, dev, vc, run):
     return _short(getattr(r, "err", "")) or "test encode failed (rc=%s)" % getattr(r, "rc", "?")
 
 
+def _test_codec(ffmpeg, dev, vc, run, family):
+    try:
+        r = run(probe_codec_cmd(ffmpeg, dev, vc, family), PROBE_TIMEOUT, 1024, 35, env=env_for(dev))
+    except Exception as e:
+        return "%s: %s" % (e.__class__.__name__, str(e)[:200])
+    if getattr(r, "rc", 1) == 0 and not getattr(r, "timed_out", False):
+        return ""
+    if getattr(r, "timed_out", False):
+        return "test encode timed out"
+    return _short(getattr(r, "err", "")) or "test encode failed (rc=%s)" % getattr(r, "rc", "?")
+
+
 def _ffprobe_for(ffmpeg):
     """The ffprobe next to an ffmpeg (same build), or None."""
     d = os.path.dirname(ffmpeg)
@@ -381,6 +435,15 @@ def _discover(cands, key, vc, run, encoders):
             d["error"] = _test(ff, d, vc, run)
             d["ok"] = not d["error"]
             d["hint"] = hint(d["backend"], d["error"], d) if d["error"] else ""
+            b = d["backend"]
+            if d["ok"]:
+                d["av1_ok"] = bool(ENCODER_AV1.get(b) in names and not _test_codec(ff, d, vc, run, "av1"))
+                d["vp9_ok"] = bool(ENCODER_VP9.get(b) in names and not _test_codec(ff, d, vc, run, "vp9"))
+            else:
+                d["av1_ok"] = False
+                d["vp9_ok"] = False
+            d["avif_ok"] = bool(d["av1_ok"])
+            d["decode_ok"] = bool(hwaccel(d))
         usable = sum(1 for d in devs if d["ok"])
         tried.append({"ffmpeg": ff, "devices": len(devs), "usable": usable})
         res = {"ffmpeg": ff, "ffprobe": _ffprobe_for(ff), "devices": devs, "tried": tried}
@@ -476,9 +539,109 @@ def session_limited(err):
 def summary(disc, vc, selected=None):
     """JSON-friendly status for the dashboard (worker meta 'tools'.video.gpu)."""
     sel = selected if selected is not None else select(disc, vc)
+    fields = ("id", "backend", "index", "name", "driver", "ok", "error", "hint",
+              "av1_ok", "vp9_ok", "avif_ok", "decode_ok")
     return {"ffmpeg": disc.get("ffmpeg"), "ffprobe": disc.get("ffprobe"), "tried": disc.get("tried") or [],
-            "devices": [dict({k: d.get(k) for k in ("id", "backend", "index", "name", "driver", "ok", "error", "hint")},
-                             jobs=capacity(d, vc))
+            "devices": [dict({k: d.get(k) for k in fields}, jobs=capacity(d, vc))
                         for d in disc.get("devices") or ()],
             "selected": [d["id"] for d in sel], "benched": benched(),
             "encoder": vc.get("encoder", "cpu"), "gpu": vc.get("gpu") or "auto"}
+
+
+# ---------------------------------------------------------------- still-image GPU helpers
+
+CUDA_IMAGE_DEMUXERS = "image2,png_pipe,jpeg_pipe,webp_pipe,tiff_pipe,bmp_pipe,gif"
+
+
+def gpu_scale_image(src, tw, th, conf):
+    """CUDA LANCZOS downscale for huge static images (>= 20 MP) when GPU compute is active. Returns Pillow RGBA Image or None."""
+    vc = (conf or {}).get("video") or {}
+    if vc.get("encoder", "cpu") == "cpu" or not isinstance(src, (str, os.PathLike)):
+        return None
+    src_path = os.fspath(src)
+    if not os.path.isfile(src_path):
+        return None
+    try:
+        import sandbox, video
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        disc = video.hardware(conf)
+    except Exception:
+        return None
+    nv_devs = [d for d in select(disc, vc) if d.get("backend") == "nvenc"]
+    if not nv_devs:
+        return None
+    cands = [d for d in [disc.get("ffmpeg")] + list(sandbox.candidates("ffmpeg", conf or {}) or ()) if d]
+    ff = next((p for p in dict.fromkeys(cands) if "scale_cuda" in video._filters(p)), None)
+    if not ff:
+        return None
+    dev = pick(nv_devs)
+    idx = dev.get("index")
+    flt = "format=rgba,hwupload_cuda%s,scale_cuda=%d:%d:interp_algo=lanczos,hwdownload,format=rgba" % (
+        ":device=%d" % idx if idx is not None else "", int(tw), int(th)
+    )
+    cmd = [ff, "-hide_banner", "-nostdin", "-loglevel", "error", "-protocol_whitelist", "file",
+           "-format_whitelist", CUDA_IMAGE_DEMUXERS, "-i", "file:" + src_path,
+           "-frames:v", "1", "-vf", flt, "-f", "rawvideo", "-pix_fmt", "rgba", "-"]
+    try:
+        res = sandbox.run(cmd, 45, mem_mb=2048, cpu_pct=50, priority="idle",
+                          max_output=int(tw) * int(th) * 4 + 4096, env=env_for(dev))
+    except Exception:
+        return None
+    raw = getattr(res, "out_bytes", None)
+    want_bytes = int(tw) * int(th) * 4
+    if getattr(res, "rc", 1) != 0 or not raw or len(raw) != want_bytes:
+        return None
+    return Image.frombytes("RGBA", (int(tw), int(th)), raw)
+
+
+def gpu_encode_avif(im, quality, conf):
+    """Hardware AV1 still-image encode via ffmpeg (-f avif) when GPU compute is active and a selected GPU supports AV1."""
+    vc = (conf or {}).get("video") or {}
+    if vc.get("encoder", "cpu") == "cpu" or getattr(im, "mode", None) != "RGB":
+        return None
+    try:
+        import sandbox, tempfile, video
+    except ImportError:
+        return None
+    try:
+        disc = video.hardware(conf)
+    except Exception:
+        return None
+    av1_devs = [d for d in select(disc, vc) if d.get("avif_ok")]
+    ff = disc.get("ffmpeg")
+    if not av1_devs or not ff:
+        return None
+    dev = pick(av1_devs)
+    w, h = im.size
+    if w <= 0 or h <= 0:
+        return None
+    cq = str(max(4, min(51, int(round((100 - int(quality)) * 0.52)))))
+    hw_vc = dict(vc, nvenc_cq=cq)
+    vargs = video_args_for(dev, hw_vc, "av1")
+    vf = filters(dev)
+    pf = pix_fmt(dev)
+    with tempfile.TemporaryDirectory(prefix="strata-avif-gpu-") as td:
+        raw_in = os.path.join(td, "in.rgb")
+        out_avif = os.path.join(td, "out.avif")
+        with open(raw_in, "wb") as f:
+            f.write(im.tobytes())
+        cmd = ([ff, "-hide_banner", "-nostdin", "-loglevel", "error", "-y"] + input_args(dev)
+               + ["-protocol_whitelist", "file", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                  "-s", "%dx%d" % (w, h), "-r", "1", "-i", "file:" + raw_in, "-frames:v", "1"]
+               + (["-vf", ",".join(vf)] if vf else []) + (["-pix_fmt", pf] if pf else [])
+               + vargs + ["-f", "avif", "file:" + out_avif])
+        try:
+            res = sandbox.run(cmd, 30, mem_mb=1024, cpu_pct=50, priority="idle",
+                              max_output=256 << 10, env=env_for(dev))
+        except Exception:
+            return None
+        if getattr(res, "rc", 1) != 0 or not os.path.isfile(out_avif):
+            return None
+        with open(out_avif, "rb") as f:
+            data = f.read()
+    if not data or b"ftyp" not in data[:32]:
+        return None
+    return data

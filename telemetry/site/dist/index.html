@@ -1,16 +1,16 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" data-appearance="{{STATS_APPEARANCE}}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<meta name="color-scheme" content="light">
 <title>{{SITE}} · Network statistics</title>
 <meta name="description" content="Live, anonymised traffic and health statistics for the {{SITE}} CDN.">
 <link rel="icon" href="/favicon.ico">
-<link rel="preload" href="/fonts/archivo-latin.woff2" as="font" type="font/woff2" crossorigin>
-<link rel="stylesheet" href="/styles.758a51d031.css" integrity="sha384-er2iyoxE/uVvCX16w0LRZpdTEwPX0yoYRfrCrDLMSLkuey/kgKoKyPAWEQ7s/F21">
-<link rel="stylesheet" href="/dashboard.84cf1ee9b7.css" integrity="sha384-gsrZOFBejVlpbF7lHh5dBw+Ei1+9wZOq9CiR68nwDfZYXkZIGFhLsorxIUZDFVPU">
+<script src="/boot.4a87984e88.js" integrity="sha384-PTriKOCOcjAeSjbN7ntxzyh9mnVNfgH5akeUDNlMTq8+qqKhNXFMVQSvtBiK2ZRU"></script>
+<link rel="stylesheet" href="/styles.737c9007ad.css" integrity="sha384-kC0tUqEFtTlKz9C8+BwkgFVKvpMiTHIbb3oIRMEDu1A2/AY2XYL1O/9g2eYQZ9HR">
+<link rel="stylesheet" href="/themes.3a3b5f692f.css" integrity="sha384-LKKeQ8HUu5xUhsqSsPCaYsUVIFxz24yn4Bl74RO4dELApCmGnQFsXNrcVJAJgor1">
+<link rel="stylesheet" href="/dashboard.d6fa3af42c.css" integrity="sha384-84l2MGAhoPc17gX6nvHmBAArgAezcBj380PmpZMVqZAtij39ZmtFXcdwzuZoB4+A">
 </head>
 <body>
 <div class="stage">
@@ -24,7 +24,7 @@
       <button type="button" data-range="30d" aria-pressed="false">30 days</button>
     </div>
   </header>
-  <div class="banner" id="banner" role="alert">Statistics are temporarily unavailable — retrying.</div>
+  <div class="banner" id="banner" role="alert">Statistics are temporarily unavailable – retrying.</div>
   <noscript><div class="banner show">This page needs JavaScript to draw the statistics.</div></noscript>
   <section class="kpis" id="kpis" aria-label="Key figures"></section>
   <div class="live" id="live"></div>
@@ -34,7 +34,7 @@
         <h3>Traffic</h3>
         <div class="legend">
           <span><i></i>Requests</span>
-          <span><i class="k-err"></i>Errors</span>
+          <span><i class="k-err"></i>Errors (excl. suspicious traffic)</span>
           <span><i class="k-data"></i>Data served</span>
         </div>
       </div>
@@ -43,10 +43,10 @@
     </section>
   </main>
   <footer>
-    <p><b class="h8">About these numbers.</b> Counted at our origin server and aggregated before publication. No IP addresses, user agents, referrers or file paths ever reach this page — the service that renders it has no access to them, and this page loads nothing from any third party. Countries, edge locations and folders are only named once at least <span id="kanon">3</span> different visitors were seen; everything else is folded into “other”. Cached hits served by Cloudflare never reach the origin, so edge totals are shown separately where available.</p>
-    <p id="updated" class="small">—</p>
+    <p><b class="h8">About these numbers.</b> Counted at our origin server and aggregated before publication. No IP addresses, user agents, referrers or file paths ever reach this page – the service that renders it has no access to them, and this page loads nothing from any third party. Countries, edge locations and folders are only named once at least <span id="kanon">3</span> different visitors were seen; everything else is folded into “other”. Error figures leave out probes, requests from blocked addresses and clients flagged as scanners or fake crawlers; request totals include everything. Cached hits served by Cloudflare never reach the origin, so edge totals are shown separately where available.</p>
+    <p id="updated" class="small">–</p>
   </footer>
 </div>
-<script src="/app.372540b358.js" integrity="sha384-d+IwL7wH2pLVOsgdcLLv/uu/dy8vb7b3gO0u3imP5RowG+UqiUHUgmutvxvT8DbO" defer></script>
+<script src="/app.ae2b63817f.js" integrity="sha384-srfOQOjLXNPM9xGcEA5AzJhByj28A9RwqlQ7gkm9a4YqmV/7yK8Qbz4gmjwPtOqP" defer></script>
 </body>
 </html>

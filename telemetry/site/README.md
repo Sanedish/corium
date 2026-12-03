@@ -1,9 +1,10 @@
-# Corium Telemetry site: source, build, deploy
+# Strata Telemetry site: source, build, deploy
 
 ```
 telemetry.py        the service (127.0.0.1:8082): serves ../static, sets every security header (SECURITY_HEADERS)
 static/             what the service serves (written by deploy.ps1, do not edit by hand)
-site/src/           the page: index.html, styles.css, dashboard.css, app.js, fonts/archivo-latin.woff2   <- edit here
+site/src/           the page layout, charts and self-hosted fonts
+../static/          shared Corium styles, palettes and theme initialization (at the repository root)
 site/build.py       src -> dist: content-hashed file names + Subresource Integrity + manifest.json
 site/deploy.ps1     build, back up, install, restart the service, verify, roll back on failure
 site/dev/serve.py   local test server (same headers, recorded API data, stress modes)
@@ -22,9 +23,15 @@ is refused by the browser; always edit `site/src` and deploy. Every deploy first
 Downtime is the few seconds the service needs to restart.
 
 To roll back by hand: copy `telemetry.py` and `static\` from a backup folder over the live ones, then
-`Stop-ScheduledTask "Strata Telemetry"; Start-ScheduledTask "Strata Telemetry"` (the task keeps its old name).
+`Stop-ScheduledTask "Strata Telemetry"; Start-ScheduledTask "Strata Telemetry"`.
 
 ## Why it looks like this
+
+In Corium, open **Settings › Branding** and select **Publish my current appearance** under **Public stats page appearance**.
+Save the form to share the current theme, interface style, palette, accent, typeface, density, corners and built-in background.
+Auto theme follows the visitor's system. Use **Use site defaults** to return to Classic, Auto and the instance accent.
+The dashboard and telemetry services need this version to use the published settings. After that, changes apply on refresh
+once the short cache expires.
 
 **16:9.** In any landscape window at least 4:3 and 1100px wide (so every 16:9 screen) the root font size follows the
 viewport (`1rem = 1/120` of the width = `1/67.5` of the height) and the page is exactly one screen: KPIs, live strip,
@@ -37,7 +44,7 @@ tile (`fit()` in `app.js`). Portrait, phones and windows under 1100px keep a res
   `require-trusted-types-for 'script'` + `trusted-types 'none'`. The page never parses HTML: nodes come from
   `createElement`/`textContent`, styles via the CSSOM, and every API number goes through `num()`. A future
   `innerHTML` is an error, not a hole.
-- Zero third-party requests: Archivo is self-hosted (the old page sent every visitor's IP to Google Fonts).
+- Zero third-party requests: Archivo and Inter are self-hosted.
 - HSTS (2 years), COOP/COEP/CORP, `nosniff`, `DENY`, `no-referrer`, a 17-feature Permissions-Policy.
 - Assets get content-hashed names + SRI, served `immutable` for a year (Cloudflare keeps static files by URL for
   months; a changed file never reuses a name). `manifest.json` is the fixed list of extra files the service may
@@ -69,3 +76,4 @@ These live in the Cloudflare dashboard, not in this repository.
 
 Font: `src/fonts/archivo-latin.woff2` is Archivo (c) The Archivo Project Authors, SIL Open Font License 1.1
 (https://openfontlicense.org). Keep the licence with it if you redistribute.
+Inter is distributed under the [SIL Open Font License 1.1](Inter-OFL.txt).

@@ -10,7 +10,7 @@
    with another module (storage.js already has mountName, MiB, D.jobs ...) would throw and take this file down.
    Paths, findings and event details describe files anyone can upload: they reach the DOM only through esc(). The
    bridge behind /api/media/* is built separately, so every field is read defensively (media/HOOKS-ui.md lists the
-   shape this view prefers) and a missing one renders as "—" instead of throwing - a throw inside a view function
+   shape this view prefers) and a missing one renders as "–" instead of throwing - a throw inside a view function
    would also stop app.js's live polling. media.enabled is a kill switch that stays off until deployment: a status
    with enabled=false (or /api/media/* not dispatched yet) shows a calm "not deployed" page, never red errors. */
 
@@ -34,9 +34,14 @@
   ];
   const FILTER_OF = { flagged: 'flagged', held: 'held', error: 'error', pending: 'pending', released: 'released' };
   const SINCE = [['3600', '1 h'], ['21600', '6 h'], ['86400', '24 h'], ['604800', '7 d']];
+  const MEDIA_PAGES = [['overview', 'Overview', 'layout-dashboard'], ['pipeline', 'Pipeline', 'layers'], ['logs', 'Logs', 'terminal'], ['settings', 'Settings', 'sliders-horizontal']];
   const NEG_MODES = [['auto', 'Auto'], ['edge', 'Edge'], ['redirect', 'Redirect'], ['off', 'Off']];
   const GPU_BACKENDS = [['nvenc', 'NVENC'], ['qsv', 'Quick Sync'], ['amf', 'AMF'], ['vaapi', 'VAAPI']];
   const GPU_ID = /^(nvenc|qsv|amf|vaapi):[A-Za-z0-9_.-]{1,32}$/;
+  const VIDEO_STRATEGIES = [['original', 'Original'], ['segmented', 'On demand'], ['complete', 'Complete file'],
+    ['background', 'Precompress uploads'], ['auto', 'Automatic']];
+  const SEGMENT_DEFAULTS = {segment_seconds: 4, read_ahead_seconds: 8, max_read_ahead_seconds: 16,
+    idle_seconds: 20, segment_queue: 32, playback_kbps: 8000, cache_gb: 30};
   const VIDEO_NUMBERS = [
     ['crf_av1', 'AV1 quality (CRF)', 0, 63, 1, 'Lower is higher quality and usually uses more bandwidth.'],
     ['preset_av1', 'AV1 speed preset', 0, 13, 1, 'Lower uses more CPU to seek smaller files.'],
@@ -51,6 +56,13 @@
     ['max_gb', 'Largest source (GiB)', 1, 64, 1, 'Larger sources keep the original.'],
     ['min_saving', 'Minimum size saving (%)', 0, 75, 1, 'Reject a variant that saves less than this.'],
     ['timeout_factor', 'Encode time limit (× duration)', 1, 60, 1, 'Stops jobs that run too long.'],
+    ['segment_seconds', 'Segment length (seconds)', 2, 10, 1, 'Sets the smallest unit of new encoding work.'],
+    ['read_ahead_seconds', 'Read-ahead (seconds)', 0, 24, 1, 'Nearby parts the worker may prepare during continuous playback.'],
+    ['max_read_ahead_seconds', 'Read-ahead limit (seconds)', 0, 24, 1, 'Hard limit for speculative encoding.'],
+    ['idle_seconds', 'Demand timeout (seconds)', 5, 90, 1, 'Queued work expires after playback requests stop.'],
+    ['segment_queue', 'Outstanding video jobs', 4, 128, 1, 'Limits the number of admitted probe and segment jobs.'],
+    ['playback_kbps', 'Playback video cap (kbps)', 500, 18000, 1, 'Video bitrate limit for segmented playback.'],
+    ['cache_gb', 'Shared media cache (GiB)', 1, 4096, 1, 'Storage budget shared by cached video parts and other media variants.'],
   ];
   const IMAGE_NUMBERS = [
     ['avif_quality_lossy', 'AVIF photo quality', 1, 100, 1, 'Higher quality uses more bandwidth.'],
@@ -98,13 +110,13 @@
     ['pypdfium2', ['pypdfium2', 'pdfium'], 'no PDF text extraction: PDFs are held as unscannable'],
   ];
   const STATE_COLOR = { clean: 'var(--color-text)', released: 'var(--color-neutral-500)', skipped: 'var(--color-neutral-400)',
-    pending: 'var(--color-neutral-300)', error: 'var(--color-accent-2-500)', flagged: 'var(--color-accent)',
+    pending: 'var(--color-neutral-300)', error: 'var(--color-danger)', flagged: 'var(--color-danger)',
     held: 'var(--color-accent-800)' };
   const STATE_ORDER = ['flagged', 'held', 'error', 'pending', 'released', 'skipped', 'clean'];
   const HOT_STATES = new Set(['flagged', 'held', 'error']);
   const RELEASABLE = new Set(['flagged', 'held', 'error', 'pending']);
   const SEV = { none: 0, low: 1, medium: 2, high: 3 };
-  const HOT_KIND = (k) => /^(bypass\.(breaker_open|encode_error|decode_error)|tool\.missing|job\.failed|supervisor\.)/.test(k);
+  const HOT_KIND = (k) => /^(bypass\.(breaker_open|encode_error|decode_error)|tool\.missing|job\.failed|image\.skipped|supervisor\.)/.test(k);
   const REASONS = { dangerous: 'dangerous name or extension · 404', deny_name: 'dangerous name · 404',
     deny_names: 'dangerous name · 404', deny_ext: 'dangerous extension · 404', unknown: 'not a known-safe type · 403',
     not_safe: 'not a known-safe type · 403', unsafe: 'not a known-safe type · 403', rescued: 'allowed by an access rule',
@@ -121,9 +133,17 @@
 .ins.mdv > .panel { max-height: none; }
 .ins .panel.md-short { min-height: 0; }
 .md-settings { padding-bottom: 0; }
-.md-settings .set-row.md-changed { box-shadow: inset 3px 0 0 var(--color-accent); padding-left: 12px; margin-left: -12px; }
-.md-settings .md-num { width: 96px; text-align: right; }
-.md-settings .md-unit { min-width: 4.6em; }   /* every number field ends at the same edge, with or without a unit */
+.md-settings .set-row { transition: background-color .14s ease; }
+.md-settings .set-row:hover, .md-settings .set-row:focus-within { background: color-mix(in srgb, var(--color-text) 5%, transparent); }
+.md-settings .set-row.md-changed { box-shadow: inset 2px 0 var(--control-enabled); }
+.md-settings .set-ctl .seg-row { flex-wrap: wrap; max-width: 100%; }
+.md-settings-tools { display: flex; flex: 0 1 385px; max-width: 100%; align-items: center; gap: 8px; }
+.md-settings-tools .set-q { flex: 1; min-width: 0; }
+.md-video-timeline { position: relative; height: .45rem; margin: .4rem 0 .9rem; background: var(--color-neutral-300); }
+.md-video-timeline span { position: absolute; height: 100%; background: var(--color-accent); }
+.md-settings .set-ctl:has(.md-num) { display: grid; grid-template-columns: 88px 56px; }
+.md-settings .md-num { width: 100%; min-width: 0; text-align: right; }
+.md-settings .md-unit { min-width: 56px; text-align: left; }
 .md-note { padding: 12px 14px; margin: 14px 0 2px; border: 1px solid var(--color-divider); border-radius: var(--radius-md, 8px);
   background: color-mix(in srgb, var(--color-text) 3%, var(--color-bg)); }
 .md-note .cap { margin-bottom: 6px; }
@@ -131,16 +151,27 @@
 .md-inactive { display: flex; gap: 8px; align-items: center; padding: 10px 14px; border: 1px solid var(--color-divider);
   border-radius: var(--radius-md, 8px); background: var(--color-bg); font-size: 13px; }
 .md-savebar { position: sticky; bottom: 0; z-index: 2; display: flex; align-items: center; flex-wrap: wrap; gap: 8px 12px; padding: 10px 16px;
-  border: 1px solid var(--color-accent); border-radius: var(--radius-md, 8px); background: var(--color-bg); box-shadow: var(--shadow-md, 0 -4px 16px rgb(0 0 0 / .25)); }
+  border: 1px solid var(--color-divider); border-left: 3px solid var(--control-enabled); background: var(--color-bg); }
 .mdv .kv { flex: none; overflow: visible; }
 .mdv .kv > span:nth-child(even) { word-break: normal; overflow-wrap: anywhere; }
 .md-ctl { display: inline-flex; margin-top: 7px; }
 .md-ctl button { font-size: 10.5px; padding: 3px 7px; }
-.md-hi { box-shadow: inset 4px 0 0 var(--color-accent); background: color-mix(in srgb, var(--color-accent) 6%, var(--color-bg)); }
+#main .mdv > .panel.md-hi { border-left: 3px solid var(--color-warn); background: color-mix(in srgb, var(--color-warn) 5%, var(--color-raised)); }
 .md-adv { display: grid; grid-template-columns: 120px 84px minmax(0, 1fr); gap: 2px 12px; align-items: baseline; padding: 8px 0;
   border-bottom: 1px solid color-mix(in srgb, var(--color-text) 10%, transparent); font-size: 12.5px; }
-.md-adv.up { background: color-mix(in srgb, var(--color-accent) 9%, transparent); }
-.md-adv.up .h800 { color: var(--color-accent-700); }
+.md-adv.up .h800 { color: var(--color-warn); }
+.md-log-page { min-width: 0; }
+.md-event-panel { flex: 1; padding: 0; min-height: 0; }
+.md-event-panel .ph { padding: 14px 18px 8px; margin: 0; }
+.md-event-panel .twrap { container-type: inline-size; flex: none; max-height: none; }
+.md-event-panel .trow[aria-expanded="true"] { background: color-mix(in srgb, var(--control-selected) 6%, var(--color-raised)); }
+.md-event-fields { display: grid; grid-template-columns: minmax(90px, max-content) minmax(0, 1fr); gap: 4px 14px;
+  max-width: min(100cqw - 36px, 800px); position: sticky; left: 0; white-space: pre-wrap; overflow-wrap: anywhere;
+  margin: 5px 0 2px; padding: 10px 12px; border-left: 1px solid var(--color-divider); background: var(--color-bg); }
+.md-event-fields dd { margin: 0; }
+.md-event-counts button.bl { width: 100%; border: 0; border-bottom: 1px solid var(--color-divider); background: transparent;
+  cursor: pointer; text-align: left; grid-template-columns: minmax(0, 1fr) 68px 44px; }
+.md-event-counts button.bl:is(:hover, :focus-visible, [aria-pressed="true"]) { background: color-mix(in srgb, var(--color-text) 7%, transparent); }
 .md-tall { height: max(340px, calc(60 * var(--vh))); }
 .md-box { max-height: max(300px, calc(55 * var(--vh))); display: flex; flex-direction: column; min-height: 0; }
 .md-spark svg { width: 100%; height: 56px; display: block; border: 1px solid var(--color-divider); margin: 2px 0 8px; }
@@ -162,7 +193,7 @@
     hf: HOLD_FILTERS.some((f) => f[0] === ui.hf) ? ui.hf : 'review', q: '', qRaw: '', off: 0, sel: null,
     ekind: typeof ui.ekind === 'string' && ui.ekind.length < 100 ? ui.ekind : '',
     since: SINCE.some((s) => s[0] === String(ui.since)) ? String(ui.since) : '86400', draft: {},
-    page: ui.page === 'settings' ? 'settings' : 'overview', setQ: '',
+    page: MEDIA_PAGES.some(([page]) => page === ui.page) ? ui.page : 'overview', setQ: '', eventId: null,
   };
   // st = last /api/media/status; skew = local clock - server clock, so server timestamps show correct ages
   // deploy = null (running) | 'disabled' (media.enabled false) | 'missing' (strata.py does not dispatch /api/media/* yet)
@@ -198,9 +229,9 @@
   const sum = (m) => Object.values(m).reduce((a, b) => a + (b || 0), 0);
   const pct = (v) => fmt.pct(num(v));
   const local = (ts) => ts + (D.md.skew || 0);
-  const srvAgo = (ts) => (ts ? fmt.ago(local(ts)) : '—');
-  const srvDt = (ts) => (ts ? fmt.dt(local(ts)) : '—');
-  const ageTxt = (s) => (s === null || s === undefined ? '—' : s < 5 ? 'now' : fmt.dur(s) + ' ago');
+  const srvAgo = (ts) => (ts ? fmt.ago(local(ts)) : '–');
+  const srvDt = (ts) => (ts ? fmt.dt(local(ts)) : '–');
+  const ageTxt = (s) => (s === null || s === undefined ? '–' : s < 5 ? 'now' : fmt.dur(s) + ' ago');
   function txt(v, max = 400) { // any JSON value -> one line of text (still unescaped: callers esc() it)
     let s;
     if (v === undefined || v === null) s = '';
@@ -225,7 +256,7 @@
     return out;
   }
   function driveName(id) {
-    if (id === null || id === undefined) return '—';
+    if (id === null || id === undefined) return '–';
     const m = (D.serv?.mounts || []).find((x) => x.id === id) || (D.drives?.served || []).find((x) => x.mount === id);
     return (m && m.name) || 'drive ' + id;
   }
@@ -353,7 +384,7 @@
     let c = parse(first(ST().capacity, ST().capacity_advice, ST().advice)), ts = null;
     if (isObj(c)) { ts = epoch(first(c.ts, c.updated)); c = first(c.advice, c.rows, c.items, c.list); }
     const rows = asList(c).filter(isObj).map((a) => ({
-      resource: txt(first(a.resource, a.k, a.kind) ?? '—', 60), level: String(first(a.level) ?? 'watch').toLowerCase(),
+      resource: txt(first(a.resource, a.k, a.kind) ?? '–', 60), level: String(first(a.level) ?? 'watch').toLowerCase(),
       evidence: txt(first(a.evidence, a.detail) ?? '', 400), recommendation: txt(first(a.recommendation, a.advice, a.text) ?? '', 400),
     }));
     return { ts, rows };
@@ -369,17 +400,17 @@
     const leg = first(c.gate_legacy, c.legacy_while_pending, g.legacy_while_pending);
     const out = { negotiation: first(c.negotiation, negotiation().configured),
       gate_legacy: leg === undefined ? undefined : yes(leg) ? '1' : '0', hold_threshold: first(c.hold_threshold, sc.hold_threshold),
-      video_format: first(c.video_format, v.format, 'webm'),
+      video_format: first(c.video_format, v.format, 'webm'), video_strategy: v.strategy || 'complete',
       video_enabled: v.enabled === false ? '0' : '1', video_codec: v.codec || 'av1',
       video_encoder: v.encoder || 'cpu', video_preset_h264: v.preset_h264 || 'medium',
       video_nvenc_preset: v.nvenc_preset || 'p5', video_gpu: v.gpu || 'auto',
       video_gpu_decode: v.gpu_decode === false ? '0' : '1',
       image_prewarm_uploads: img.prewarm_uploads ? '1' : '0' };
     for (const [key] of VIDEO_NUMBERS) {
-      const raw = num(key === 'max_gb' ? v.max_bytes : v[key]);
+      const raw = num(key === 'max_gb' ? v.max_bytes : key === 'cache_gb' ? c.cache_max_gb : v[key]);
       const n = raw === null ? null : key === 'max_gb' ? raw / (1024 ** 3) :
         key === 'min_saving' ? raw * 100 : raw;
-      out['video_' + key] = Number.isFinite(n) ? String(Math.round(n * 100) / 100) : '';
+      out['video_' + key] = Number.isFinite(n) ? String(Math.round(n * 100) / 100) : String(SEGMENT_DEFAULTS[key] ?? '');
     }
     for (const [key] of IMAGE_NUMBERS) {
       const raw = num(img[key]);
@@ -397,7 +428,7 @@
       if (e.ok === false || e.installed === false) return 'not installed';
     } else if (typeof e === 'string' && e) return txt(e, 40);
     else if (typeof e === 'boolean') return e ? 'installed' : 'not installed';
-    return t.ok === false ? 'no permission' : '—';
+    return t.ok === false ? 'no permission' : '–';
   }
 
   /* ------------------------------------------------------------------ loading */
@@ -444,6 +475,12 @@
       D.md.jobs = { rows: rowsOf(r, 'jobs', 'rows', 'items').filter(isObj), at: nowS() };
     } catch (e) { D.md.jobs = { rows: [], err: friendly(e), at: nowS() }; }
   }
+  async function loadCoverage() {
+    try {
+      const r = await get('/api/media/video-coverage');
+      D.md.coverage = {rows: rowsOf(r, 'rows').filter(isObj), at: nowS()};
+    } catch (e) { D.md.coverage = {rows: [], err: friendly(e), at: nowS()}; }
+  }
   async function loadPolicy() {
     if (typeof loadDrives === 'function' && !D.drives && !D.md.drivesTried) { D.md.drivesTried = true; loadDrives(); } // names (storage.js)
     try { D.md.policy = { data: await get('/api/media/policy'), at: nowS() }; } catch (e) { D.md.policy = { err: friendly(e), at: nowS() }; }
@@ -481,6 +518,7 @@
         if (o.holds || sig.v !== D.md.sig.v || stale(D.md.holds)) work.push(loadHolds());
         if (o.events || sig.e !== D.md.sig.e || stale(D.md.events)) work.push(loadEvents());
         if (o.jobs || sig.j !== D.md.sig.j || stale(D.md.jobs)) work.push(loadJobs());
+        if (['segmented', 'auto'].includes(settingsNow().video_strategy) && (sig.j !== D.md.sig.j || stale(D.md.coverage))) work.push(loadCoverage());
         if (o.policy || !D.md.policy || nowS() - D.md.policy.at > POLICY_MAX_AGE) work.push(loadPolicy());
         D.md.sig = sig;
         await Promise.all(work);
@@ -576,16 +614,16 @@
 
   /* ------------------------------------------------------------------ sections */
 
-  // Overview / Settings: the same tab row as Site › Serving; status and Refresh on the right (Overview only)
-  function tabRow() {
-    const page = S.md.page, n = Object.keys(S.md.draft).length;
-    const tabs = [['overview', 'Overview', 'layout-dashboard'], ['settings', 'Settings', 'sliders-horizontal']].map(([k, l, ic]) =>
+  function tabRow(page) {
+    const n = Object.keys(S.md.draft).length;
+    const tabs = MEDIA_PAGES.filter(([k]) => !D.md.deploy || k === 'overview' || k === 'settings').map(([k, l, ic]) =>
       `<button class="pill ${page === k ? 'on' : ''}" data-act="mdPage" data-arg="${k}" aria-pressed="${page === k}">${icon(ic, 'sm')}${l}${
-        k === 'settings' && n ? ` <span class="badge alert" title="Unsaved changes">${n}</span>` : ''}</button>`).join('');
+        k === 'settings' && n && page !== 'settings' ? ` <span class="badge" title="Unsaved changes">${n}</span>` : ''}</button>`).join('');
     if (page === 'settings') {
       return `<div class="tbar">${tabs}<div class="grow"></div>
+        <div class="md-settings-tools"><span role="status" class="acc ${n ? '' : 'dim'}">${D.md.saving ? 'Saving…' : n ? `${n} unsaved` : 'All changes saved'}</span>
         <label class="set-q">${icon('search')}<input id="md_setq" class="input" placeholder="Filter settings" value="${esc(S.md.setQ)}"
-          autocomplete="off" spellcheck="false" aria-label="Filter media settings"></label></div>`;
+          autocomplete="off" spellcheck="false" aria-label="Filter media settings"></label></div></div>`;
     }
     const bits = D.md.deploy ? [D.md.at ? 'checked ' + fmt.ago(D.md.at) : ''] : [D.md.at ? 'updated ' + fmt.ago(D.md.at) : '',
       S.paused ? 'sampling paused' : 'refreshing every ' + POLL_MS / 1000 + ' s',
@@ -599,18 +637,23 @@
 
   function kpisHealth() {
     const m = proc('media'), mu = upOf(m), W = workerState(), B = breaker(), mon = monitor(), C = cacheInfo();
-    const upTxt = (u) => (u === null || u === undefined ? '—' : u ? 'up' : 'down');
+    const upTxt = (u) => (u === null || u === undefined ? '–' : u ? 'up' : 'down');
     const mSub = [mu === false && m.error ? txt(m.error, 120) : '', num(m.uptime) !== null ? 'up ' + fmt.dur(num(m.uptime)) : '',
       num(m.restarts) ? fmt.n(m.restarts) + ' restarts' : '', first(m.listen, m.addr) ? txt(first(m.listen, m.addr), 40) : '']
       .filter(Boolean).join(' · ') || 'hot path · on-the-fly encodes';
     const pr = first(W.w.pause_reason, typeof W.w.paused === 'string' ? W.w.paused : undefined);
     const wSub = ['heartbeat ' + ageTxt(W.age), pr || yes(W.w.paused) ? 'paused' + (pr ? ': ' + txt(pr, 60) : '') : '',
       num(W.w.restarts) ? fmt.n(W.w.restarts) + ' restarts' : '', W.up === false && W.w.error ? txt(W.w.error, 100) : ''].filter(Boolean).join(' · ');
-    const stLbl = { closed: 'closed', open: 'open', half_open: 'half-open' }[B.state] || B.state || '—';
+    const stLbl = { closed: 'closed', open: 'open', half_open: 'half-open' }[B.state] || B.state || '–';
     const bSub = [B.forced ? 'forced ' + B.forced + (B.until ? ' until ' + fmt.hm(local(B.until)) : B.left !== null ? ' · ' + fmt.dur(B.left) + ' left' : '') : 'automatic',
       B.reason && (B.state !== 'closed' || B.forced) ? txt(B.reason, 60) : '',
       !B.forced && B.state === 'open' && B.openFor !== null ? 'half-open in ' + fmt.dur(B.openFor) : '',
       B.since ? 'since ' + srvAgo(B.since) : ''].filter(Boolean).join(' · ');
+    // the breaker only gates encodes on the request path: background (worker) failures never move it, so a
+    // "closed" breaker next to failing image jobs has to say so instead of looking like all is well
+    const imgFailed = (jobCounts().image || {}).failed || 0;
+    const bSubAll = [bSub, imgFailed ? `${fmt.n(imgFailed)} background image encode${imgFailed === 1 ? '' : 's'} failed (Jobs)` : 'request-path encodes only']
+      .filter(Boolean).join(' · ');
     const mode = B.forced || 'auto';
     const ctl = `<div class="seg-row md-ctl">${[['auto', 'Auto', 'Automatic: trips when the machine is busy'],
       ['open', 'Open', 'Skip all processing and serve originals'],
@@ -622,16 +665,16 @@
     return `<div class="kpis md-full">
       ${kpi('Media service', upTxt(mu), mSub, { hot: mu === false })}
       ${kpi('Worker', upTxt(W.up), wSub, { hot: W.up === false })}
-      ${kpi('Circuit breaker', stLbl, bSub, { hot: !!B.state && B.state !== 'closed', extra: ctl })}
-      ${kpi('CPU · EWMA', mon.ewma === null ? '—' : pct(mon.ewma), [mon.cpu !== null ? 'now ' + pct(mon.cpu) : '',
+      ${kpi('Circuit breaker', stLbl, bSubAll, { hot: (!!B.state && B.state !== 'closed') || imgFailed > 0, extra: ctl })}
+      ${kpi('CPU · EWMA', mon.ewma === null ? '–' : pct(mon.ewma), [mon.cpu !== null ? 'now ' + pct(mon.cpu) : '',
         mon.mem !== null ? fmt.bytes(mon.mem * MIB) + ' RAM free' : '', 'trips at ' + B.cpuTrip + ' %'].filter(Boolean).join(' · '),
         { hot: cpuHot, bar: segs(mon.ewma || 0, 18, B.cpuTrip) })}
-      ${kpi('Encode slots', (B.busy === null ? '—' : fmt.n(B.busy)) + ' / ' + (B.slots === null ? '—' : fmt.n(B.slots)),
-        ['waiters ' + (B.waiters === null ? '—' : fmt.n(B.waiters)) + (B.maxWaiters !== null ? ' / ' + fmt.n(B.maxWaiters) : ''),
+      ${kpi('Encode slots', (B.busy === null ? '–' : fmt.n(B.busy)) + ' / ' + (B.slots === null ? '–' : fmt.n(B.slots)),
+        ['waiters ' + (B.waiters === null ? '–' : fmt.n(B.waiters)) + (B.maxWaiters !== null ? ' / ' + fmt.n(B.maxWaiters) : ''),
           B.waitP90 !== null ? 'wait p90 ' + fmt.ms(B.waitP90) : ''].filter(Boolean).join(' · '),
         { hot: wHot, bar: segs(share(B.busy || 0, B.slots || 0), 18, 101, '', wHot) })}
-      ${kpi('Variant cache', C.bytes === null ? '—' : fmt.bytes(C.bytes), [C.max ? 'of ' + fmt.bytes(C.max, 0) : '', C.files !== null ? fmt.n(C.files) + ' files' : '',
-        C.free !== null ? fmt.bytes(C.free, 0) + ' disk free' : ''].filter(Boolean).join(' · ') || txt(C.error, 80) || '—', { hot: cp >= 95, bar: segs(cp, 18, 95) })}
+      ${kpi('Variant cache', C.bytes === null ? '–' : fmt.bytes(C.bytes), [C.max ? 'of ' + fmt.bytes(C.max, 0) : '', C.files !== null ? fmt.n(C.files) + ' files' : '',
+        C.free !== null ? fmt.bytes(C.free, 0) + ' disk free' : ''].filter(Boolean).join(' · ') || txt(C.error, 80) || '–', { hot: cp >= 95, bar: segs(cp, 18, 95) })}
     </div>`;
   }
 
@@ -643,12 +686,12 @@
     const failed = Object.entries(J).map(([k, m]) => [k, m.failed || 0]).filter(([, n]) => n > 0);
     const byp = Object.entries(E).filter(([k]) => k.startsWith('bypass.')).sort((a, b) => b[1] - a[1]);
     return `<div class="kpis md-full">
-      ${kpi('Negotiation', txt(N.effective ?? '—', 20), `configured ${txt(N.configured ?? '—', 20)} · edge rules ${edgeWord(N)}`, { hot: negHot })}
-      ${kpi('Variant savings', sv.src ? pct(100 - share(sv.bytes || 0, sv.src)) : '—',
+      ${kpi('Negotiation', txt(N.effective ?? '–', 20), `configured ${txt(N.configured ?? '–', 20)} · edge rules ${edgeWord(N)}`, { hot: negHot })}
+      ${kpi('Variant savings', sv.src ? pct(100 - share(sv.bytes || 0, sv.src)) : '–',
         sv.src ? `${fmt.bytes(sv.bytes)} instead of ${fmt.bytes(sv.src)} · ${fmt.n(sv.count)} variants` : 'no variants yet')}
       ${kpi('Held back', fmt.n(held), `flagged ${fmt.n(V.flagged || 0)} · held ${fmt.n(V.held || 0)} · error ${fmt.n(V.error || 0)}`,
         { hot: (V.flagged || 0) + (V.error || 0) > 0 })}
-      ${kpi('Scan backlog', fmt.n((J.scan || {}).queued || 0), `oldest ${scanAge === undefined || scanAge === null ? '—' : fmt.dur(scanAge)} · ${fmt.n(V.pending || 0)} pending`,
+      ${kpi('Scan backlog', fmt.n((J.scan || {}).queued || 0), `oldest ${scanAge === undefined || scanAge === null ? '–' : fmt.dur(scanAge)} · ${fmt.n(V.pending || 0)} pending`,
         { hot: scanAge !== undefined && scanAge !== null && scanAge > backlogH * 3600 })}
       ${kpi('Failed jobs', fmt.n(failed.reduce((a, [, n]) => a + n, 0)), failed.length ? failed.map(([k, n]) => k + ' ' + fmt.n(n)).join(' · ') : 'none',
         { hot: failed.length > 0 })}
@@ -662,10 +705,11 @@
     const up = rows.some((a) => a.level === 'upgrade');
     const noteTxt = 'checked every 5 min' + (cap.ts ? ' · ' + srvAgo(cap.ts) : '');
     const body = rows.length ? rows.map((a) => `<div class="md-adv ${a.level === 'upgrade' ? 'up' : ''}">
-        <span class="h800">${esc(a.resource)}</span><span><span class="acc ${a.level === 'upgrade' ? 'hot' : 'dim'}">${esc(a.level)}</span></span>
-        <span><b>${esc(a.recommendation || '—')}</b>${a.evidence ? `<br><span class="small dim">${esc(a.evidence)}</span>` : ''}</span></div>`).join('')
+        <span class="h800">${esc(a.resource)}</span><span><span class="acc ${a.level === 'upgrade' ? 'warn' : 'dim'}">${a.level === 'upgrade' ? (/\b(ram|memory)\b/i.test(a.resource) ? 'Low RAM' : 'Limit') : esc(a.level)}</span></span>
+        <span><b>${esc(a.recommendation || '–')}</b>${a.evidence ? `<br><span class="small dim">${esc(a.evidence)}</span>` : ''}</span></div>`).join('')
       : '<div class="small dim">No bottleneck right now. Advice shows up here, and as an alert, when something runs short.</div>';
-    return panelH(up ? 'Capacity: needs more resources' : 'Capacity', noteTxt, body, 'md-full md-short' + (up ? ' md-hi' : ''));
+    const tune = up ? '<button class="pill" data-act="mdPage" data-arg="settings">Tune limits →</button>' : '';
+    return panelH(up ? 'Capacity: needs more resources' : 'Capacity', noteTxt, body, 'md-full md-short' + (up ? ' md-hi' : ''), tune);
   }
 
   function holdsPanel() {
@@ -679,9 +723,9 @@
       // actions before the drive: at the default zoom #main is ~1024 css px, and the buttons must not scroll away
       return {
         cells: [hcell(`<span class="acc ${HOT_STATES.has(h.state) ? 'hot' : 'dim'}">${esc(h.state || '?')}</span>${h.legacy ? ' <span class="small dim">legacy</span>' : ''}`),
-          cell(sev || '—', sev === 'high' ? 'hot h800' : sev === 'medium' ? 'hot' : 'dim'), cell(h.path, '', h.path),
-          cell(fs.short || '—', fs.short ? '' : 'dim', fs.long), cell(h.size === null ? '—' : fmt.bytes(h.size), 'r dim'),
-          cell(h.scanned ? srvAgo(h.scanned) : '—', 'dim', h.scanned ? srvDt(h.scanned) : ''), hcell(holdButtons(h)),
+          cell(sev || '–', sev === 'high' ? 'hot h800' : sev === 'medium' ? 'hot' : 'dim'), cell(h.path, '', h.path),
+          cell(fs.short || '–', fs.short ? '' : 'dim', fs.long), cell(h.size === null ? '–' : fmt.bytes(h.size), 'r dim'),
+          cell(h.scanned ? srvAgo(h.scanned) : '–', 'dim', h.scanned ? srvDt(h.scanned) : ''), hcell(holdButtons(h)),
           cell(driveName(h.mount), 'dim', driveName(h.mount))],
         cls: 'click' + (sel && sel.key === h.key ? ' sel' : ''), attrs: `data-act="mdSel" data-arg="${esc(h.key)}" data-menu="mdHold"`,
       };
@@ -694,7 +738,7 @@
     const paging = off || more ? `<button class="pill" data-act="mdHoldPage" data-arg="-1" ${off ? '' : 'disabled'}>‹</button>` +
       `<button class="pill" data-act="mdHoldPage" data-arg="1" ${more ? '' : 'disabled'}>›</button>` : '';
     let body;
-    if (!H) body = loading('Loading holds…');
+    if (!H) body = loading('Querying quarantined & held media files', { source: 'media policy holds table', detail: 'Fetching held items, scan verdicts and release queue offsets' });
     else if (H.err) body = `<div class="empty hot">${esc(H.err)}</div>`;
     else {
       body = table('md-holds', labels, rows, { empty: S.md.q ? 'No file in this state matches the filter.'
@@ -712,8 +756,8 @@
 
   function holdAside(h) {
     const kv = [['Drive', driveName(h.mount)], ['State', h.state + (h.legacy ? ' (from before the cutover)' : '')],
-      ['Severity', h.severity || '—'], ['Size', h.size === null ? '—' : fmt.bytes(h.size)], ['Scanned', srvDt(h.scanned)],
-      ['Updated', srvDt(h.updated)], ['Reviewed by', txt(h.reviewedBy, 80) || '—'], ['Review note', txt(h.reviewNote, 400) || '—'],
+      ['Severity', h.severity || '–'], ['Size', h.size === null ? '–' : fmt.bytes(h.size)], ['Scanned', srvDt(h.scanned)],
+      ['Updated', srvDt(h.updated)], ['Reviewed by', txt(h.reviewedBy, 80) || '–'], ['Review note', txt(h.reviewNote, 400) || '–'],
       ...Object.entries(h.engines).map(([k, v]) => ['Engine · ' + k, txt(v, 200)])];
     return `<aside class="aside">
       <div class="px-16 py-12 bb-div flex-none">
@@ -732,19 +776,21 @@
     const B = breaker(), mon = monitor();
     const hot = mon.ewma !== null && mon.ewma >= B.cpuTrip, memLow = mon.mem !== null && mon.mem < B.memMin;
     const spark = D.md.cpu.length > 1 ? `<div class="md-spark">${sparkSvg(D.md.cpu, { w: 240, h: 56, cls: '', max: 100,
-      stroke: hot ? 'var(--color-accent)' : 'var(--color-text)' })}</div><div class="small dim mx-0 mt-n4 mb-10">CPU, smoothed · trips at ${esc(B.cpuTrip)} %</div>` : '';
+      stroke: hot ? 'var(--color-danger)' : 'var(--color-text)' })}</div><div class="small dim mx-0 mt-n4 mb-10">CPU, smoothed · trips at ${esc(B.cpuTrip)} %</div>` : '';
     const body = spark +
-      gauge('CPU · EWMA ~5 s', mon.ewma === null ? '—' : pct(mon.ewma), mon.ewma || 0, B.cpuTrip) +
-      gauge('Memory', mon.mem === null ? '—' : fmt.bytes(mon.mem * MIB) + ' free' + (mon.memPct !== null ? ' · ' + pct(mon.memPct) + ' used' : ''),
+      gauge('CPU · EWMA ~5 s', mon.ewma === null ? '–' : pct(mon.ewma), mon.ewma || 0, B.cpuTrip) +
+      gauge('Memory', mon.mem === null ? '–' : fmt.bytes(mon.mem * MIB) + ' free' + (mon.memPct !== null ? ' · ' + pct(mon.memPct) + ' used' : ''),
         mon.memPct || 0, 90, memLow) +
-      gauge('Encode slots busy', (B.busy === null ? '—' : fmt.n(B.busy)) + ' / ' + (B.slots === null ? '—' : fmt.n(B.slots)), share(B.busy || 0, B.slots || 0), 101) +
-      gauge('Waiters', (B.waiters === null ? '—' : fmt.n(B.waiters)) + (B.maxWaiters !== null ? ' / ' + fmt.n(B.maxWaiters) : ''),
+      gauge('Encode slots busy', (B.busy === null ? '–' : fmt.n(B.busy)) + ' / ' + (B.slots === null ? '–' : fmt.n(B.slots)), share(B.busy || 0, B.slots || 0), 101) +
+      gauge('Waiters', (B.waiters === null ? '–' : fmt.n(B.waiters)) + (B.maxWaiters !== null ? ' / ' + fmt.n(B.maxWaiters) : ''),
         share(B.waiters || 0, B.maxWaiters || 0), 100) +
-      kvHtml([['State', (B.state || '—') + (B.forced ? ' (forced)' : '')], ['Reason', txt(B.reason, 120) || '—'], ['Since', B.since ? srvDt(B.since) : '—'],
-        ['Forced until', B.until ? srvDt(B.until) : B.left !== null ? fmt.dur(B.left) + ' left' : B.forced ? 'set back to automatic' : '—'],
-        ['Half-open in', !B.forced && B.state === 'open' && B.openFor !== null ? fmt.dur(B.openFor) : '—'], ['Trips', B.trips === null ? '—' : fmt.n(B.trips)],
-        ['Cooldown', B.cooldown === null ? '—' : fmt.dur(B.cooldown)], ['Wait p90', B.waitP90 === null ? '—' : fmt.ms(B.waitP90)]]);
-    return panelH('Circuit breaker', 'skips processing while the machine is busy', body);
+      kvHtml([['State', (B.state || '–') + (B.forced ? ' (forced)' : '')], ['Reason', txt(B.reason, 120) || '–'], ['Since', B.since ? srvDt(B.since) : '–'],
+        ['Forced until', B.until ? srvDt(B.until) : B.left !== null ? fmt.dur(B.left) + ' left' : B.forced ? 'set back to automatic' : '–'],
+        ['Half-open in', !B.forced && B.state === 'open' && B.openFor !== null ? fmt.dur(B.openFor) : '–'], ['Trips', B.trips === null ? '–' : fmt.n(B.trips)],
+        ['Cooldown', B.cooldown === null ? '–' : fmt.dur(B.cooldown)], ['Wait p90', B.waitP90 === null ? '–' : fmt.ms(B.waitP90)],
+        ['Background encodes', (() => { const n = (jobCounts().image || {}).failed || 0;
+          return n ? `${fmt.n(n)} failed: not covered by the breaker, reasons under Jobs › Recently failed` : 'none failed (not covered by the breaker)'; })()]]);
+    return panelH('Circuit breaker', 'request-path encodes only: skips them while the machine is busy', body);
   }
 
   function negotiationPanel() {
@@ -761,11 +807,11 @@
     const edgeErr = isObj(E) ? txt(first(E.error, E.need) ?? '', 200) : '';
     const capRows = Object.entries(caps).filter(([, c]) => isObj(c)).map(([k, c]) => {
       const ok = yes(c.ok);
-      return `<div class="md-tool"><span class="h800">${esc(CAP_LABEL[k] || k)}</span><span class="${ok ? '' : c.ok === false ? 'hot' : 'dim'} h800">${ok ? 'ok' : c.ok === false ? 'missing' : '—'}</span>
+      return `<div class="md-tool"><span class="h800">${esc(CAP_LABEL[k] || k)}</span><span class="${ok ? '' : c.ok === false ? 'hot' : 'dim'} h800">${ok ? 'ok' : c.ok === false ? 'missing' : '–'}</span>
         <span class="small dim ell" title="${esc(txt(first(c.error, c.need) ?? '', 300))}">${esc(ok ? '' : txt(first(c.need, c.error) ?? '', 140))}</span></div>`;
     }).join('');
     const needs = Object.values(caps).filter((c) => isObj(c) && c.ok === false && c.need).map((c) => txt(c.need, 80));
-    const big = (label, v, hot) => `<div><div class="cap">${esc(label)}</div><div class="big-num ${hot ? 'hot' : ''} fs-26">${esc(txt(v ?? '—', 20))}</div></div>`;
+    const big = (label, v, hot) => `<div><div class="cap">${esc(label)}</div><div class="big-num ${hot ? 'hot' : ''} fs-26">${esc(txt(v ?? '–', 20))}</div></div>`;
     const body = `<div class="d-flex gap-26 mx-0 mt-2 mb-6">${big('Configured', N.configured)}${big('Effective', N.effective, diff && N.configured !== 'auto')}</div>
       <div class="small dim">${esc(NEG_HELP[N.effective] || '')}</div>
       ${why ? `<p class="small hot" style="margin:8px 0 0">${esc(why)}</p>` : ''}
@@ -781,31 +827,44 @@
     const st = TOOLS.map(([name, aliases, why]) => [name, toolState(aliases), why]);
     if (!st.some(([, t]) => t.known)) return '';
     const rows = st.map(([name, t, why]) => `<div class="md-tool"><span class="h800">${esc(name)}</span>
-      <span class="${t.known && !t.ok ? 'hot h800' : t.ok ? 'h800' : 'dim'}">${t.ok ? 'ok' : t.known ? 'missing' : '—'}</span>
+      <span class="${t.known && !t.ok ? 'hot h800' : t.ok ? 'h800' : 'dim'}">${t.ok ? 'ok' : t.known ? 'missing' : '–'}</span>
       <span class="small dim ell" title="${esc(t.detail)}">${esc(t.ok ? t.detail : t.known ? t.detail : 'not reported')}</span>
       ${t.known && !t.ok ? `<span class="small hot why">${esc(why)}</span>` : ''}</div>`).join('');
     const av = st.filter(([n]) => n === 'defender' || n === 'clamav').map(([, t]) => t);
     const noAv = av.every((t) => t.known && !t.ok);
     return rows + (noAv ? '<p class="small hot mx-0 mt-10 mb-0">No antivirus engine: archives, PDFs, documents, executables and SVGs are held as unscannable.</p>' : '');
   }
-  function gpuInfo() { // worker's GPU discovery: {devices: [{id, backend, name, driver, ok, error, hint}], selected, benched, ffmpeg}
+  function gpuInfo() { // worker's GPU discovery: {devices: [{id, backend, name, driver, ok, error, hint, ...}], selected, benched, ffmpeg}
     const g = asObj(ST().gpu);
     return { devices: Array.isArray(g.devices) ? g.devices.filter(isObj) : [], selected: Array.isArray(g.selected) ? g.selected : [],
-      benched: asObj(g.benched), ffmpeg: g.ffmpeg || '', error: g.error || '' };
+      benched: asObj(g.benched), ffmpeg: g.ffmpeg || '', error: g.error || '',
+      effectiveFormat: g.effective_format || '', preferWebp: !!g.prefer_webp_images,
+      gpuCompute: asObj(g.gpu_compute) };
   }
-  function gpuRows() { // -> html: one row per GPU with its state and what to do about it ('' when none was found)
+  function gpuRows() { // -> html: one row per GPU with its state, capabilities and guidance ('' when none was found)
     const g = gpuInfo();
     if (!g.devices.length) return g.error ? `<p class="small hot mx-0 mt-10 mb-0">GPU discovery failed: ${esc(txt(g.error, 200))}</p>` : '';
     const rows = g.devices.map((d) => {
       const rest = g.benched[d.id], used = g.selected.includes(d.id);
       const state = !d.ok ? 'unusable' : rest ? 'resting' : used ? 'in use' : 'ok';
+      const caps = d.ok ? [
+        'MP4 H.264',
+        d.decode_ok ? 'GPU Decode' : '',
+        g.gpuCompute.available ? 'Audio & Image OpenCL/CUDA' : '',
+        d.av1_ok ? 'WebM AV1 HW' : d.vp9_ok ? 'WebM VP9 HW' : 'No HW AV1',
+        d.avif_ok ? 'AVIF HW' : 'No HW AVIF',
+      ].filter(Boolean) : [];
       const detail = !d.ok ? (d.hint || d.error || '') : rest ? 'failed a job: ' + (asObj(rest).error || '') :
-        [d.driver ? 'driver ' + d.driver : '', d.id].filter(Boolean).join(' · ');
+        [d.driver ? 'driver ' + d.driver : '', d.id].concat(caps).filter(Boolean).join(' · ');
       return `<div class="md-tool"><span class="h800 ell" title="${esc(d.name || d.id)}">${esc(d.name || d.id)}</span>
         <span class="${d.ok && !rest ? 'h800' : 'hot h800'}">${esc(state)}</span>
-        <span class="small ${d.ok && !rest ? 'dim ell' : 'hot'}" title="${esc(d.ok ? detail : (d.error || '') + (d.hint ? ' — ' + d.hint : ''))}">${esc(txt(detail, 300))}</span></div>`;
+        <span class="small ${d.ok && !rest ? 'dim ell' : 'hot'}" title="${esc(d.ok ? detail : (d.error || '') + (d.hint ? ' – ' + d.hint : ''))}">${esc(txt(detail, 300))}</span></div>`;
     }).join('');
-    return rows + (g.ffmpeg ? `<p class="small dim mx-0 mt-10 mb-0 ell" title="${esc(g.ffmpeg)}">Driven by ${esc(g.ffmpeg)}</p>` : '');
+    const noAv1 = g.devices.some((d) => d.ok) && g.devices.every((d) => !d.ok || !d.avif_ok);
+    const tip = noAv1 && g.preferWebp
+      ? '<p class="small dim mx-0 mt-10 mb-0">This GPU lacks hardware AV1/AVIF silicon: while GPU compute is active, Corium prefers WebP for images and hardware H.264 MP4 for videos to avoid heavy CPU encoding. Lower <b>Image encoder threads</b> if CPU stays busy.</p>'
+      : '';
+    return rows + tip + (g.ffmpeg ? `<p class="small dim mx-0 mt-10 mb-0 ell" title="${esc(g.ffmpeg)}">Driven by ${esc(g.ffmpeg)}</p>` : '');
   }
   function toolsPanel() {
     const gpus = gpuRows();
@@ -830,16 +889,16 @@
     const body = !s.src ? '<div class="small dim">No variants yet. Originals are never changed.</div>'
       : `<div class="big-num">${esc(pct(100 - share(s.bytes || 0, s.src)))}</div><div class="small dim">smaller than the originals</div>
         <div class="stackbar"><i title="variant bytes" style="flex:${Math.max(0, s.bytes || 0)};background:var(--color-text)"></i><i title="saved" style="flex:${Math.max(0, saved || 0)};background:var(--color-neutral-300)"></i></div>
-        ${kvHtml([['Variants', fmt.bytes(s.bytes)], ['Sources', fmt.bytes(s.src)], ['Saved', saved === null ? '—' : fmt.bytes(saved)],
-          ['Count', fmt.n(s.count)], ['Beneficial', s.beneficial === null ? '—' : fmt.n(s.beneficial)],
-          ['Not worth it', s.beneficial === null || s.count === null ? '—' : fmt.n(Math.max(0, s.count - s.beneficial)) + ' (original served)']])}`;
+        ${kvHtml([['Variants', fmt.bytes(s.bytes)], ['Sources', fmt.bytes(s.src)], ['Saved', saved === null ? '–' : fmt.bytes(saved)],
+          ['Count', fmt.n(s.count)], ['Beneficial', s.beneficial === null ? '–' : fmt.n(s.beneficial)],
+          ['Not worth it', s.beneficial === null || s.count === null ? '–' : fmt.n(Math.max(0, s.count - s.beneficial)) + ' (original served)']])}`;
     return panelH('Savings', 'stored variants against their originals', body);
   }
 
   const ENCODER_HELP = {
     cpu: 'Software encoding: predictable, works everywhere, uses the CPU cap below.',
-    auto: 'MP4 is encoded on a working GPU when there is one, otherwise on the CPU. WebM is always encoded on the CPU (a GPU can still decode the source).',
-    gpu: 'Only this GPU type encodes (MP4). Jobs wait with an error instead of using the CPU when it is unusable.',
+    auto: 'Encodes on a working GPU when there is one. If the GPU lacks hardware AV1/AVIF, Corium prefers WebP images and hardware H.264 MP4 instead of CPU AVIF/WebM.',
+    gpu: 'Only this GPU type encodes (MP4 H.264 or hardware AV1/VP9; prefers WebP/MP4 when GPU lacks AV1/AVIF).',
   };
   function encoderChoices(val) { // CPU, Auto, plus every GPU type found on this server (and the one configured)
     const found = new Set(gpuInfo().devices.map((d) => d.backend)), cur = val('video_encoder');
@@ -863,11 +922,11 @@
     const lsaved = num(life.bytes_saved_served), lserved = num(life.served);
     const orig = num(o.original_bytes), sent = num(o.served_bytes), saved = num(o.bytes_saved);
     const req = asObj(o.requests), hits = asObj(o.cache_hits), tp = asObj(o.tier_pass);
-    const tier = (k) => { const t = asObj(tiers[k]); return t.count === undefined ? '—' : fmt.n(t.count) + ' · ' + fmt.bytes(t.bytes || 0); };
+    const tier = (k) => { const t = asObj(tiers[k]); return t.count === undefined ? '–' : fmt.n(t.count) + ' · ' + fmt.bytes(t.bytes || 0); };
     if (!Object.keys(o).length) return panelH('Image optimizer', 'bytes the origin didn’t have to send', '<div class="small dim">No data yet: the media service isn’t answering.</div>');
-    const body = `<div class="big-num">${lsaved === null ? '—' : esc(fmt.bytes(lsaved))}</div>
+    const body = `<div class="big-num">${lsaved === null ? '–' : esc(fmt.bytes(lsaved))}</div>
       <div class="small dim">saved on the uplink by AVIF and WebP${lserved ? ' · ' + esc(fmt.bytes(lserved)) + ' sent instead' : ''} (lifetime, per variant)</div>
-      ${kvHtml([['Since start', orig ? fmt.bytes(saved || 0) + ' saved of ' + fmt.bytes(orig) + ' (' + pct(100 - share(sent || 0, orig)) + ')' : '—'],
+      ${kvHtml([['Since start', orig ? fmt.bytes(saved || 0) + ' saved of ' + fmt.bytes(orig) + ' (' + pct(100 - share(sent || 0, orig)) + ')' : '–'],
         ['Answers', ['variant ' + fmt.n(req.variant || 0), 'original ' + fmt.n(req.original || 0), '304 ' + fmt.n(req.not_modified || 0), 'redirect ' + fmt.n(req.redirect || 0)].join(' · ')],
         ['Cache hits', ['persistent ' + fmt.n(hits.persistent || 0), 'ephemeral ' + fmt.n(hits.ephemeral || 0), 'misses ' + fmt.n(o.cache_misses || 0)].join(' · ')],
         ['Persistent tier', tier('persistent')], ['Ephemeral tier', tier('ephemeral')],
@@ -882,17 +941,17 @@
   // and go out together with Save & apply. Rows that don't apply to the current choices are left out.
   function settingsPage() {
     const cur = settingsNow(), d = S.md.draft, val = (k) => (k in d ? d[k] : cur[k]);
-    const inactive = D.md.deploy === 'disabled', q = (S.md.setQ || '').trim().toLowerCase();
+    const inactive = D.md.deploy === 'disabled', q = (S.md.setQ || '').trim().toLowerCase(), disabled = D.md.saving ? ' disabled' : '';
     const changed = (keys) => keys.some((k) => k in d);
     const row = (keys, title, desc, ctl) => (q && !(title + ' ' + desc).toLowerCase().includes(q) ? ''
       : `<div class="set-row${changed(keys) ? ' md-changed' : ''}"><div class="min-w0"><div class="h800">${esc(title)}</div>
         <div class="small dim">${esc(desc)}</div></div><div class="set-ctl">${ctl}</div></div>`);
     const seg = (key, items) => `<div class="seg-row">${items.map(([v, l]) => `<button class="${String(val(key)) === v ? 'on' : ''}"
-      data-act="mdSet" data-arg="${esc(key + ':' + v)}" aria-pressed="${String(val(key)) === v}">${esc(l)}</button>`).join('')}</div>`;
+      data-act="mdSet" data-arg="${esc(key + ':' + v)}" aria-pressed="${String(val(key)) === v}"${disabled}>${esc(l)}</button>`).join('')}</div>`;
     const sw = (key) => `<label class="sw" title="${val(key) === '1' ? 'On' : 'Off'}"><input type="checkbox" data-change="mdToggle" data-arg="${key}"
-      ${val(key) === '1' ? 'checked' : ''}><b></b></label>`;
+      ${val(key) === '1' ? 'checked' : ''}${disabled}><b></b></label>`;
     const numCtl = (ref, field, title, min, max, step, unit) => `<input type="number" class="input md-num" data-md-num="${ref}" min="${min}" max="${max}"
-      step="${step}" value="${esc(val(field) ?? '')}" aria-label="${esc(title)}"><span class="small dim md-unit">${esc(unit)}</span>`;
+      step="${step}" value="${esc(val(field) ?? '')}" aria-label="${esc(title)}"${disabled}><span class="small dim md-unit">${esc(unit)}</span>`;
     // "Video CPU cap (%)" -> title "Video CPU cap", unit "%": the unit sits next to the field, like a suffix
     const split = (t) => { const m = /^(.*?)\s*\(([^)]+)\)$/.exec(t); return m ? [m[1], m[2]] : [t, '']; };
     const nums = (list, image, keys) => keys.map((key) => {
@@ -904,9 +963,13 @@
     const panel = (ic, title, noteTxt, body, cls = '') => (body ? `<section class="panel ${cls}"><div class="ph"><h5>${icon(ic)}${esc(title)}</h5>
       <span class="small dim">${esc(noteTxt)}</span></div>${body}</section>` : '');
 
-    const fmtV = val('video_format') === 'mp4' ? 'mp4' : 'webm', enc = val('video_encoder'), videoOn = val('video_enabled') === '1';
-    const devs = gpuInfo().devices, gpuOn = enc !== 'cpu' && devs.length > 0, gpuEnc = fmtV === 'mp4' && gpuOn;
-    const softH264 = fmtV === 'mp4' && (enc === 'cpu' || enc === 'auto'), leg = val('gate_legacy');
+    const segmented = ['segmented', 'auto'].includes(val('video_strategy'));
+    const fmtV = segmented || val('video_format') === 'mp4' ? 'mp4' : 'webm', enc = val('video_encoder'), videoOn = val('video_enabled') === '1';
+    const devs = gpuInfo().devices, gpuOn = enc !== 'cpu' && devs.some((d) => d.ok);
+    const hasHwWebm = devs.some((d) => d.ok && (val('video_codec') === 'vp9' ? d.vp9_ok : d.av1_ok));
+    const effFmt = fmtV === 'webm' && gpuOn && !hasHwWebm ? 'mp4' : fmtV;
+    const gpuEnc = (effFmt === 'mp4' || hasHwWebm) && gpuOn;
+    const softH264 = effFmt === 'mp4' && (enc === 'cpu' || enc === 'auto'), leg = val('gate_legacy');
 
     const delivery = row(['negotiation'], 'Format negotiation', NEG_HELP[val('negotiation')] || 'How image links get AVIF or WebP.', seg('negotiation', NEG_MODES)) +
       row(['image_prewarm_uploads'], 'Prewarm uploads', 'Encode new images when they arrive, before the first viewer.', sw('image_prewarm_uploads'));
@@ -919,18 +982,23 @@
     const gpuRow = gpuOn && gpuChoices(val).length > 1 ? row(['video_gpu'], 'GPU', val('video_gpu') === 'auto'
       ? 'Jobs are spread over every usable GPU; one that fails a job rests and the next takes over.'
       : 'Only this GPU is used. If it stops working, Auto falls back to the CPU.', seg('video_gpu', gpuChoices(val))) : '';
-    const video = row(['video_enabled'], 'Convert videos', videoOn ? 'Videos get a smaller copy in the background; the first viewers get the original.'
+    const pipeline = row(['video_enabled'], 'Convert videos', videoOn ? 'Apply the selected video processing strategy.'
       : 'Off: every video is served as uploaded.', sw('video_enabled')) + (!videoOn ? '' :
-      row(['video_format'], 'Output format', VIDEO_HELP[fmtV][0][1], seg('video_format', VIDEO_FORMATS)) +
-      row(['video_encoder'], 'Encoder', ENCODER_HELP[enc] || ENCODER_HELP.gpu, seg('video_encoder', fmtV === 'mp4' ? encoderChoices(val) : [['cpu', 'CPU'], ['auto', 'Auto']])) +
+      row(['video_strategy'], 'Video processing', 'On-demand playback uses ?video=play on the video URL.', seg('video_strategy', VIDEO_STRATEGIES)) +
+      (segmented ? nums(VIDEO_NUMBERS, false, Object.keys(SEGMENT_DEFAULTS)) :
+        row(['video_format'], 'Output format', VIDEO_HELP[fmtV][0][1], seg('video_format', VIDEO_FORMATS))));
+    const hardware = !videoOn ? '' : (
+      row(['video_encoder'], 'Encoder', ENCODER_HELP[enc] || ENCODER_HELP.gpu, seg('video_encoder', encoderChoices(val))) +
       gpuRow +
       (gpuOn ? row(['video_gpu_decode'], 'GPU decoding', val('video_gpu_decode') === '0' ? 'Off: sources are decoded on the CPU.'
         : 'The GPU decodes the source too, so the CPU mostly handles audio. A source it cannot decode falls back to the CPU by itself.', sw('video_gpu_decode')) : ''));
     const gpuNote = videoOn && devs.length && !q ? `<div class="md-note"><div class="cap">GPUs on this server</div>${gpuRows()}</div>` : '';
     const aboutNote = videoOn && !q ? `<div class="md-note"><div class="cap">${fmtV === 'mp4' ? 'About MP4' : 'About WebM'}</div>${kvHtml(VIDEO_HELP[fmtV].slice(1))}</div>` : '';
-    const vQuality = !videoOn ? '' : (fmtV === 'webm'
+    const vQuality = !videoOn ? '' : (effFmt === 'webm'
       ? row(['video_codec'], 'Codec', 'AV1 usually saves more bandwidth; VP9 encodes faster.', seg('video_codec', [['av1', 'AV1'], ['vp9', 'VP9']])) +
-        nums(VIDEO_NUMBERS, false, val('video_codec') === 'vp9' ? ['crf_vp9'] : ['crf_av1', 'preset_av1'])
+        (gpuEnc ? row(['video_nvenc_preset'], 'GPU preset', 'p7 favours compression, p3 speed (mapped to the Quick Sync and AMF presets).',
+          seg('video_nvenc_preset', [['p3', 'p3'], ['p5', 'p5'], ['p7', 'p7']])) + nums(VIDEO_NUMBERS, false, ['nvenc_cq'])
+          : nums(VIDEO_NUMBERS, false, val('video_codec') === 'vp9' ? ['crf_vp9'] : ['crf_av1', 'preset_av1']))
       : (gpuEnc ? row(['video_nvenc_preset'], 'GPU preset', 'p7 favours compression, p3 speed (mapped to the Quick Sync and AMF presets).',
         seg('video_nvenc_preset', [['p3', 'p3'], ['p5', 'p5'], ['p7', 'p7']])) + nums(VIDEO_NUMBERS, false, ['nvenc_cq']) : '') +
         (softH264 ? row(['video_preset_h264'], gpuEnc ? 'Software H.264 preset' : 'H.264 preset', (gpuEnc ? 'Used when no GPU is free. ' : '') + 'Slower presets generally make smaller files.',
@@ -939,23 +1007,51 @@
     const vLimits = !videoOn ? '' : nums(VIDEO_NUMBERS, false, ['threads', 'cpu_pct'].concat(gpuEnc ? ['gpu_jobs'] : [], ['max_seconds', 'max_gb', 'min_saving', 'timeout_factor']));
 
     const n = Object.keys(d).length;
+    const vidNote = !videoOn ? 'off' : effFmt !== fmtV ? 'WebM requested · using MP4 (HW H.264, GPU lacks AV1/VP9)' : effFmt.toUpperCase() + ' · ' + (gpuEnc ? 'encoded on the GPU' : enc === 'auto' && gpuOn ? 'CPU encode, GPU decode' : 'CPU');
     const body = [
       panel('image', 'Image delivery', 'how visitors get AVIF and WebP', delivery),
       panel('shield-check', 'Upload scanning', 'what the scan gate holds back', scanning),
       panel('sliders-horizontal', 'Image quality', 'higher keeps more detail', imgQuality),
       panel('gauge', 'Image encoding', 'speed and limits', imgSpeed),
-      panel('film', 'Video', videoOn ? fmtV.toUpperCase() + ' · ' + (gpuEnc ? 'encoded on the GPU' : enc === 'auto' && gpuOn ? 'CPU encode, GPU decode' : 'CPU') : 'off',
-        video + aboutNote + gpuNote, 'span2'),
+      panel('film', 'Video pipeline', vidNote, pipeline + aboutNote),
+      panel('cpu', 'Hardware & GPU', '', hardware + gpuNote),
       panel('sliders-horizontal', 'Video quality', 'lower CRF / CQ is higher quality', vQuality),
       panel('gauge', 'Video limits', 'per job', vLimits),
+      !q && segmented ? panel('film', 'Segment cache coverage', 'recent video renditions', videoCoverage(), 'span2') : '',
     ].join('');
-    const bar = n ? `<div class="md-savebar span2" role="status"><span class="h800">${n} unsaved change${n === 1 ? '' : 's'}</span>
+    const bar = n ? `<div class="md-savebar span2" role="group" aria-label="Unsaved settings"><span class="h800">${n} unsaved change${n === 1 ? '' : 's'}</span>
       <span class="small dim">${inactive ? 'Saved now, used once Corium Media is enabled.' : 'Applied to strata.json and Caddy together.'}</span><div class="grow"></div>
-      <button class="btn btn-secondary" data-act="mdDiscard">Discard</button><button class="btn btn-primary" data-act="mdSave">${icon('save', 'sm')}${inactive ? 'Save' : 'Save & apply'}</button></div>` : '';
+      <button class="btn btn-secondary" data-act="mdDiscard"${disabled}>Discard</button><button class="btn btn-primary" data-act="mdSave"${disabled}>${icon('save', 'sm')}${inactive ? 'Save' : 'Save & apply'}</button></div>` : '';
     const off = inactive && !q ? `<div class="md-inactive span2">${icon('info', 'sm')}<span>Corium Media is off. These settings are saved now and take effect once
       <code>media.enabled</code> is true in <code>strata.json</code>.</span></div>` : '';
     return `<div class="settings md-settings" data-scroll="md-set">${off}${body ||
       `<section class="panel span2"><div class="empty">No setting matches “${esc(S.md.setQ)}”.</div></section>`}${bar}</div>`;
+  }
+
+  function videoCoverage() {
+    const data = D.md.coverage;
+    if (data?.err) return `<p class="small hot">${esc(data.err)}</p>`;
+    const stats = asObj(ST().video_stream), work = asObj(stats.work_24h), req = asObj(stats.requests_since_restart);
+    const rate = req.segment_requests ? pct(100 * (req.segment_cache_hits || 0) / req.segment_requests) : '–';
+    const known = [
+      ['Cache hit rate since restart', rate],
+      ['Requested duration since restart', fmt.dur(req.requested_seconds || 0)],
+      ['Encoded in 24 h', fmt.dur(work.transcoded_seconds || 0)],
+      ['Speculative in 24 h', fmt.dur(work.speculative_seconds || 0)],
+      ['Throughput', work.throughput ? `${work.throughput.toFixed(2)}× real time` : '–'],
+      ['Estimated bytes saved since restart', fmt.bytes(req.estimated_bytes_saved || 0)],
+      ['First frame (browser reported)', req['browser.first_frame'] ? `${Math.round(req['browser.first_frame_ms'] / req['browser.first_frame'])} ms average` : '–'],
+      ['Buffering (browser reported)', fmt.n(req['browser.buffering'] || 0)],
+    ];
+    return kvHtml(known) + ((data?.rows || []).map(r => {
+      const duration = Number(r.duration);
+      const ranges = Array.isArray(r.ranges) ? r.ranges : [];
+      if (!Number.isFinite(duration) || duration <= 0) return '';
+      const cached = ranges.reduce((sum, [start, end]) => sum + end - start, 0);
+      return `<div class="small ell" title="${esc(r.path)}">${esc(r.path)} · ${esc(r.codec)} · ${fmt.dur(cached)} / ${fmt.dur(duration)} · ${fmt.bytes(r.bytes)}</div>
+        <div class="md-video-timeline" aria-label="${esc(ranges.map(([start, end]) => `${fmt.dur(start)} to ${fmt.dur(end)}`).join(', ') || 'No cached intervals')}">
+          ${ranges.map(([start, end]) => `<span style="left:${100 * start / duration}%;width:${100 * (end - start) / duration}%"></span>`).join('')}</div>`;
+    }).join('') || '<p class="small dim">No segmented videos in the recent job history.</p>');
   }
 
   function jobsPanel() {
@@ -967,16 +1063,16 @@
     const rows = kinds.map((k) => {
       const m = J[k] || {}, age = first(O[k]);
       return { cells: [cell(k, 'h800'), ...states.map((s) => cell(fmt.n(m[s] || 0), 'r ' + (s === 'failed' && m[s] ? 'hot h800' : m[s] ? '' : 'dim'))),
-        cell(age === undefined ? '—' : fmt.dur(age), 'r ' + (k === 'scan' && age > backlogH * 3600 ? 'hot' : 'dim')),
+        cell(age === undefined ? '–' : fmt.dur(age), 'r ' + (k === 'scan' && age > backlogH * 3600 ? 'hot' : 'dim')),
         hcell((m.failed || 0) > 0 ? `<button class="pill" data-act="mdRetry" data-arg="${esc(k)}">Retry failed</button>` : '')] };
     });
     const labels = [{ t: 'Kind', w: 70 }].concat(states.map((s) => ({ t: s, w: 70, a: 'r' })), [{ t: 'Oldest queued', w: 100, a: 'r' }, { t: '', w: 110 }]);
     const F = D.md.jobs, totalFailed = kinds.reduce((a, k) => a + ((J[k] || {}).failed || 0), 0);
     const frows = (F?.rows || []).slice(0, FAILED_SHOWN).map((j) => ({ cells: [
       cell(srvDt(epoch(first(j.finished, j.started, j.created))), 'dim'), cell(txt(j.kind ?? '?', 20)),
-      cell(num(j.mount) === null ? '—' : driveName(num(j.mount)), 'dim'),
-      cell(txt(j.path ?? '', 300) || '—', '', txt(j.path ?? '', 2000)), cell(fmt.n(num(j.attempts)), 'r dim'),
-      cell(txt(j.error_kind ?? '', 40) || '—', 'hot'), cell(txt(j.error ?? '', 300), 'dim', txt(j.error ?? '', 2000))] }));
+      cell(num(j.mount) === null ? '–' : driveName(num(j.mount)), 'dim'),
+      cell(txt(j.path ?? '', 300) || '–', '', txt(j.path ?? '', 2000)), cell(fmt.n(num(j.attempts)), 'r dim'),
+      cell(txt(j.error_kind ?? '', 40) || '–', 'hot'), cell(txt(j.error ?? '', 300), 'dim', txt(j.error ?? '', 2000))] }));
     const ftable = F?.err ? `<div class="small hot">${esc(F.err)}</div>` : `<div class="md-box">${table('md-failed', [{ t: 'Finished', w: 100 }, { t: 'Kind', w: 60 },
       { t: 'Drive', w: 80 }, { t: 'Path', w: 260 }, { t: 'Tries', w: 50, a: 'r' }, { t: 'Error kind', w: 110 }, { t: 'Error', w: 320 }], frows,
       { empty: 'No failed jobs.' })}</div>`;
@@ -990,32 +1086,49 @@
 
   function eventCountsPanel() {
     const E = eventCounts(), rows = Object.entries(E).map(([k, c]) => ({ k, c })).sort((a, b) => b.c - a.c);
-    return panelH('Events · 24 h', fmt.n(sum(E)) + ' by kind · click one to filter the log', `<div class="md-list" data-scroll="md-ekinds">${barList(rows, {
+    return panelH('Events · 24 h', fmt.n(sum(E)) + ' by kind · select one to filter the log', `<div class="md-list" data-scroll="md-ekinds">${barList(rows, {
       label: (r) => r.k, value: (r) => r.c, fmtv: (r) => fmt.n(r.c), hot: (r) => HOT_KIND(r.k),
-      attrs: (r) => `data-act="mdEKind" data-arg="${esc(r.k)}" style="cursor:pointer"`,
-    })}</div>`, 'md-short');
+      button: true, attrs: (r) => `data-act="mdEKind" data-arg="${esc(r.k)}" aria-pressed="${S.md.ekind === r.k}"`,
+    })}</div>`, 'md-short md-event-counts');
   }
 
+  function eventFields(detail, prefix = '') {
+    if (!isObj(detail)) return detail == null || detail === '' ? [] : [[prefix || 'Detail', txt(detail, Infinity)]];
+    return Object.entries(detail).flatMap(([key, value]) => {
+      const name = prefix ? prefix + '.' + key : key;
+      if (isObj(value) && Object.keys(value).length) return eventFields(value, name);
+      if (typeof value === 'number') {
+        if (/^(cpu|cpu_ewma|cpu_pct|mem_pct)$/.test(key)) return [[name, value.toFixed(1) + '%']];
+        if (key === 'mem_avail_mb') return [[name.replace(/_mb$/, ''), fmt.bytes(value * MIB)]];
+        return [[name, Number.isInteger(value) ? String(value) : value.toFixed(1)]];
+      }
+      if (typeof value === 'object') return [[name, JSON.stringify(value, (_, n) => typeof n === 'number' ? Number(n.toFixed(1)) : n, 2)]];
+      return [[name, String(value ?? '–')]];
+    });
+  }
   function eventsPanel() {
     const E = D.md.events, cnt = eventCounts();
     const kinds = Object.entries(cnt).sort((a, b) => b[1] - a[1]).slice(0, 10).map(([k]) => k);
     if (S.md.ekind && !kinds.includes(S.md.ekind)) kinds.push(S.md.ekind);
-    const kindPills = [`<button class="pill ${S.md.ekind ? '' : 'on'}" data-act="mdEKind" data-arg="">All kinds</button>`]
-      .concat(kinds.map((k) => `<button class="pill ${S.md.ekind === k ? 'on' : ''}" data-act="mdEKind" data-arg="${esc(k)}">${esc(k)}</button>`)).join('');
-    const sincePills = `<div class="seg-row">${SINCE.map(([v, l]) => `<button class="${S.md.since === v ? 'on' : ''}" data-act="mdSince" data-arg="${v}">${l}</button>`).join('')}</div>`;
+    const kindPills = ['', ...kinds].map((k) => `<button class="pill ${S.md.ekind === k ? 'on' : ''}" data-act="mdEKind" data-arg="${esc(k)}" aria-pressed="${S.md.ekind === k}">${esc(k || 'All kinds')} (${fmt.n(k ? cnt[k] || 0 : sum(cnt))})</button>`).join('');
+    const sincePills = `<div class="seg-row">${SINCE.map(([v, l]) => `<button class="${S.md.since === v ? 'on' : ''}" data-act="mdSince" data-arg="${v}" aria-pressed="${S.md.since === v}">${l}</button>`).join('')}</div>`;
     const rows = (E?.rows || []).map((e) => {
-      const kind = txt(e.kind ?? '?', 80), sev = txt(e.severity ?? '', 20), detail = parse(e.detail);
+      const kind = txt(e.kind ?? '?', 80), sev = txt(e.severity ?? '', 20), fields = eventFields(parse(e.detail));
+      const id = String(e.id ?? [e.ts, e.kind, e.mount, e.path].join('|')), expanded = S.md.eventId === id;
+      const summary = fields.map(([key, value]) => key + '=' + value).join(' · ');
       return { cells: [cell(srvDt(epoch(e.ts)), 'dim'), cell(kind, HOT_KIND(kind) ? 'hot' : ''),
-        cell(sev || '—', /^(error|critical|high)$/i.test(sev) ? 'hot h800' : 'dim'), cell(txt(e.proc ?? '', 20) || '—', 'dim'),
-        cell(num(e.mount) === null ? '—' : driveName(num(e.mount)), 'dim'), cell(txt(e.path ?? '', 400) || '—', '', txt(e.path ?? '', 2000)),
-        cell(txt(detail, 300) || '—', 'dim', txt(detail, 2000))] };
+        cell(sev || '–', /^(error|critical|high)$/i.test(sev) ? 'hot h800' : /warn/i.test(sev) ? 'warn' : 'dim'), cell(txt(e.proc ?? '', 20) || '–', 'dim'),
+        cell(num(e.mount) === null ? '–' : driveName(num(e.mount)), 'dim'), pathCell(e.path || '–'),
+        hcell(fields.length ? `${icon(expanded ? 'chevron-down' : 'chevron-right', 'sm')}${esc(summary)}` : '–', 'dim', txt(parse(e.detail), 2000))],
+      cls: fields.length ? 'click' : '', attrs: fields.length ? `data-act="mdEvent" data-arg="${esc(id)}" aria-expanded="${expanded}"` : '',
+      detail: expanded ? `<dl class="md-event-fields">${fields.map(([key, value]) => `<dt class="dim">${esc(key)}</dt><dd>${esc(value)}</dd>`).join('')}</dl>` : '' };
     });
-    const body = !E ? loading('Loading events…') : E.err ? `<div class="empty hot">${esc(E.err)}</div>`
+    const body = !E ? loading('Fetching media bridge event feed', { source: 'media bridge audit log', detail: 'Loading recent scan, transcode and hold policy triggers' }) : E.err ? `<div class="empty hot">${esc(E.err)}</div>`
       : table('md-events', [{ t: 'When', w: 110 }, { t: 'Kind', w: 180 }, { t: 'Level', w: 64 }, { t: 'Process', w: 64 }, { t: 'Drive', w: 80 },
-        { t: 'Path', w: 260 }, { t: 'Detail', w: 420 }], rows, { empty: 'No events in this window: nothing failed or was bypassed.' });
-    return `<section class="panel md-full md-short" style="padding:0">
-      <div class="ph" style="padding:14px 18px 8px;margin:0"><h5>${icon('terminal')}Event log</h5><span class="small dim ell">failures and bypasses, each with its kind · newest first${E && !E.err ? ' · ' + fmt.n(rows.length) + ' shown' : ''}</span></div>
-      <div class="tbar">${kindPills}<div class="grow"></div>${sincePills}</div><div class="md-box">${body}</div></section>`;
+        { t: 'Path', w: 155, flex: true }, { t: 'Detail', w: 235, flex: true }], rows, { fit: true, empty: 'No events in this window.' });
+    return `<section class="panel md-event-panel">
+      <div class="ph"><h5>${icon('terminal')}Event log</h5><span class="small dim ell">Counts by kind are for 24 h${E && !E.err ? ' · ' + fmt.n(rows.length) + ' shown' : ''}</span></div>
+      <div class="tbar">${kindPills}<div class="grow"></div>${sincePills}</div><div class="ctab md-log-page" data-scroll="md-logs">${body}</div></section>`;
   }
 
   /* media_rules.file_policy_preview(): {counts: {total, dangerous, unknown, safe, rescued}, by_ext: {dangerous: {ext: n},
@@ -1040,7 +1153,7 @@
     const P = D.md.policy;
     const btn = `<button class="pill" data-act="mdPolicy" ${D.md.policyBusy ? 'disabled' : ''}>${D.md.policyBusy ? 'Checking…' : P ? 'Refresh' : 'Check now'}</button>`;
     let body, noteTxt = 'what the file policy refuses, from the index';
-    if (!P) body = loading(D.md.policyBusy ? 'Checking the file index…' : 'Not checked yet.');
+    if (!P) body = loading(D.md.policyBusy ? 'Running media policy check across file index' : 'Awaiting policy evaluation', { source: 'media policy engine', detail: D.md.policyBusy ? 'Comparing indexed media assets against moderation & transcoding rules' : 'Policy results have not been computed yet' });
     else if (P.err && SWITCHED_OFF.test(P.err)) body = '<div class="small dim">No preview while Corium Media is off.</div>';
     else if (P.err) body = `<div class="small hot">${esc(P.err)}</div>`;
     else {
@@ -1089,19 +1202,22 @@
 
   function vMedia() {
     try {
-      const page = S.md.page === 'settings' && (D.md.deploy === 'disabled' || D.md.st) ? 'settings' : 'overview';
-      if (page === 'settings') return `<div class="col-fill">${tabRow()}${settingsPage()}</div>`;
-      if (D.md.deploy) return `<div class="col-fill">${D.md.deploy === 'disabled' ? tabRow() : ''}${offView()}</div>`;
+      const page = S.md.page;
+      if (page === 'settings' && (D.md.deploy === 'disabled' || D.md.st)) return `<div class="col-fill" data-panel-state="media:settings">${tabRow('settings')}${settingsPage()}</div>`;
+      if (D.md.deploy) return `<div class="col-fill">${D.md.deploy === 'disabled' ? tabRow('overview') : ''}${offView()}</div>`;
       if (!D.md.st) {
-        if (!D.md.err) return loading('Asking the media bridge…');
+        if (!D.md.err) return loading('Querying Corium Media bridge API', { source: 'media bridge service', detail: 'Checking media worker health, active queues, holds and library stats' });
         return `<div class="setup"><h5 class="hot">Media status unavailable</h5><p>${esc(D.md.err)}</p>
           <p>The media service may still be starting. Try again in a moment.</p>
           <button class="btn btn-secondary" data-act="mdRefresh">Retry now</button></div>`;
       }
       // every section renders on its own: one odd field costs that section, not the whole view (or app.js polling)
       const safe = (f) => { try { return f(); } catch (e) { return `<section class="panel md-short"><div class="empty hot">${esc(f.name)}: ${esc(e && e.message)}</div></section>`; } };
-      return `<div class="col-fill">${tabRow()}<div class="ins mdv" data-scroll="md">${[kpisHealth, kpisPipeline, capacityPanel, holdsPanel, breakerPanel,
-        negotiationPanel, toolsPanel, verdictPanel, optimizerPanel, savingsPanel, jobsPanel, eventCountsPanel, eventsPanel, policyPanel].map(safe).join('')}</div></div>`;
+      const panels = page === 'pipeline' ? [kpisPipeline, holdsPanel, verdictPanel, optimizerPanel, savingsPanel, jobsPanel, policyPanel] :
+        [kpisHealth, capacityPanel, breakerPanel, negotiationPanel, toolsPanel, eventCountsPanel];
+      const body = page === 'logs' ? safe(eventsPanel) :
+        `<div class="ins mdv" data-scroll="md-${page}">${panels.map(safe).join('')}</div>`;
+      return `<div class="col-fill" data-panel-state="media:${page}">${tabRow(page)}${body}</div>`;
     } catch (e) {
       return `<div class="setup"><h5 class="hot">The media view couldn’t load</h5><p>${esc(e && e.message)}</p></div>`;
     }
@@ -1171,8 +1287,24 @@
     mdRelease(key) { holdAction('release', key); },
     mdHold(key) { holdAction('hold', key); },
     mdRescan(key) { holdAction('rescan', key); },
-    mdEKind(k) { S.md.ekind = String(k || '').slice(0, 99); saveUi(); reloadList('eventsBusy', loadEvents); },
-    mdSince(v) { if (!SINCE.some((s) => s[0] === v)) return; S.md.since = v; saveUi(); reloadList('eventsBusy', loadEvents); },
+    mdEKind(k) {
+      k = String(k || '').slice(0, 99);
+      const fromChart = S.md.page !== 'logs';
+      S.md.page = 'logs'; S.md.ekind = k === S.md.ekind ? '' : k; S.md.eventId = null;
+      D.md.events = null; saveUi(); render(true);
+      if (fromChart) $('.md-event-panel [data-act="mdEKind"][aria-pressed="true"]')?.focus({ preventScroll: true });
+      reloadList('eventsBusy', loadEvents);
+    },
+    mdEvent(id, _, e) {
+      if (e?.target.closest('.md-event-fields')) return;
+      S.md.eventId = S.md.eventId === id ? null : id;
+      render(true);
+    },
+    mdSince(v) {
+      if (!SINCE.some((s) => s[0] === v) || v === S.md.since) return;
+      S.md.since = v; S.md.eventId = null; D.md.events = null; saveUi(); render(true);
+      reloadList('eventsBusy', loadEvents);
+    },
     mdPolicy() { reloadList('policyBusy', loadPolicy); },
     async mdRetry(kind) {
       const J = jobCounts(), kinds = kind ? [kind] : Object.keys(J).filter((k) => (J[k].failed || 0) > 0);
@@ -1208,7 +1340,7 @@
     mdSet(arg) {
       const s = String(arg || ''), i = s.indexOf(':'), k = s.slice(0, i), v = s.slice(i + 1);
       const allowed = { negotiation: NEG_MODES, gate_legacy: [['1'], ['0']], hold_threshold: THRESHOLDS,
-        video_format: VIDEO_FORMATS, video_enabled: [['1'], ['0']],
+        video_format: VIDEO_FORMATS, video_strategy: VIDEO_STRATEGIES, video_enabled: [['1'], ['0']],
         video_encoder: [['cpu'], ['auto']].concat(GPU_BACKENDS), video_gpu: v === 'auto' || GPU_ID.test(v) ? [[v]] : [],
         video_codec: [['av1'], ['vp9']], video_preset_h264: [['fast'], ['medium'], ['slow'], ['slower']],
         video_nvenc_preset: [['p3'], ['p5'], ['p7']], video_gpu_decode: [['1'], ['0']], image_prewarm_uploads: [['0'], ['1']] }[k];
@@ -1217,7 +1349,8 @@
       render(true);
     },
     mdPage(page) {
-      S.md.page = page === 'settings' ? 'settings' : 'overview';
+      if (!MEDIA_PAGES.some(([id]) => page === id)) return;
+      S.md.page = page;
       saveUi();
       render(true);
     },
@@ -1230,7 +1363,7 @@
     mdDiscard() { S.md.draft = {}; render(true); },
     async mdSave() {
       const cur = settingsNow(), d = S.md.draft;
-      if (!Object.keys(d).length) return;
+      if (D.md.saving || !Object.keys(d).length) return;
       const body = {}, lines = [], warn = [];
       const legTxt = (x) => (x === '1' ? 'served' : x === '0' ? 'blocked' : '?');
       if ('negotiation' in d) { body.negotiation = d.negotiation; lines.push(`negotiation ${cur.negotiation || '?'} → ${d.negotiation}`); }
@@ -1251,6 +1384,11 @@
       for (const [k, raw] of Object.entries(d)) {
         if (!k.startsWith('video_') || k === 'video_format') continue;
         const field = k.slice(6);
+        if (field === 'cache_gb') {
+          body.cache_max_gb = Number(raw);
+          lines.push(`shared media cache ${cur[k]} → ${raw} GiB`);
+          continue;
+        }
         body.video ||= {};
         body.video[field] = field === 'enabled' || field === 'gpu_decode' ? raw === '1' :
           field === 'max_gb' ? Math.round(Number(raw) * 1024 ** 3) :
@@ -1274,12 +1412,14 @@
           : '. Caddy checks the new config before using it.') +
           (warn.length ? ' Note: ' + warn.join('; ') + '.' : '') });
       if (!ok) return;
+      D.md.saving = true; render(true);
       try {
         const r = await post('/api/media/settings', body);
         S.md.draft = {};
         note('Media settings saved' + (r && r.apply && r.apply.changed ? ' · Caddy updated (' + r.apply.sha + ')' : ''));
-      } catch (e) { note(friendly(e)); return; }
-      await refresh({});
+        await refresh({});
+      } catch (e) { note(friendly(e), { err: true }); }
+      finally { D.md.saving = false; render(true); }
     },
   });
 
@@ -1299,7 +1439,7 @@
   VIEWS.media = ['Media', 'Image formats and file scanning', 'image'];
   if (!NAV_C.includes('media')) NAV_C.push('media');
   STATIC_VIEWS.add('media');      // form controls: only redrawn by render(true), i.e. by this module
-  if (typeof WORK_PAGES === 'object') WORK_PAGES.media = () => S.md.page === 'settings';   // no vitals strip on Settings
+  if (typeof WORK_PAGES === 'object') WORK_PAGES.media = () => S.md.page === 'settings';   // keep the settings toolbar focused on the form
   VIEWFN.media = vMedia;
   VIEW_REFRESH.media = () => refresh({ holds: true, events: true, jobs: true });
   NAV_BADGES.push(() => {
@@ -1307,7 +1447,7 @@
     if (!D.md.st || D.md.deploy) return {};
     const v = verdictCounts(), n = (v.flagged || 0) + (v.error || 0), B = breaker(), W = workerState();
     const down = upOf(proc('media')) === false || W.up === false, up = capacity().rows.some((a) => a.level === 'upgrade');
-    return { badges: { media: n ? fmt.n(n) : down ? 'down' : B.state === 'open' ? 'open' : up ? 'upgrade' : '' },
+    return { badges: { media: n ? fmt.n(n) : down ? 'down' : B.state === 'open' ? 'open' : up ? 'limit' : '' },
       alerts: { media: n > 0 || down || B.state === 'open' || up } };
   });
   if (!document.getElementById('md-css')) {

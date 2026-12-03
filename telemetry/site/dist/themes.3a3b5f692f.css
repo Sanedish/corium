@@ -1,0 +1,195 @@
+/* themes.css - colour palettes, backgrounds and the "Modern" interface style. Loaded after dashboard.css; boot.js sets the
+   attributes on <html> from Settings › Appearance › Themes:
+     data-palette="slate|graphite|amoled|mocha|forest|violet|custom"   the surface colours (slate = the built-in look, no overrides here)
+     data-ui="classic|modern"                                         the shape of the interface
+     data-bg="none|solid|dots|grid|blueprint|diagonal|waves|hex|grain|image"   the page background (the panels turn to glass over it)
+   Light/dark (data-theme) and the accent colour stay separate choices: every palette has both, and the accent follows --color-accent. */
+
+/* the solid surface colours, as named inputs for the background and glass rules below (the tokens themselves are never
+   changed by a background: see the glass rules in section 2) */
+:root { --s-bg: var(--color-bg); --s-raised: var(--color-raised); --s-surface: var(--color-surface); }
+
+/* ================================================================== 1. palettes */
+
+:root[data-palette="graphite"][data-theme="dark"]  { --pal-bg: #0e0e10; --pal-raised: #161618; --pal-surface: #1c1c1f; --pal-text: #ececee; }
+:root[data-palette="graphite"][data-theme="light"] { --pal-bg: #f3f3f4; --pal-raised: #ffffff; --pal-surface: #ebebed; --pal-text: #17171a; }
+:root[data-palette="amoled"][data-theme="dark"]    { --pal-bg: #000000; --pal-raised: #0b0b0c; --pal-surface: #131315; --pal-text: #f2f2f2; }
+:root[data-palette="amoled"][data-theme="light"]   { --pal-bg: #f3f3f4; --pal-raised: #ffffff; --pal-surface: #ebebed; --pal-text: #17171a; }
+:root[data-palette="mocha"][data-theme="dark"]     { --pal-bg: #14100d; --pal-raised: #1d1713; --pal-surface: #251e18; --pal-text: #f0e8df; }
+:root[data-palette="mocha"][data-theme="light"]    { --pal-bg: #f5efe7; --pal-raised: #fffaf3; --pal-surface: #ece4d9; --pal-text: #2b221b; }
+:root[data-palette="forest"][data-theme="dark"]    { --pal-bg: #0c1210; --pal-raised: #121b17; --pal-surface: #18231e; --pal-text: #e3eee8; }
+:root[data-palette="forest"][data-theme="light"]   { --pal-bg: #eef3ef; --pal-raised: #fafdfb; --pal-surface: #e2ebe5; --pal-text: #16241d; }
+:root[data-palette="violet"][data-theme="dark"]    { --pal-bg: #110f18; --pal-raised: #181523; --pal-surface: #1f1b2d; --pal-text: #ebe8f5; }
+:root[data-palette="violet"][data-theme="light"]   { --pal-bg: #f3f1f9; --pal-raised: #fdfcff; --pal-surface: #e8e4f3; --pal-text: #1e1a2e; }
+/* custom: every surface is the chosen tint (--tint, set by boot.js) mixed into a near-black or near-white base */
+:root[data-palette="custom"][data-theme="dark"]  { --pal-bg: color-mix(in oklab, var(--tint, #6d5dfc) 9%, #09090a); --pal-raised: color-mix(in oklab, var(--tint, #6d5dfc) 13%, #101012); --pal-surface: color-mix(in oklab, var(--tint, #6d5dfc) 17%, #161619); --pal-text: #ecebf0; }
+:root[data-palette="custom"][data-theme="light"] { --pal-bg: color-mix(in oklab, var(--tint, #6d5dfc) 7%, #f7f7f8); --pal-raised: color-mix(in oklab, var(--tint, #6d5dfc) 3%, #ffffff); --pal-surface: color-mix(in oklab, var(--tint, #6d5dfc) 12%, #f1f1f3); --pal-text: #1a1a22; }
+
+/* one rule turns the four --pal-* colours into every token the dashboard and the sign-in pages use */
+:root[data-palette]:not([data-palette="slate"]) {
+  --color-bg: var(--pal-bg);
+  --color-raised: var(--pal-raised);
+  --color-surface: var(--pal-surface);
+  --color-text: var(--pal-text);
+  --color-divider: color-mix(in srgb, var(--pal-text) 14%, transparent);
+  --color-neutral-100: color-mix(in oklab, var(--pal-text) 4%, var(--pal-bg));
+  --color-neutral-200: color-mix(in oklab, var(--pal-text) 10%, var(--pal-bg));
+  --color-neutral-300: color-mix(in oklab, var(--pal-text) 18%, var(--pal-bg));
+  --color-neutral-400: color-mix(in oklab, var(--pal-text) 30%, var(--pal-bg));
+  --color-neutral-500: color-mix(in oklab, var(--pal-text) 45%, var(--pal-bg));
+  --color-neutral-600: color-mix(in oklab, var(--pal-text) 58%, var(--pal-bg));
+  --color-neutral-700: color-mix(in oklab, var(--pal-text) 72%, var(--pal-bg));
+  --color-neutral-800: color-mix(in oklab, var(--pal-text) 86%, var(--pal-bg));
+  --color-neutral-900: color-mix(in oklab, var(--pal-text) 96%, var(--pal-bg));
+}
+:root[data-palette]:not([data-palette="slate"])[data-theme="dark"] {
+  --color-accent-100: color-mix(in oklab, var(--color-accent) 14%, var(--pal-bg));
+  --color-accent-200: color-mix(in oklab, var(--color-accent) 24%, var(--pal-bg));
+  --color-accent-300: color-mix(in oklab, var(--color-accent) 38%, var(--pal-bg));
+}
+
+/* ================================================================== 2. backgrounds
+   Under everything sits a fixed layer: body::before is the colour (the palette's, a solid you pick, or a picture), body::after
+   the pattern, drawn in the text colour at --bg-ink strength so it suits light and dark alike. The same pattern rules also paint
+   the preview cards in Settings (.pv[data-bgp]), scaled down through --ps. */
+
+:root { --ps: 1; --ink: color-mix(in srgb, var(--color-text) var(--bg-ink, 10%), transparent); }
+.pv { --ps: .5; --ink: color-mix(in srgb, var(--color-text) 24%, transparent); }
+
+:root[data-bg]:not([data-bg="none"]) body { background: transparent; }
+:root[data-bg]:not([data-bg="none"]) body::before {
+  content: ''; position: fixed; inset: 0; z-index: -1; pointer-events: none;
+  background: var(--bg-base, var(--s-bg));
+}
+/* a picture: scaled to cover, dimmed with the page colour (so one slider suits light and dark pictures), optionally blurred */
+:root[data-bg="image"]:not([data-bg="none"]) body::before { /* as specific as the rule above, so it wins */
+  inset: -48px; filter: blur(var(--bg-blur, 0px));
+  background: linear-gradient(color-mix(in srgb, var(--s-bg) var(--bg-dim, 35%), transparent), color-mix(in srgb, var(--s-bg) var(--bg-dim, 35%), transparent)), var(--bg-image) center / cover;
+}
+:root[data-bg]:not([data-bg="none"]):not([data-bg="solid"]):not([data-bg="image"]) body::after { content: ''; position: fixed; inset: 0; z-index: -1; pointer-events: none; }
+.pv[data-bgp]::after { content: ''; position: absolute; inset: 0; pointer-events: none; }
+
+/* patterns */
+:is(:root[data-bg="dots"] body, .pv[data-bgp="dots"])::after {
+  background: radial-gradient(circle, var(--ink) calc(1.3px * var(--ps)), transparent calc(1.9px * var(--ps))) 0 0 / calc(22px * var(--ps)) calc(22px * var(--ps));
+}
+:is(:root[data-bg="grid"] body, .pv[data-bgp="grid"])::after {
+  background: linear-gradient(var(--ink) 1px, transparent 1px) 0 0 / calc(32px * var(--ps)) calc(32px * var(--ps)),
+              linear-gradient(90deg, var(--ink) 1px, transparent 1px) 0 0 / calc(32px * var(--ps)) calc(32px * var(--ps));
+}
+:is(:root[data-bg="blueprint"] body, .pv[data-bgp="blueprint"])::after {
+  background: linear-gradient(var(--ink) 1px, transparent 1px) 0 0 / calc(120px * var(--ps)) calc(120px * var(--ps)),
+              linear-gradient(90deg, var(--ink) 1px, transparent 1px) 0 0 / calc(120px * var(--ps)) calc(120px * var(--ps)),
+              linear-gradient(color-mix(in srgb, var(--ink) 42%, transparent) 1px, transparent 1px) 0 0 / calc(24px * var(--ps)) calc(24px * var(--ps)),
+              linear-gradient(90deg, color-mix(in srgb, var(--ink) 42%, transparent) 1px, transparent 1px) 0 0 / calc(24px * var(--ps)) calc(24px * var(--ps));
+}
+:is(:root[data-bg="diagonal"] body, .pv[data-bgp="diagonal"])::after {
+  background: repeating-linear-gradient(135deg, var(--ink) 0 1px, transparent 1px calc(14px * var(--ps)));
+}
+/* waves, hexagons and grain are drawn as masks, so the ink colour fills them */
+:is(:root[data-bg="waves"] body, .pv[data-bgp="waves"])::after {
+  background: var(--ink);
+  -webkit-mask: url("/pattern.823b414266.svg") 0 0 / calc(96px * var(--ps)) calc(24px * var(--ps));
+          mask: url("/pattern.823b414266.svg") 0 0 / calc(96px * var(--ps)) calc(24px * var(--ps));
+}
+:is(:root[data-bg="hex"] body, .pv[data-bgp="hex"])::after {
+  background: var(--ink);
+  -webkit-mask: url("/pattern.e2f44b0af0.svg") 0 0 / calc(48px * var(--ps)) calc(27.713px * var(--ps));
+          mask: url("/pattern.e2f44b0af0.svg") 0 0 / calc(48px * var(--ps)) calc(27.713px * var(--ps));
+}
+:is(:root[data-bg="grain"] body, .pv[data-bgp="grain"])::after {
+  background: color-mix(in srgb, var(--color-text) calc(var(--bg-ink, 10%) * 2.5), transparent);
+  -webkit-mask: url("/pattern.9e06f808ec.svg") 0 0 / 180px 180px;
+          mask: url("/pattern.9e06f808ec.svg") 0 0 / 180px 180px;
+}
+
+/* glass: exactly ONE translucent layer at every point of the screen, so the background shows through at (100 % - Panel
+   opacity) everywhere. Two rules keep this robust:
+   - the colour tokens (--color-bg / -raised / -surface) are never redefined. dashboard.css also uses them as text colour
+     (.pill.on, .seg-row button.on, tips), focus rings and hover-mix bases, and turning them translucent broke those;
+   - no backdrop-filter: it makes the element the containing block of every position:fixed descendant, so the file
+     editor, the lightbox and the preview overlay would be squeezed into the content column.
+   Layout: the chrome (sidebar, header, section tabs, vital tiles, footer) and <main> are the one glass layer; .app, .col
+   and .vitals around them turn transparent; the cards inside main get a light veil so they stay apart, and sticky headers
+   and save bars get full glass so rows scrolling under them don't show through. Anything not listed keeps its solid
+   colour: it hides the picture there, but nothing ever becomes invisible. */
+:root[data-bg]:not([data-bg="none"]) {
+  --glass-chrome: color-mix(in srgb, var(--s-raised) var(--glass, 62%), transparent);
+  --glass-main: color-mix(in srgb, var(--s-bg) var(--glass, 62%), transparent);
+  --glass-veil: color-mix(in srgb, var(--s-raised) 28%, transparent);
+  --glass-solid: color-mix(in srgb, var(--s-raised) max(var(--glass, 62%), 88%), transparent);
+}
+:root[data-bg]:not([data-bg="none"]) :is(.app, .col, .vitals) { background: transparent; }
+:root[data-bg]:not([data-bg="none"]) :is(.side, header, #hubtabs, .vital, footer) { background: var(--glass-chrome); }
+:root[data-bg]:not([data-bg="none"]) .vital:hover { background: color-mix(in srgb, var(--s-raised) min(100%, calc(var(--glass, 62%) + 14%)), transparent); }
+:root[data-bg]:not([data-bg="none"]) main { background: var(--glass-main); }
+:root[data-bg]:not([data-bg="none"]) main :is(.panel, .aside, .big, .net-stat, .account-list, .ide-workspace, .wh-side, .chip, .locs) { background: var(--glass-veil); }
+:root[data-bg]:not([data-bg="none"]) main :is(.thead, .tf-h, .admin-table th, .acct-savebar, .wh-savebar) { background: var(--glass-solid); }
+
+/* ================================================================== 3. modern interface
+   moved to modern.css (loaded after this file) */
+
+/* ================================================================== 4. Settings › Appearance › Themes */
+
+.set-row.block { display: block; }
+.set-row.block .set-ctl { margin: 10px 0 0; justify-content: flex-start; flex-direction: column; align-items: stretch; }
+.pgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(116px, 1fr)); gap: 10px; width: 100%; }
+.pcard { display: flex; flex-direction: column; gap: 6px; padding: 6px; cursor: pointer; text-align: left; background: transparent; color: inherit; font: inherit;
+  border: 1px solid var(--color-divider); border-radius: var(--radius-md); }
+.pcard:hover { background: color-mix(in srgb, var(--color-text) 6%, transparent); }
+.pcard.on { border-color: var(--color-accent); box-shadow: 0 0 0 1px var(--color-accent) inset; }
+.pcard .pv { height: 52px; border-radius: calc(var(--radius-sm) + 1px); position: relative; overflow: hidden; border: 1px solid color-mix(in srgb, var(--color-text) 12%, transparent); }
+.pcard .pv i { position: absolute; display: block; }
+.pcard .pv .ps { left: 0; top: 0; bottom: 0; width: 26%; }
+.pcard .pv .pc { left: 32%; top: 9px; right: 7px; height: 14px; border-radius: 3px; }
+.pcard .pv .pd { left: 32%; top: 29px; right: 38%; height: 14px; border-radius: 3px; }
+.pcard .pv .pa { right: 7px; bottom: 7px; width: 22%; height: 14px; border-radius: 3px; }
+.pcard b { font-family: var(--font-heading); font-weight: 800; font-size: 12px; padding: 0 2px; }
+.pcard .pv.art { background-size: cover; background-position: center; }
+.bgctl { display: flex; flex-direction: column; gap: 8px; width: 100%; padding: 4px 0 2px; }
+.swrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.swrow input[type=color].input { width: 36px; min-height: 28px; height: 28px; padding: 2px; }
+.sliderow { display: grid; grid-template-columns: 96px 1fr 44px; gap: 10px; align-items: center; font-size: 12px; }
+.sliderow input[type=range] { width: 100%; }
+.sliderow output { text-align: right; font-variant-numeric: tabular-nums; opacity: .7; }
+
+.hex-picker {
+  width: min(21rem, calc(100vw - 32px)); max-height: calc(100dvh - 32px); box-sizing: border-box;
+  padding: 18px; color: var(--color-text); background: var(--color-raised);
+  border: 1px solid var(--color-divider); border-radius: var(--radius-md); box-shadow: var(--shadow-lg);
+}
+.hex-picker::backdrop { background: rgb(0 0 0 / .4); }
+.hex-picker form { display: grid; gap: 14px; }
+.hex-picker strong { font-size: 1rem; outline: none; }
+.hex-visual { display: grid; gap: 6px; }
+.hex-spectrum {
+  position: relative; height: clamp(96px, 26dvh, 160px); border-radius: var(--radius-sm);
+  background: linear-gradient(0deg, #000, transparent), linear-gradient(90deg, #fff, transparent), var(--hex-hue);
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / .12); cursor: crosshair; touch-action: none;
+}
+.hex-cursor {
+  position: absolute; left: var(--hex-saturation); top: var(--hex-darkness); translate: -50% -50%;
+  width: 16px; height: 16px; pointer-events: none; border: 2px solid #fff; border-radius: 50%;
+  background: var(--hex-colour); box-shadow: 0 0 0 1px rgb(0 0 0 / .65);
+}
+.hex-hue {
+  --hex-rainbow: linear-gradient(90deg, #f00, #ff0, #0f0, #0ff, #00f, #f0f, #f00);
+  appearance: none; width: 100%; height: 30px; margin: 0; cursor: pointer; background: transparent;
+}
+.hex-hue::-webkit-slider-runnable-track { height: 12px; border-radius: 999px; background: var(--hex-rainbow); }
+.hex-hue::-webkit-slider-thumb {
+  appearance: none; width: 18px; height: 18px; margin-top: -3px; border: 2px solid #fff;
+  border-radius: 50%; background: var(--hex-hue); box-shadow: 0 0 0 1px rgb(0 0 0 / .65);
+}
+.hex-hue::-moz-range-track { height: 12px; border-radius: 999px; background: var(--hex-rainbow); }
+.hex-hue::-moz-range-thumb {
+  box-sizing: border-box; width: 18px; height: 18px; border: 2px solid #fff;
+  border-radius: 50%; background: var(--hex-hue); box-shadow: 0 0 0 1px rgb(0 0 0 / .65);
+}
+.hex-tones { display: grid; grid-template-columns: repeat(8, 1fr); gap: 5px; }
+.hex-tones button { min-height: 24px; border: 1px solid rgb(0 0 0 / .12); border-radius: var(--radius-sm); cursor: pointer; }
+.hex-entry, .hex-actions { display: flex; align-items: center; gap: 8px; }
+.hex-entry label { font-weight: 700; font-size: 12px; }
+.hex-chip { flex: none; width: 36px; height: 36px; border: 1px solid var(--color-divider); border-radius: var(--radius-sm); background: var(--hex-colour); }
+.hex-entry input { flex: 1; min-width: 0; font-family: var(--font-mono); text-transform: uppercase; }
+.hex-actions { justify-content: flex-end; }

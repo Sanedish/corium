@@ -141,7 +141,10 @@ def main():
             ctype = mimetypes.guess_type(f.name)[0] or "application/octet-stream"
             if f.suffix in (".html", ".css", ".js"):
                 ctype += "; charset=utf-8"
-            self.send(200, f.read_bytes(), ctype)
+            body = f.read_bytes()
+            if rel == "index.html":
+                body = body.replace(b"{{SITE}}", b"Corium").replace(b"{{STATS_APPEARANCE}}", b"{}")
+            self.send(200, body, ctype)
 
         def do_POST(self):
             self.send(405, b"method not allowed", "text/plain; charset=utf-8")

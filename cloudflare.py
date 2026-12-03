@@ -52,9 +52,10 @@ EDGE_OS = {"Windows": ["windows"], "Android": ["android"], "iOS": ["iphone", "ip
 
 
 class CFError(Exception):
-    def __init__(self, status, msg):
+    def __init__(self, status, msg, codes=()):
         super().__init__(msg)
         self.status = status
+        self.codes = codes
 
 
 def call(method, path, body=None, timeout=30):
@@ -68,12 +69,14 @@ def call(method, path, body=None, timeout=30):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read() or b"{}")
     except urllib.error.HTTPError as e:
+        codes = ()
         try:
-            j = json.loads(e.read())
-            msg = "; ".join("%s (code %s)" % (x.get("message"), x.get("code")) for x in j.get("errors", [])) or str(e)
+            errors = json.loads(e.read()).get("errors", [])
+            msg = "; ".join("%s (code %s)" % (x.get("message"), x.get("code")) for x in errors) or str(e)
+            codes = tuple(x.get("code") for x in errors)
         except Exception:
             msg = str(e)
-        raise CFError(e.code, msg)
+        raise CFError(e.code, msg, codes)
     except urllib.error.URLError as e:
         raise CFError(0, "network: %s" % e.reason)
 
@@ -144,7 +147,7 @@ def expression(entries, list_ref=None):
     if list_ref:
         parts.append("(ip.src in $%s)" % list_ref)
     else:
-        ips = [e["value"] for e in entries if e["kind"] in ("ip", "cidr")]
+        ips = dict.fromkeys(e["value"] for e in entries if e["kind"] in ("ip", "cidr"))
         if ips:
             parts.append("(ip.src in {%s})" % " ".join(ips))
     ccs = [e["value"] for e in entries if e["kind"] == "country"]
@@ -190,6 +193,7 @@ def wait_op(acct, op):
                 raise CFError(0, "list update failed: %s" % r.get("error"))
             return
         time.sleep(0.75)
+    raise CFError(408, "Cloudflare has not confirmed the list update")
 
 
 def sync():
@@ -197,24 +201,35 @@ def sync():
     try:
         if not (get_meta(db, "cf_edge_enabled", True)):
             return {"skipped": "edge sync disabled"}
+        # Read the revision before the entries so it can only acknowledge committed unblocks.
+        revision = get_meta(db, "cf_unblock_revision", 0)
         entries = [b for b in rules.load(db)["blacklist"] if rules.active(b) and b["scope"] in ("edge", "both")]
     finally:
         db.close()
     block = [e for e in entries if e["action"] == "block"]
     chal = [e for e in entries if e["action"] == "challenge"]
     zone, acct = zone_id(), account_id()
-    ips = [e["value"] for e in block if e["kind"] in ("ip", "cidr")]
+    ips = list(dict.fromkeys(e["value"] for e in block if e["kind"] in ("ip", "cidr")))
     lst = next((l for l in call("GET", "/accounts/%s/rules/lists" % acct)["result"] if l["name"] == LIST_NAME), None)
     if ips and not lst:
-        lst = call("POST", "/accounts/%s/rules/lists" % acct,
-                   {"name": LIST_NAME, "kind": "ip", "description": "Managed by Corium - edits are overwritten"})["result"]
-    if lst:
+        try:
+            lst = call("POST", "/accounts/%s/rules/lists" % acct,
+                       {"name": LIST_NAME, "kind": "ip", "description": "Managed by Corium - edits are overwritten"})["result"]
+        except CFError as e:
+            if e.status != 400 or 10019 not in e.codes:
+                raise
+            # The account's custom lists are in use. Keep this instance's IPs in its own WAF rule.
+    if lst and (ips or lst.get("num_items") != 0):
         op = call("PUT", "/accounts/%s/rules/lists/%s/items" % (acct, lst["id"]),
                   [{"ip": ip, "comment": "strata"} for ip in ips[:10000]])
-        if op.get("result", {}).get("operation_id"):
-            wait_op(acct, op["result"]["operation_id"])
+        op_id = (op.get("result") or {}).get("operation_id")
+        if not op_id:
+            raise CFError(502, "Cloudflare did not return a list update operation ID")
+        wait_op(acct, op_id)
     want, skipped = [], []
     ex, sk = expression(block, LIST_NAME if (lst and ips) else None)
+    if ips and not lst and not ex:
+        raise CFError(400, "Cloudflare's list quota is full and the blocked IPs exceed the inline WAF rule limit")
     skipped += sk
     if ex:
         want.append({"ref": REF_BLOCK, "description": "Corium blacklist - block (managed by Corium)", "expression": ex,
@@ -245,7 +260,7 @@ def sync():
         for ref in (REF_BLOCK, REF_CHALLENGE):
             if ref in have and ref not in {w["ref"] for w in want}:
                 call("DELETE", "/zones/%s/rulesets/%s/rules/%s" % (zone, rs["id"], have[ref]["id"]))
-    return {"ips": len(ips), "rules": len(want), "skipped": [s for s in skipped if s != "overflow"],
+    return {"ips": len(ips), "rules": len(want), "unblock_revision": revision, "skipped": [s for s in skipped if s != "overflow"],
             "overflow": "overflow" in skipped}
 
 
@@ -356,16 +371,21 @@ class EdgeSync(threading.Thread):
     def run(self):
         time.sleep(10)
         rules.EDGE_SYNC.set()  # one sync after start-up
+        retry = None
         while True:
-            rules.EDGE_SYNC.wait()
-            time.sleep(3)  # coalesce bursts of changes
+            if rules.EDGE_SYNC.wait(timeout=retry):
+                time.sleep(3)  # coalesce bursts of changes
             rules.EDGE_SYNC.clear()
             status = {"ts": time.time()}
             try:
                 if not CFG["cloudflare"].get("api_token"):
                     status.update(ok=False, error="no API token")
                 else:
-                    status.update(sync(), ok=True, error="")
+                    result = sync()
+                    if "unblock_revision" in result:
+                        status.update(result, ok=True, error="")
+                    else:
+                        status.update(ok=False, disabled=True, error=result["skipped"])
                     try:
                         status.update(sync_previews(), previews_error="")
                     except CFError as e:  # a token without Cache Rules: previews still work, just not past the edge cache
@@ -381,10 +401,17 @@ class EdgeSync(threading.Thread):
             except Exception as e:
                 status.update(ok=False, error=str(e))
                 log("edge sync error:\n" + traceback.format_exc())
+            code = status.get("status", 0)
+            transient = not status["ok"] and CFG["cloudflare"].get("api_token") and not status.get("disabled") and (
+                code in (0, 408, 409, 429) or code >= 500)
+            retry = min((retry or 5) * 2, 300) if transient else None
+            if retry:
+                status["retry_in"] = retry
             db = connect()
             try:
                 with db:
                     prev = get_meta(db, "cf_sync", {}) or {}
+                    status.setdefault("unblock_revision", prev.get("unblock_revision", 0))
                     set_meta(db, "cf_sync", status)
             finally:
                 db.close()

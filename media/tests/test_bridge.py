@@ -232,7 +232,7 @@ class Advise(unittest.TestCase):
         self.assertNotIn("cpu", self.res(trips_24h=20))
 
     def test_memory_backlog_uplink_disk(self):
-        self.assertEqual(self.res(mem_p95=95)["memory"]["recommendation"], "add 4 GB RAM")
+        self.assertEqual(self.res(mem_p95=95)["memory"]["recommendation"], "RAM exhausted: add 2 or more GB or turn on Smart Tiered Cache.")
         self.assertEqual(self.res(mem_p95=50, mem_bypass_1h=1)["memory"]["level"], "upgrade")
         self.assertNotIn("memory", self.res(mem_p95=90))
         self.assertEqual(self.res(oldest_scan_s=7 * 3600)["backlog"]["recommendation"], "background pipeline behind (scans)")

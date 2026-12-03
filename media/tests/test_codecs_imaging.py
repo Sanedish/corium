@@ -74,7 +74,7 @@ def _ui(w, h, mode="RGB"):
     d = ImageDraw.Draw(im)
     for y in range(0, h, 40):
         d.rectangle([20, y + 5, w - 20, y + 30], fill=((y * 7) % 255, 120, 200))
-        d.text((30, y + 10), "Corium media %d" % y, fill=(0, 0, 0))
+        d.text((30, y + 10), "Strata media %d" % y, fill=(0, 0, 0))
     return im
 
 
@@ -451,6 +451,10 @@ class TestEncodeAuto(Fixtures):
         self.assertAlmostEqual(imaging.mp_limit(CONF, True, mem_avail_mb=3000), (3000 - 768) / 45.0)
         self.assertEqual(imaging.mp_limit(CONF, False, mem_avail_mb=16000), 280)
         self.assertEqual(imaging.mp_limit(CONF, True, mem_avail_mb=500), imaging.MIN_MEM_MP)
+        # WebP needs far less memory per megapixel than AVIF (20 vs 45 MB/MP)
+        self.assertAlmostEqual(imaging.mp_limit(CONF, False, mem_avail_mb=2000, fmt="webp"), (2000 - 768) / 20.0)
+        self.assertAlmostEqual(imaging.mp_need_mb(10, "webp"), 10 * 20.0 + 768)
+        self.assertGreater(imaging.total_ram_mb() or 1, 0)
         # Pillow's global backstop follows the larger configured limit (here the tiny test values) ...
         self.assertEqual(Image.MAX_IMAGE_PIXELS, int(0.5e6))
         imaging.probe(self.f["png"], CONF)                   # ... and the real config restores it

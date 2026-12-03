@@ -41,7 +41,7 @@ import core
 from core import CFG
 
 # the release Corium is tested with (tests/anubis_test.py); a newer one is a one-line change here
-TESTED = "1.28.1"
+TESTED = "1.28.2"
 RELEASE_API = "https://api.github.com/repos/TecharoHQ/anubis/releases/tags/v" + TESTED
 DOWNLOAD_HOSTS = ("github.com", "api.github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com")
 MAX_DOWNLOAD = 100 << 20
@@ -536,7 +536,7 @@ def restart(user=""):
         raise BotError("No start-up task for this instance yet. Register it first.")
     if setup.WIN:
         subprocess.run(["schtasks", "/End", "/TN", name], capture_output=True, creationflags=NOWIN, timeout=30)
-        p = subprocess.run(["schtasks", "/Run", "/TN", name], capture_output=True, text=True, creationflags=NOWIN, timeout=30)
+        p = subprocess.run(["schtasks", "/Run", "/TN", name], capture_output=True, text=True, errors="replace", creationflags=NOWIN, timeout=30)
     else:
         p = subprocess.run(["systemctl", "restart", name], capture_output=True, text=True, timeout=60)
     if p.returncode != 0:
@@ -557,7 +557,7 @@ def stop(user=""):
     if CFG["instance"].get("dry_run") or not task_installed():
         raise BotError("No start-up task for this instance, so there is nothing for Corium to stop.")
     if setup.WIN:
-        p = subprocess.run(["schtasks", "/End", "/TN", name], capture_output=True, text=True, creationflags=NOWIN, timeout=30)
+        p = subprocess.run(["schtasks", "/End", "/TN", name], capture_output=True, text=True, errors="replace", creationflags=NOWIN, timeout=30)
     else:
         p = subprocess.run(["systemctl", "stop", name], capture_output=True, text=True, timeout=60)
     if p.returncode != 0:

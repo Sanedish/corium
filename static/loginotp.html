@@ -1,20 +1,32 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{{BRAND}} · E-mail verification</title><link rel="icon" href="/favicon.ico"><link rel="stylesheet" href="/styles.css">
-<meta name="strata-accent" content="{{ACCENT}}"><script src="/boot.js"></script><script src="/login.js"></script>
-<style>
-html,body{margin:0;min-height:100%;background:var(--color-bg);color:var(--color-text);font-family:var(--font-body)}
-.wrap{min-height:100vh;display:grid;place-items:center;padding:24px;box-sizing:border-box;background-image:linear-gradient(var(--color-divider) 2px,transparent 2px);background-size:100% 66px}
-.lock{width:min(400px,100%);background:var(--color-bg);border:2px solid var(--color-text);box-shadow:var(--shadow-lg)}
-.head{padding:18px 20px;border-bottom:2px solid var(--color-divider)}.head span{font-size:10px;letter-spacing:.14em;text-transform:uppercase;opacity:.6}.head b{display:block;font:800 26px var(--font-heading)}
-form{padding:20px;display:grid;gap:14px}p{font-size:13px;line-height:1.5;margin:0;opacity:.75}label{display:grid;gap:6px;font-size:11px;letter-spacing:.08em;text-transform:uppercase}
-input{font:700 28px var(--font-heading);letter-spacing:.25em;padding:8px 0;border:0;border-bottom:2px solid var(--color-divider);background:transparent;color:inherit;outline:none;width:100%;box-sizing:border-box}
-input:focus{border-color:var(--color-accent)}button{justify-content:space-between;font-size:14px}.err{background:var(--color-accent);color:var(--color-bg);padding:10px 20px;font-size:13px}.foot{padding:12px 20px;border-top:2px solid var(--color-divider);font-size:12px;opacity:.7}.foot a{color:inherit}
-</style><link rel="stylesheet" href="/custom.css"></head>
-<body><div class="wrap"><div class="lock"><div class="head"><span>{{BRAND}} · step 2 of 2</span><b>Check your inbox</b></div><!--ERROR-->
-<form method="post" action="/login/otp"><p>Enter the six-digit code we e-mailed you. It works once, for 10 minutes.</p>
-<label>Verification code<input name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus></label>
-<button class="btn btn-primary btn-block" type="submit"><span>Verify</span><span>→</span></button></form>
-<div class="foot"><a href="/privacy">Privacy note</a> · <a href="/login">Start over</a></div></div></div></body></html>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="description" content="Enter the one-time e-mail verification code for {{BRAND}}.">
+<title>{{BRAND}} · E-mail verification</title>
+<!--FAVICON-->
+<link rel="stylesheet" href="/styles.css?v={{V_STYLES_CSS}}">
+<link rel="stylesheet" href="/themes.css?v={{V_THEMES_CSS}}">
+<link rel="stylesheet" href="/auth.css?v={{V_AUTH_CSS}}">
+<meta name="strata-accent" content="{{ACCENT}}">
+<script src="/boot.js?v={{V_BOOT_JS}}"></script>
+<script src="/login.js?v={{V_LOGIN_JS}}" defer></script>
+<!--LOGIN_APPEARANCE-->
+<!--CUSTOM_CSS-->
+</head>
+<body>
+<main class="wrap">
+  <div class="lock">
+    <div class="head"><div><span>{{BRAND}} · step 2 of 2</span><h1>Check your inbox</h1></div><!--BRAND_LOGO_AUTH--></div>
+    <div class="auth-alert" role="alert" aria-live="polite"><!--ERROR--></div>
+    <form method="post" action="/login/otp">
+      <p>Enter the six-digit code we e-mailed you. It works once, for 10 minutes.</p>
+      <label>Verification code<input class="otp" name="code" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required autofocus></label>
+      <button class="btn btn-primary btn-block" type="submit"><span>Verify</span><span>→</span></button>
+    </form>
+    <div class="foot"><a href="/privacy">Privacy note</a> · <a href="/login">Start over</a></div>
+  </div>
+</main>
+</body>
+</html>

@@ -134,7 +134,7 @@ def build_stats(rng, snap):
             e = core.ext_of(p)
             cat = core.category(p) if e else "pages"
             cats[cat][0] += c; cats[cat][1] += bb or 0
-            ek = e if EXT_RE.match(e or "") else ("—" if not e else "other")
+            ek = e if EXT_RE.match(e or "") else ("–" if not e else "other")
             exts[ek][0] += c; exts[ek][1] += bb or 0
             segs = [s for s in p.split("/") if s]
             name = segs[0] if len(segs) >= 2 else "(root)"
@@ -267,7 +267,7 @@ def build_stats_rollup(rng, snap, span, b):
         exts = collections.defaultdict(lambda: [0, 0])
         for r in dim("ext", "sum(ok) c, sum(okb) b", " AND ok > 0"):
             e = r["k"] if r["k"] not in ("(folder)", "(none)") else ""
-            ek = e if EXT_RE.match(e or "") else ("—" if not e else "other")
+            ek = e if EXT_RE.match(e or "") else ("–" if not e else "other")
             exts[ek][0] += r["c"]; exts[ek][1] += r["b"]
         coll = collections.defaultdict(lambda: [0, 0])
         for r in dim("path", "sum(ok) c, sum(okb) b", " AND ok > 0 AND k != '(other)'"):
@@ -463,6 +463,8 @@ class FeedHandler(BaseHTTPRequestHandler):
                 body = self.cache.get("stats:" + rng, 15, lambda: build_stats(rng, self.snap))
             elif u.path == "/feed/live":
                 body = self.cache.get("live", 2, lambda: build_live(self.snap))
+            elif u.path == "/feed/appearance":
+                body = core.stats_page_appearance()
             else:
                 return self.deny(404)
         except Exception:

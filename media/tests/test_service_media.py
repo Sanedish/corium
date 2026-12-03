@@ -427,7 +427,7 @@ class MediaServiceTest(unittest.TestCase):
         st, _, body = g("/f/x.png")
         self.assertEqual((st, body), (403, b"A signed link is required."))
         tf = os.path.join(STRATA, "transform", "transform.py")
-        if os.path.isfile(tf):   # byte-identical MAC to Corium Transform
+        if os.path.isfile(tf):   # byte-identical MAC to Strata Transform
             spec = importlib.util.spec_from_file_location("strata_transform_under_test", tf)
             mod = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(mod)
@@ -503,9 +503,10 @@ class MediaServiceTest(unittest.TestCase):
         self.addCleanup(self.restore_conf)
         st, h, _ = self.req("/clip4.mp4?_v=mp4")
         self.assertEqual((st, h["location"]), (302, "/clip4.mp4?_v=orig"))
-        self.assertEqual([(j["priority"], j["params"]) for j in self.job("video", "/clip4.mp4")], [(40, '{"want":"mp4"}')])
-        s = os.stat(os.path.join(self.mnt, "clip4.mp4"))
         spec = video.spec("mp4", self.svc.conf())
+        self.assertEqual([(j["priority"], json.loads(j["params"])) for j in self.job("video", "/clip4.mp4")],
+                         [(40, {"spec": spec, "want": "mp4"})])
+        s = os.stat(os.path.join(self.mnt, "clip4.mp4"))
         key = self.svc.cache.key(1, "/clip4.mp4", s.st_size, s.st_mtime, spec)
         f = self.svc.cache.write_bytes(key, "mp4", "vid", b"fake mp4 bytes")
         self.svc.store.put_variant(key, mount=1, path="/clip4.mp4", src_size=s.st_size, src_mtime=s.st_mtime, kind="vid",
@@ -520,13 +521,13 @@ class MediaServiceTest(unittest.TestCase):
         self.assertEqual((st, h["location"], h["cache-control"], body),
                          (302, "/clip.mp4?_v=orig", "private, no-store", b""))
         self.assert_no_cdn(h)
-        self.assertEqual([(j["priority"], j["params"]) for j in self.job("video", "/clip.mp4")],
-                         [(40, '{"want":"webm"}')])
+        spec = video.spec("webm", self.svc.conf())
+        self.assertEqual([(j["priority"], json.loads(j["params"])) for j in self.job("video", "/clip.mp4")],
+                         [(40, {"spec": spec, "want": "webm"})])
         self.assertEqual(self.req("/clip.mp4?fm=webm")[0], 302)
         # a ready variant, stored under the very spec the worker uses -> accel from the vid cache
         for name, ok in (("/clip2.mp4", 1), ("/clip3.mp4", 0)):
             s = os.stat(os.path.join(self.mnt, name.lstrip("/")))
-            spec = worker.AUTO_SPEC % "webm"
             key = self.svc.cache.key(1, name, s.st_size, s.st_mtime, spec)
             f = self.svc.cache.write_bytes(key, "webm", "vid", b"fake webm bytes") if ok else ""
             self.svc.store.put_variant(key, mount=1, path=name, src_size=s.st_size, src_mtime=s.st_mtime, kind="vid",
@@ -600,9 +601,9 @@ class HelperTest(unittest.TestCase):
         p = {"w": 100, "h": None, "fit": "inside", "q": 82, "fm": "auto"}
         self.assertEqual(media.spec_tf(p), "tf:w=100,h=,fit=inside,fm=auto,q=82:v1")
         self.assertEqual(media.spec_tf(p, 3), "tf:w=100,h=,fit=inside,fm=auto,q=82,ver=3:v1")
-        self.assertEqual((media.spec_auto("avif"), media.spec_video("webm")), ("auto:avif:v1", "auto:webm:v1"))
+        self.assertEqual((media.spec_auto("avif"), media.spec_video("webm")), ("auto:avif:v1", "auto:webm:v2"))
         for fmt in ("webm", "mp4"):   # media.py looks a video variant up under the key the worker writes it to
-            self.assertEqual(media.spec_video(fmt), worker.AUTO_SPEC % fmt)
+            self.assertEqual(media.spec_video(fmt), video.spec(fmt, None))
 
     def test_bucket_rate(self):
         b = media.Bucket(8, 0)                 # 1 MB/s, no burst

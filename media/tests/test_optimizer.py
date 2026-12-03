@@ -101,7 +101,7 @@ def screenshot(size):
     d = ImageDraw.Draw(im)
     for y in range(40, size[1] - 40, 28):
         d.rectangle([60, y, size[0] - 60, y + 14], fill=(30 + y % 90, 60, 120))
-        d.text((70, y), "Corium optimizer fixture line %d" % y, fill=(255, 255, 255))
+        d.text((70, y), "Strata optimizer fixture line %d" % y, fill=(255, 255, 255))
     return im
 
 
@@ -424,6 +424,18 @@ http://localhost:%d {
         loc2, st, h, body = self.follow("/head.png", AVIF_ACCEPT)
         self.assertEqual((st, h["content-type"]), (200, "image/avif"))
         self.assertEqual(self.get(loc, {"If-None-Match": h["etag"]})[0], 304)
+
+    def test_client_format_permission_resize_and_rate_limit(self):
+        self.assertEqual(self.get("/tiny.png?f=webp")[0], 403)
+        self.write_conf(transcoding={"client_formats": ["webp"], "per_minute": 1})
+        try:
+            st, h, data = self.get("/tiny.png?w=4&h=4&f=webp&q=medium")
+            self.assertEqual((st, h["content-type"], Image.open(io.BytesIO(data)).size), (200, "image/webp", (4, 4)))
+            self.assertEqual(h["cloudflare-cdn-cache-control"], "no-store")
+            self.assertEqual(self.get("/tiny.png?w=3&h=3&f=webp")[0], 429)
+            self.assertEqual(self.get("/tiny.png?w=4&h=4&f=webp&q=medium")[0], 200)
+        finally:
+            self.write_conf()
 
     def test_non_images_untouched(self):
         st, h, body = self.get("/notes.txt", {"Range": "bytes=0-9"})

@@ -50,26 +50,26 @@ PERMISSIONS = [
     ("code.read", "Read source code", "insight", "Browse Corium's source in the web IDE (read only)"),
     ("media.read", "View media pipeline", "insight", "Media processing status, holds and jobs"),
     ("alerts.ack", "Acknowledge alerts", "operate", "Mark alerts as handled"),
-    ("alerts.config", "Alert rules", "operate", "Alert thresholds, digest and test messages (not the mail sender)"),
+    ("alerts.config", "Alert rules", "operate", "Alert thresholds, digest and test messages (except mail sender)"),
     ("security.autoban", "Auto-ban settings", "operate", "Automatic banning of probing clients"),
     ("serving.blacklist", "Blacklist", "operate", "Block and unblock IPs, ranges, countries and agents"),
     ("serving.rules", "Serving rules", "operate", "Create, change and order access / cache / redirect rules"),
-    ("serving.links", "All share links", "operate", "Manage every share link, including links to external URLs"),
+    ("serving.links", "All share links", "operate", "Manage ALL share links, including links to external URLs"),
     ("serving.drives", "Drives", "operate", "Add, change and remove served drives"),
     ("serving.site", "Site settings", "operate", "Site-wide serving options and error pages"),
-    ("serving.apply", "Apply and roll back", "operate", "Push serving changes live and roll back to earlier versions"),
-    ("cdn.manage", "CDN cache", "operate", "Purge the Cloudflare cache and change edge cache settings"),
+    ("serving.apply", "Apply and roll back", "operate", "Push and roll back serving changes"),
+    ("cdn.manage", "CDN cache", "operate", "Purge Cloudflare cache and change edge cache settings"),
     ("network.dns", "DNS records", "operate", "Create, change and delete DNS records"),
     ("network.ingress", "Tunnel routes", "operate", "Change cloudflared ingress rules"),
     ("network.zone", "Zone settings", "operate", "Change Cloudflare zone settings"),
     ("network.tunnel", "Restart tunnel", "operate", "Restart cloudflared"),
-    ("network.expose", "Expose services", "operate", "Publish a local service under the domain (DNS + route + drive)"),
-    ("system.retention", "Retention", "operate", "Change how long statistics are kept"),
-    ("system.optimize", "Database maintenance", "operate", "Optimize and checkpoint the database"),
+    ("network.expose", "Expose services", "operate", "Publish local services under Corium's primary domain (DNS + route + drive)"),
+    ("system.retention", "Retention", "operate", "Change statistic retention"),
+    ("system.optimize", "Database maintenance", "operate", "Optimize and checkpoint Corium's database"),
     ("system.settings", "Dashboard settings", "operate", "Upload, link-abuse and smart-sort defaults"),
     ("system.compression", "Compression runs", "operate", "Start precompression scans"),
     ("media.manage", "Manage media pipeline", "operate", "Change media processing and resolve holds"),
-    ("office.view", "View the team", "office", "People, who’s online, the noticeboard and team notes"),
+    ("office.view", "View Team", "office", "Members, online-status, noticeboard & (team-)notes"),
     ("office.post", "Post on the noticeboard", "office", "Write noticeboard posts the whole team reads"),
     ("office.notes", "Leave notes", "office", "Leave public or private notes on people’s profiles"),
     ("office.contact", "See contact details", "office", "E-mail addresses and last sign-in times"),
@@ -569,6 +569,16 @@ def send_code(user, email, sender, ip="", purpose="login", base=None):
     sender.send_to([email], m["subject"], m["text"], m["html"], kind="code")
     core.audit_event(ip, user, "email-otp.send", purpose)
     return expiry
+
+
+def drop_codes(user):
+    """Void every e-mailed code `user` has outstanding (a revocation or a new password ends a sign-in in progress)."""
+    db = core.connect()
+    try:
+        with db:
+            db.execute("DELETE FROM account_code WHERE user=? COLLATE NOCASE", [user])
+    finally:
+        db.close()
 
 
 def verify_code(user, code, purpose):

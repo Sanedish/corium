@@ -51,7 +51,15 @@ JOB_STATES = ("queued", "running", "done", "failed", "cancelled")
 NEG_MODES = ("auto", "edge", "redirect", "off")
 SEVERITIES = ("low", "medium", "high")
 PRIO = {"upload": 20, "new": 60, "prewarm_upload": 70, "legacy": 80, "popular": 85}
-PREWARM_PARAMS = {"want": "avif"}          # image job params (worker.py reads "want")
+PREWARM_PARAMS = {"want": "avif"}          # image job params (worker.py reads "want"); see prewarm_params()
+
+
+def prewarm_params():
+    """Image job params for prewarmed variants. The metadata stamp ("Served by {host}", the file's URL) is part
+    of a variant's cache key (the :m= token), so a variant encoded without a host never matches a real request:
+    encode for the host the files are served on (public_base_url)."""
+    host = urllib.parse.urlsplit(str(core.CFG.get("public_base_url") or "")).hostname or ""
+    return dict(PREWARM_PARAMS, host=host) if host else dict(PREWARM_PARAMS)
 EVERY = {"supervise": 10, "verdicts": 5, "discovery": 120, "events": 60, "capacity": 300,
          "negotiation": 6 * 3600, "prune": 86400}
 NEG_RETRY_S = 600                          # transient Cloudflare trouble: try again in 10 min, not 6 h
@@ -198,7 +206,7 @@ def advise(inputs, cap=None, ncpu=None):
     if (mem is not None and mem > c["mem_p95"]) or mb > 0:
         ev = (["host_mem p95 %.0f %% (1 h)" % mem] if mem is not None else []) + (
             ["%d memory bypasses (1 h)" % mb] if mb else [])
-        row("memory", "upgrade", ev, "add 4 GB RAM")
+        row("memory", "upgrade", ev, "RAM exhausted: add 2 or more GB or turn on Smart Tiered Cache.")
     scan_age, queued = i.get("oldest_scan_s"), i.get("queued_scans") or 0
     if (scan_age is not None and scan_age > c["backlog_hours"] * 3600) or queued > 500:
         ev = (["oldest queued scan %s" % _fmt_age(scan_age)] if scan_age is not None else []) + (
@@ -840,7 +848,7 @@ class Bridge(threading.Thread):
         if key in self._prewarmed:
             return 0
         self._prewarmed.add(key)
-        return 1 if self.st().enqueue("image", mid, path, size=size, mtime=mtime, params=PREWARM_PARAMS,
+        return 1 if self.st().enqueue("image", mid, path, size=size, mtime=mtime, params=prewarm_params(),
                                       priority=prio) is not None else 0
 
     @staticmethod
@@ -947,7 +955,7 @@ class Bridge(threading.Thread):
     # ------------------------------------------------------------ negotiation (start, 6 h, settings change)
     def _video_exts(self):
         c = self.conf
-        if not (c.get("video") or {}).get("enabled", True):
+        if _mod("video_stream").options(c)["strategy"] not in ("complete", "background"):
             return ()
         try:  # without ffmpeg `_v=webm` would only ever answer 302 ?_v=orig - not worth a rewrite
             if not _mod("sandbox").which("ffmpeg", c):
@@ -1020,7 +1028,10 @@ class Bridge(threading.Thread):
         if (img.get("prewarm_uploads", True) and m and m.get("transforms") and mcfg.ext_of(rel) in mcfg.NEGOTIABLE
                 and s.st_size >= int(img.get("min_bytes") or 0)):
             out["prewarm"] = st.enqueue("image", mount, rel, size=s.st_size, mtime=s.st_mtime,
-                                        params=PREWARM_PARAMS, priority=PRIO["prewarm_upload"])
+                                        params=prewarm_params(), priority=PRIO["prewarm_upload"])
+        if (m and m.get("transforms") and mcfg.ext_of(rel) in mcfg.VIDEO_EXT
+                and _mod("video_stream").options(c)["strategy"] == "background"):
+            out["video"] = st.enqueue("video", mount, rel, size=s.st_size, mtime=s.st_mtime, priority=85)
         return out
 
     # ------------------------------------------------------------ admin API helpers
@@ -1042,6 +1053,7 @@ class Bridge(threading.Thread):
         v = c.get("video") or {}
         img = c.get("image") or {}
         return {"negotiation": c.get("negotiation") or "auto",
+                "cache_max_gb": c.get("cache_max_gb"),
                 "gate_legacy": bool((c.get("gate") or {}).get("legacy_while_pending", True)),
                 "hold_threshold": (c.get("scan") or {}).get("hold_threshold") or "medium",
                 "video_format": "mp4" if v.get("format") == "mp4" else "webm",
@@ -1052,7 +1064,8 @@ class Bridge(threading.Thread):
                 "video": {k: v.get(k) for k in ("enabled", "codec", "encoder", "gpu", "gpu_jobs", "gpu_decode",
                                                 "crf_av1", "preset_av1", "crf_vp9", "crf_h264", "preset_h264",
                                                 "nvenc_cq", "nvenc_preset", "audio_kbps", "threads", "cpu_pct",
-                                                "max_seconds", "max_bytes", "min_saving", "timeout_factor")}}
+                                                "max_seconds", "max_bytes", "min_saving", "timeout_factor", "strategy",
+                                                *_mod("video_stream").SETTINGS)}}
 
     def config_summary(self):
         """What the UI may show - never the admin token or anything secret."""
@@ -1069,7 +1082,8 @@ class Bridge(threading.Thread):
                 "video": {k: v.get(k) for k in ("enabled", "codec", "format", "encoder", "gpu", "gpu_jobs",
                                                  "gpu_decode", "crf_av1", "preset_av1", "crf_vp9", "crf_h264",
                                                  "preset_h264", "nvenc_cq", "nvenc_preset", "audio_kbps", "threads",
-                                                 "cpu_pct", "max_seconds", "max_bytes", "min_saving")},
+                                                 "cpu_pct", "max_seconds", "max_bytes", "min_saving", "strategy",
+                                                 *_mod("video_stream").SETTINGS)},
                 "file_policy": {"enabled": bool((c.get("file_policy") or {}).get("enabled"))}}
 
     def tools(self):
@@ -1124,6 +1138,11 @@ class Bridge(threading.Thread):
                 br = None
         out["breaker"] = br if isinstance(br, dict) else None
         out["optimizer"] = stats.get("optimizer") if isinstance(stats.get("optimizer"), dict) else None
+        if _mod("video_stream").options(c)["strategy"] in ("segmented", "auto"):
+            out["video_stream"] = {
+                "requests_since_restart": {k[6:]: v for k, v in (stats.get("counters") or {}).items() if k.startswith("video.")},
+                "work_24h": st.video_segment_work(now - 86400),
+            }
         mon = stats.get("monitor")
         out["monitor"] = mon if isinstance(mon, dict) else (br or {}).get("monitor") if isinstance(br, dict) else None
         out["tools"] = self.tools()
@@ -1271,10 +1290,31 @@ def api_get(user, path, q):
             return b.status()
         if path == "/api/media/policy":
             return b.policy()
-        if path not in ("/api/media/holds", "/api/media/events", "/api/media/jobs"):
+        if path not in ("/api/media/holds", "/api/media/events", "/api/media/jobs", "/api/media/video-coverage"):
             return None
         b.need_enabled()
         st = b.st()
+        if path == "/api/media/video-coverage":
+            out = []
+            for item in st.video_timelines(15):
+                tl = item.get("result") or {}
+                if not tl.get("parts"):
+                    continue
+                rend = _mod("video_stream").rendition_id(json.loads(item["params"])["rendition"], tl)
+                prefix = "stream:" + rend + ":"
+                cached = [(int(r["spec"][len(prefix):]), r["bytes"]) for r in st.variants_for(item["mount"], item["path"])
+                          if r.get("file") and (r.get("spec") or "").startswith(prefix)]
+                ranges, total = [], 0
+                for idx, size in sorted(cached):
+                    start, end = idx * tl["part_seconds"], min((idx + 1) * tl["part_seconds"], tl["duration"])
+                    if ranges and ranges[-1][1] == start:
+                        ranges[-1][1] = end
+                    else:
+                        ranges.append([start, end])
+                    total += size or 0
+                out.append({"mount": item["mount"], "path": item["path"], "rendition": rend, "codec": tl["codec"],
+                            "duration": tl["duration"], "ranges": ranges, "bytes": total})
+            return {"rows": out}
         if path == "/api/media/holds":
             states = _csv(q.get("state") or "flagged,held,error", VERDICT_STATES, "state")
             limit, offset = _int(q.get("limit"), "limit", 1, 1000, 200), _int(q.get("offset"), "offset", 0, 10 ** 9, 0)
@@ -1378,6 +1418,11 @@ def api_post(user, ip, path, body):
 
 def _post_settings(b, user, body, A):
     upd, media = {}, {}
+    if "cache_max_gb" in body:
+        n = body["cache_max_gb"]
+        if type(n) is not int or not 1 <= n <= 4096:
+            raise ValueError("cache_max_gb must be an integer from 1 to 4096")
+        media["cache_max_gb"] = upd["cache_max_gb"] = n
     if "negotiation" in body:
         if body["negotiation"] not in NEG_MODES:
             raise ValueError("negotiation must be one of %s" % ", ".join(NEG_MODES))
@@ -1430,6 +1475,7 @@ def _post_settings(b, user, body, A):
         if not isinstance(raw, dict) or not raw:
             raise ValueError("video must be a non-empty object")
         enums = {"codec": ("av1", "vp9"), "encoder": VIDEO_ENCODERS,
+                 "strategy": _mod("video_stream").STRATEGIES,
                  "preset_h264": ("ultrafast", "superfast", "veryfast", "faster", "fast", "medium",
                                  "slow", "slower", "veryslow"),
                  "nvenc_preset": tuple("p%d" % n for n in range(1, 8))}
@@ -1437,6 +1483,7 @@ def _post_settings(b, user, body, A):
                 "crf_h264": (0, 51), "nvenc_cq": (0, 51), "audio_kbps": (32, 320),
                 "threads": (1, 32), "cpu_pct": (10, 100), "max_seconds": (60, 86400),
                 "max_bytes": (1 << 20, 64 << 30), "timeout_factor": (1, 60)}
+        ints.update({k: (lo, hi) for k, (lo, hi, _default) in _mod("video_stream").SETTINGS.items()})
         checked = {}
         for k, val in raw.items():
             if k in ("enabled", "gpu_decode"):
@@ -1467,7 +1514,8 @@ def _post_settings(b, user, body, A):
         media.setdefault("video", {}).update(checked)
         upd["video"] = checked
     effective_video = dict((b.conf.get("video") or {}), **media.get("video", {}))
-    if effective_video.get("format") != "mp4" and effective_video.get("encoder") in GPU_BACKENDS:
+    if (effective_video.get("format") != "mp4" and effective_video.get("encoder") in GPU_BACKENDS
+            and effective_video.get("strategy", "complete") in ("complete", "background")):
         raise ValueError("GPU encoders (NVENC, Quick Sync, AMF, VAAPI) make MP4; choose CPU or Auto for WebM")
     if not media:
         raise ValueError("nothing to change")

@@ -1,8 +1,14 @@
-/* Modernist — design-system tokens and component classes, shared by the dashboard and the login pages.
+/* Modernist – design-system tokens and component classes, shared by the dashboard and the login pages.
    Customisable from Settings › Appearance (boot.js applies the choice before the first paint):
      <html data-theme="light|dark">  data-density="compact|normal|comfy"  data-radius="0|1|2"  data-font="archivo|system|mono"
      --color-accent  any colour; every accent shade below is derived from it (color-mix), so one value re-themes all. */
-@import url('https://fonts.googleapis.com/css2?family=Archivo:wght@400;600;800&display=swap');
+@font-face {
+  font-family: "Archivo";
+  font-style: normal;
+  font-weight: 400 800;
+  font-display: swap;
+  src: url('/fonts/archivo-latin.woff2') format('woff2');
+}
 
 :root {
   --color-accent: #ec3013;
@@ -11,19 +17,19 @@
   --color-raised: #f8f7f7;
   --color-text: #201e1d;
   --color-divider: color-mix(in srgb, var(--color-text) 40%, transparent);
-  --color-ok: #1f8a4c;
-  --color-warn: #c47f00;
+  --color-ok: #157a42;
+  --color-warn: #8f5400;
 
   /* neutral ramp (light theme) */
   --color-neutral-100: #f8f4f4;
   --color-neutral-200: #eae7e7;
   --color-neutral-300: #d7d3d3;
   --color-neutral-400: #bab6b6;
-  --color-neutral-500: #9b9797;
-  --color-neutral-600: #7d7979;
-  --color-neutral-700: #605d5d;
-  --color-neutral-800: #444141;
-  --color-neutral-900: #2d2b2b;
+  --color-neutral-500: #767272;
+  --color-neutral-600: #605d5d;
+  --color-neutral-700: #4d4a4a;
+  --color-neutral-800: #383535;
+  --color-neutral-900: #201e1d;
 
   /* accent ramp: derived from --color-accent */
   --color-accent-100: color-mix(in oklab, var(--color-accent) 8%, white);
@@ -31,12 +37,14 @@
   --color-accent-300: color-mix(in oklab, var(--color-accent) 32%, white);
   --color-accent-400: color-mix(in oklab, var(--color-accent) 58%, white);
   --color-accent-500: color-mix(in oklab, var(--color-accent) 85%, white);
-  --color-accent-600: color-mix(in oklab, var(--color-accent) 88%, black);
-  --color-accent-700: color-mix(in oklab, var(--color-accent) 72%, black);
+  --color-accent-600: color-mix(in oklab, var(--color-accent) 84%, black);
+  --color-accent-700: color-mix(in oklab, var(--color-accent) 70%, black);
   --color-accent-800: color-mix(in oklab, var(--color-accent) 55%, black);
   --color-accent-900: color-mix(in oklab, var(--color-accent) 35%, black);
   --color-accent-2: color-mix(in oklab, var(--color-accent) 75%, white);
   --color-on-accent: #fff;
+  /* alerts, errors and "DOWN": always red, whatever accent the user picked */
+  --color-danger: #c5261c;
 
   --font-heading: "Archivo", system-ui, sans-serif;
   --font-heading-weight: 800;
@@ -73,15 +81,16 @@
   --color-neutral-200: #262424;
   --color-neutral-300: #343131;
   --color-neutral-400: #4a4646;
-  --color-neutral-500: #6a6565;
-  --color-neutral-600: #8c8787;
-  --color-neutral-700: #b0abab;
+  --color-neutral-500: #878282;
+  --color-neutral-600: #a5a0a0;
+  --color-neutral-700: #bfbaba;
   --color-neutral-800: #d0cccc;
   --color-neutral-900: #e8e5e5;
   --color-accent-100: color-mix(in oklab, var(--color-accent) 14%, #141313);
   --color-accent-200: color-mix(in oklab, var(--color-accent) 24%, #141313);
   --color-accent-300: color-mix(in oklab, var(--color-accent) 38%, #141313);
   --color-accent-700: color-mix(in oklab, var(--color-accent) 70%, white);
+  --color-danger: #ff6459;
   --color-accent-800: color-mix(in oklab, var(--color-accent) 55%, white);
   --color-accent-900: color-mix(in oklab, var(--color-accent) 40%, white);
   --shadow-sm: 0 1px 2px rgb(0 0 0 / .5);
@@ -119,16 +128,23 @@ p { margin: 0 0 var(--space-3); }
 a { color: var(--color-accent-700); text-underline-offset: 3px; }
 img { display: block; max-width: 100%; }
 figure { margin: 0; }
-.text-muted { color: color-mix(in srgb, var(--color-text) 55%, transparent); }
+.text-muted { color: color-mix(in srgb, var(--color-text) 68%, transparent); }
 :focus { outline: none; }
 :focus-visible { outline: 2px solid var(--color-accent); outline-offset: 2px; }
+.sw:has(input:focus-visible) b { outline: 2px solid var(--color-accent); outline-offset: 2px; }
 ::selection { background: color-mix(in srgb, var(--color-accent) 30%, transparent); }
 
 /* icons (Lucide sprite: static/icons.svg) */
 .ic { width: 1.15em; height: 1.15em; flex: none; display: inline-block; vertical-align: -0.2em; stroke-width: 2; }
-.ic.sm { width: 0.95em; height: 0.95em; }
+.ic.sm { width: 14px; height: 14px; }
 .ic.lg { width: 1.5em; height: 1.5em; }
 .ic.xl { width: 2.4em; height: 2.4em; stroke-width: 1.6; }
+.ic-inline { display: inline-flex; align-items: center; gap: 6px; }
+:is(.btn, .pill, .tbtn, .icbtn, .nav-item, .hubtabs button, .seg-row button, .ph h5, .vital .cap, .ms, .row, .tag, .ic-inline, .acct-sec-head h5, .admin-callout.inline, .crumbs button, .tbar, .ld-title, .ld-detail) > svg.ic {
+  display: block;
+  vertical-align: 0;
+  flex: none;
+}
 .spin { animation: spin 1s linear infinite; }
 @keyframes spin { to { transform: rotate(360deg); } }
 
@@ -146,16 +162,18 @@ figure { margin: 0; }
 }
 .btn svg { display: block; }
 .btn:disabled { opacity: 0.45; cursor: not-allowed; }
-.btn-primary { background: var(--color-accent); color: var(--color-on-accent); }
-.btn-primary:hover { background: var(--color-accent-600); }
-.btn-primary:active { background: var(--color-accent-700); }
+.btn-primary { background: var(--color-accent-600); color: var(--color-on-accent); }
+.btn-primary:hover { background: var(--color-accent-700); }
+.btn-primary:active { background: var(--color-accent-800); }
 .btn-secondary { border-color: var(--color-divider); }
 .btn-secondary:hover { background: color-mix(in srgb, var(--color-text) 7%, transparent); }
 .btn-secondary:active { background: color-mix(in srgb, var(--color-text) 14%, transparent); }
 .btn-ghost { color: var(--color-accent-700); padding-inline: var(--space-1); }
 .btn-ghost:hover { background: color-mix(in srgb, var(--color-accent) 10%, transparent); }
-.btn-danger { background: transparent; color: var(--color-accent-700); border-color: color-mix(in srgb, var(--color-accent) 60%, transparent); }
-.btn-danger:hover { background: var(--color-accent); color: var(--color-on-accent); }
+.btn-danger { background: transparent; color: var(--color-danger); border-color: color-mix(in srgb, var(--color-danger) 60%, transparent); }
+.btn-danger:hover { background: var(--color-danger); color: #fff; border-color: var(--color-danger); }
+.btn-danger-solid { background: var(--color-danger); color: #fff; border-color: var(--color-danger); }
+.btn-danger-solid:hover { filter: brightness(0.92); }
 .btn-icon { width: 36px; height: 36px; padding: 0; }
 .btn-block { width: 100%; margin-top: var(--space-2); justify-content: flex-start; text-align: left; }
 

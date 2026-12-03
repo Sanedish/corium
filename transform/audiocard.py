@@ -909,7 +909,15 @@ def footer(d, left, right, ink, soft):
 
 def finish(img):
     from PIL import Image
-    out = img.resize((W, H), Image.LANCZOS)
+    out = None
+    try:
+        import gpu_compute
+        if gpu_compute.available():
+            out = gpu_compute.gpu_resize_image(img, W, H)
+    except Exception:
+        out = None
+    if out is None:
+        out = img.resize((W, H), Image.LANCZOS)
     buf = io.BytesIO()
     out.save(buf, "JPEG", quality=90, optimize=True, progressive=True)
     return buf.getvalue()
@@ -929,7 +937,7 @@ def render(info, art, wave):
     _, side, _, _, _ = geometry()
     tile = ImageOps.fit(art, (side, side)) if art is not None else dotted_tile(info.get("ext") or "AUDIO")
     place_tile(img, d, tile, ring)
-    heading(d, "LISTEN TO", info["title"], info["artist"] or "Unknown artist", ink, soft)
+    heading(d, "LISTEN TO:", info["title"], info["artist"] or "Unknown artist", ink, soft)
 
     # waveform: the track's loudness as a dot matrix, mirrored around its middle row; first column red
     x0, x1 = column()
@@ -1061,9 +1069,63 @@ def sidecar(path):
     return None
 
 
+def cover(path, st, cache_dir, size=1200):
+    """(webp bytes or None, key): the cover the audio player shows - the embedded front cover (else the first
+    embedded picture), else cover.jpg / folder.jpg ... beside the file - at most `size` px, made once per file
+    version. One request instead of the player reading the tags through several byte ranges."""
+    from PIL import Image, ImageOps
+    k = _key(path, st)
+    cdir = os.path.join(cache_dir, "covers", k[:2])
+    cp = os.path.join(cdir, "%s-%d.webp" % (k, size))
+    none = os.path.join(cdir, k + ".none")
+    if os.path.isfile(cp):
+        try:
+            with open(cp, "rb") as f:
+                data = f.read()
+            touch(cp)
+            return data, k
+        except OSError:
+            pass
+    if os.path.isfile(none):
+        return None, k
+    pics = read_tags(path).get("pics") or []
+    pic = next((p for t, p in pics if t == 3), None) or (pics[0][1] if pics else None)
+    im = None
+    if pic is not None:
+        try:
+            Image.MAX_IMAGE_PIXELS = 60_000_000
+            im = Image.open(io.BytesIO(pic))
+            im.load()
+        except Exception:
+            im = None
+    if im is None:
+        im = sidecar(path)
+    os.makedirs(cdir, exist_ok=True)
+    if im is None:
+        open(none, "wb").close()
+        return None, k
+    im = ImageOps.exif_transpose(im)
+    im = im.convert("RGBA" if im.mode in ("RGBA", "LA", "P") else "RGB")
+    im.thumbnail((size, size), Image.LANCZOS)
+    buf = io.BytesIO()
+    im.save(buf, "WEBP", quality=88, method=4)
+    data = buf.getvalue()
+    tmp = cp + ".%d.tmp" % os.getpid()
+    with open(tmp, "wb") as f:
+        f.write(data)
+    os.replace(tmp, cp)
+    return data, k
+
+
 def info_for(path, st, cache_dir):
     """Metadata for the link preview; draws the card first if needed (it also fixes the embed colour)."""
     return card(path, st, cache_dir)[1]
+
+
+def card_type(card_url):
+    """og:image:type for a card URL: ?card=1 is a JPEG unless the URL asks for WebP / AVIF (&fm=, auto-compression)."""
+    fm = re.search(r"[?&]fm=([a-z]+)", card_url or "")
+    return {"webp": "image/webp", "avif": "image/avif"}.get(fm.group(1) if fm else "", "image/jpeg")
 
 
 def embed_html(info, page_url, card_url, host, custom_image=False):
@@ -1072,13 +1134,13 @@ def embed_html(info, page_url, card_url, host, custom_image=False):
     artist = info.get("artist") or ""
     bits = [b for b in (artist, clock(info["duration"]) if info.get("duration") else "", info.get("ext") or "") if b]
     desc = info.get("description") or " · ".join(bits)
-    full = "%s — %s" % (title, artist) if artist else title
+    full = "%s – %s" % (title, artist) if artist else title
     tags = [
         ("property", "og:type", "music.song"), ("property", "og:site_name", host),
         ("property", "og:title", title), ("property", "og:description", desc),
         ("property", "og:url", page_url), ("property", "og:image", card_url),
         ("property", "og:image:secure_url", card_url),
-    ] + ([] if custom_image else [("property", "og:image:type", "image/jpeg"),
+    ] + ([] if custom_image else [("property", "og:image:type", card_type(card_url)),
                                    ("property", "og:image:width", W), ("property", "og:image:height", H)]) + [
         ("property", "og:image:alt", full),
         ("name", "twitter:card", "summary_large_image"), ("name", "twitter:title", title),

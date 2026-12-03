@@ -15,6 +15,7 @@ generated config, reads the listing JSON in the gallery page, and opens every en
 still answer 404 / 403 (so the regexes and Caddy's own matchers agree); with the real Transform behind it, a crawler
 on the folder gets the card. Without a Caddy (STRATA_CADDY, or caddy on the PATH) the requests are skipped.
 """
+import html
 import http.client
 import http.server
 import json
@@ -248,8 +249,14 @@ def part2(root):
         check(st == 200 and 'property="og:image"' in text and 'id="listing"' not in text,
               "a crawler on a gallery folder gets the Open Graph page, not the listing", (st, ctype, text[:300]))
         st, ctype, img = get(ports["cdn"], "/gal/?card=1", ua=CRAWLER)
-        check(st == 200 and ctype.startswith("image/jpeg") and len(img) > 1000, "?card=1 on the folder is the card image",
-              (st, ctype, len(img)))
+        # JPEG, or WebP / AVIF while Transform's image auto-compression is on (the default)
+        check(st == 200 and ctype.split(";")[0] in ("image/jpeg", "image/webp", "image/avif") and len(img) > 1000,
+              "?card=1 on the folder is the card image", (st, ctype, len(img)))
+        og = re.search(r'og:image:type" content="([^"]+)"', text)
+        ourl = re.search(r'og:image" content="([^"]+)"', text)
+        check(og and ourl and og.group(1) == {"webp": "image/webp", "avif": "image/avif"}.get(
+                  (re.search(r"[?&]fm=([a-z]+)", html.unescape(ourl.group(1))) or [None, "jpeg"])[1], "image/jpeg"),
+              "og:image:type names the format the og:image URL serves", (og and og.group(1), ourl and ourl.group(1)))
         st, _, _ = get(ports["cdn"], "/gal/secret/", ua=CRAWLER)
         check(st == 404, "a hidden folder gets no card", st)
         st, _, page = get(ports["cdn"], "/gal/")
