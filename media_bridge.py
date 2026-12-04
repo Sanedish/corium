@@ -1,4 +1,4 @@
-"""Corium Media bridge - the part of the media pipeline that runs inside strata.py (media/DESIGN.md 2, 9, 13).
+"""Theriac Media bridge - the part of the media pipeline that runs inside strata.py (media/DESIGN.md 2, 9, 13).
 
 media.py and worker.py hold neither strata.db nor the Cloudflare token (least privilege), so everything that needs
 one of them lives here, in one daemon thread with independent timers:
@@ -94,7 +94,7 @@ def log(msg, key=None, every=600):
 
 def _mod(name):
     """Lazily imported module (strata's rules / cloudflare / files / media_rules / media_edge, or a media/ module):
-    a broken pipeline module can never keep Corium from starting."""
+    a broken pipeline module can never keep Theriac from starting."""
     return importlib.import_module(name)
 
 
@@ -263,9 +263,9 @@ class Child:
 
 
 class Supervisor:
-    """Starts media.py / worker.py with Corium's own interpreter (pythonw under the scheduled task), keeps them
+    """Starts media.py / worker.py with Theriac's own interpreter (pythonw under the scheduled task), keeps them
     healthy, restarts with backoff 10 s, 30 s, 60 s ... 5 min and records supervisor.* events. A healthy instance it
-    did not start (e.g. left running across a Corium restart) is adopted as "external" and never touched: only
+    did not start (e.g. left running across a Theriac restart) is adopted as "external" and never touched: only
     processes this object spawned are ever killed."""
 
     def __init__(self, children, emit=None, backoff=BACKOFF, clock=time.time, max_fails=3,
@@ -352,7 +352,7 @@ class Supervisor:
             out.flush()
             c.proc = subprocess.Popen(c.argv, stdin=subprocess.DEVNULL, stdout=out, stderr=err, cwd=c.cwd, env=env,
                                       creationflags=flags, close_fds=True)
-        core.tie_to_me(c.proc)  # ends with Corium (a task stop no longer orphans media.py / worker.py)
+        core.tie_to_me(c.proc)  # ends with Theriac (a task stop no longer orphans media.py / worker.py)
         c.pid, c.started, c.fails, c.state, c.healthy_since = c.proc.pid, now, 0, "starting", None
         if c.pending_reason is not None:
             c.restarts += 1
@@ -397,7 +397,7 @@ class Supervisor:
 
 
 def default_children(c, store, python=None, media_dir=MEDIA_DIR, data_dir=None):
-    """media.py (hot path) and worker.py (BELOW_NORMAL). The interpreter is Corium's own: pythonw under the
+    """media.py (hot path) and worker.py (BELOW_NORMAL). The interpreter is Theriac's own: pythonw under the
     scheduled task, python in a console. Output is appended to data/media.out|err and data/worker.out|err."""
     py = python or sys.executable or "python"
     data_dir = data_dir or os.path.join(core.HOME, "data")

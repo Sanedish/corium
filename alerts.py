@@ -1,7 +1,7 @@
 """Alerts: security + health events, stored in SQLite, shown in the UI, e-mailed once a mail provider is configured.
 
 Configure in strata.json (or Security › Alerts › Delivery):
-    "alerts": {"from": "Corium <alerts@yourdomain>", "to": ["you@..."],
+    "alerts": {"from": "Theriac <alerts@yourdomain>", "to": ["you@..."],
                "smtp": {"host": "smtp.example.com", "port": 587, "security": "starttls", "user": "...", "password": "..."},
                "min_severity": "warning", "max_per_hour": 12, "digest": "daily", "digest_hour": 8}
 Mail goes out over SMTP when smtp.host is set (any provider or a self-hosted server), otherwise through the Resend API

@@ -1,4 +1,4 @@
-"""Corium Media - Caddy rendering for the CDN site (media/DESIGN.md sections 4-6, 11-13).
+"""Theriac Media - Caddy rendering for the CDN site (media/DESIGN.md sections 4-6, 11-13).
 
 All media-specific Caddyfile rendering lives here; rules.py only has tiny guarded hooks that go through
 rules.media() -> hook() below. Everything is a no-op unless CFG["media"]["enabled"] is on, so with media off
@@ -341,7 +341,7 @@ def render_media_routes(o, m, up, db=None, negotiation=None):
                  media answers ?_v=orig until the variant exists.
       `@mv<id>`  media extension AND (`_v` in avif|webp|webm|mp4 OR any of w/h/fm/q/fit): the variant itself.
     In edge mode the canonical original additionally gets `Vary: Accept` (Cloudflare rewrote it by Accept).
-    Returns True so render() skips the old @tf block (explicit ?w= now goes to media); ?ver= stays on Corium
+    Returns True so render() skips the old @tf block (explicit ?w= now goes to media); ?ver= stays on Theriac
     Transform. `?_v=orig` alone is deliberately not matched: gate + drive serve the untouched original."""
     import rules
     if not m.get("transforms"):

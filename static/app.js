@@ -1,5 +1,5 @@
 'use strict';
-/* Corium - CDN monitor front end. Renders strata.py's /api/* into the Corium System Monitor layout.
+/* Theriac - CDN monitor front end. Renders strata.py's /api/* into the Theriac System Monitor layout.
    Everything that comes from the access log is attacker-controlled (paths, user agents, referrers):
    it only ever reaches the DOM through esc(). Icons: Lucide (ISC), static/icons.svg, inlined into the page by the server. */
 
@@ -113,7 +113,7 @@ const VIEWS = {
   accounts: ['Accounts', 'Users, permissions and storage access', 'key-round'],
   // ponytail: Team (office.js) is hidden for now; to bring it back restore this line and 'office' in NAV_GROUPS
   // office: ['Team', 'People, noticeboard and notes', 'users'],
-  ide: ['Code', 'Edit Corium’s source', 'code'],
+  ide: ['Code', 'Edit Theriac’s source', 'code'],
   settings: ['Settings', 'Your preferences', 'settings'],
   webhooks: ['Webhooks', 'Alerts, status updates and boards for Discord, Slack and more', 'send'],
   // hubs: one sidebar entry, a tab row for their views. S.view is always a view, never a hub.
@@ -1264,7 +1264,7 @@ function renderHeader() {
   pbtn.hidden = STATIC_VIEWS.has(S.view);
   patch(pbtn, icon(S.paused ? 'play' : 'pause'));
   pbtn.classList.toggle('on', S.paused);
-  document.title = title + ' · Corium · ' + pvx('host', INST.name || location.host);
+  document.title = title + ' · Theriac · ' + pvx('host', INST.name || location.host);
 }
 function vital(label, unit, val, bar, sub, menu, ic, tip) {
   return `<div class="vital" data-menu="vital" data-arg="${esc(menu || '')}">
@@ -1904,7 +1904,7 @@ function reqFilterBar() {
 }
 // A request's query string. r.qs is what the log kept (core.stored_query: as sent, credentials such as the sig of a
 // signed link replaced by ***). Rows from before that, or with "log_queries": false, only have the r.query flag plus
-// the link modifiers and the tracking tag Corium itself reads: those show "?…".
+// the link modifiers and the tracking tag Theriac itself reads: those show "?…".
 const reqQuery = (r) => (r.qs ? '?' + r.qs : r.query ? '?…' : '');
 function queryParams(qs) {
   const dec = (s) => { try { return decodeURIComponent(s.replace(/\+/g, ' ')); } catch { return s; } };
@@ -2122,7 +2122,7 @@ function vTunnel() {
       error: D.liveError, retryAct: 'retryView', retryArg: 'live',
     },
   });
-  if (!t.up) return `<div class="setup"><h5 class="hot">cloudflared metrics unreachable</h5><p>${esc(t.error)}</p><p>Corium reads <code>${esc(INST.cloudflared_metrics === 'auto' ? 'http://127.0.0.1:20241-20250/metrics (auto)' : INST.cloudflared_metrics)}</code>. If cloudflared restarted on another port, set <code>cloudflared_metrics</code> in <code>${esc(INST.config)}</code>, or pin it with a fixed <code>metrics:</code> address in cloudflared’s config.yml. The Network view can restart the tunnel.</p></div>`;
+  if (!t.up) return `<div class="setup"><h5 class="hot">cloudflared metrics unreachable</h5><p>${esc(t.error)}</p><p>Theriac reads <code>${esc(INST.cloudflared_metrics === 'auto' ? 'http://127.0.0.1:20241-20250/metrics (auto)' : INST.cloudflared_metrics)}</code>. If cloudflared restarted on another port, set <code>cloudflared_metrics</code> in <code>${esc(INST.config)}</code>, or pin it with a fixed <code>metrics:</code> address in cloudflared’s config.yml. The Network view can restart the tunnel.</p></div>`;
   const codes = Object.entries(t.codes || {}).sort((a, b) => b[1] - a[1]);
   const tot = codes.reduce((a, [, v]) => a + v, 0);
   const rows = (t.conns || []).map((c) => ({
@@ -2358,12 +2358,12 @@ function vEdge() {
     <ol>
       <li>Open <b>dash.cloudflare.com → My Profile → API Tokens → Create Token → Custom token</b>.</li>
       <li>Permissions: <code>Zone · Analytics · Read</code> and <code>Zone · Zone · Read</code>. Zone resources: <code>${esc(INST.zone)}</code> only.</li>
-      <li>Put the token in <code>${esc(INST.config)}</code> (or the <code>${esc(INST.token_env)}</code> environment variable) and restart Corium:</li>
+      <li>Put the token in <code>${esc(INST.config)}</code> (or the <code>${esc(INST.token_env)}</code> environment variable) and restart Theriac:</li>
     </ol>
     <pre><code>{
   "cloudflare": { "api_token": "paste-token-here", "zone_name": "${esc(INST.zone)}" }
 }</code></pre>
-    <p class="dim">The Network view lists the other permissions Corium can use.</p>
+    <p class="dim">The Network view lists the other permissions Theriac can use.</p>
     ${e.configured ? `<p class="hot"><b>Last attempt failed:</b> ${esc(e.error)}</p><button class="btn btn-secondary" data-act="edgeRetry">${icon('refresh-cw', 'sm')}Retry now</button>` : ''}
   </div>`;
   if (!e.configured || !e.ok) return setup;
@@ -2611,7 +2611,7 @@ function vSettings() {
     <section class="panel span2">
       <div class="ph"><h5>${icon('palette')}Appearance</h5><span class="small dim">${S.syncPrefs ? '(synced to account)' : 'saved in this browser'}</span></div>
       ${row('Theme', 'Choose between Dark, Light, or Automatic.', seg([['auto', icon('monitor', 'sm') + 'System'], ['light', icon('sun', 'sm') + 'Light'], ['dark', icon('moon', 'sm') + 'Dark']], S.theme, 'setTheme'))}
-      ${row('Accent/Highlight', 'Customize how Corium highlights charts and similar interactions. You can configure this per-instance.',
+      ${row('Accent/Highlight', 'Customize how Theriac highlights charts and similar interactions. You can configure this per-instance.',
         `<span class="row" style="gap:6px">${ACCENTS.map(([c, n]) => `<button class="swatch ${acc.toLowerCase() === c ? 'on' : ''}" style="background:${c}" data-act="setAccent" data-arg="${c}" title="${esc(n)}"></button>`).join('')}
          <input type="color" class="input" data-change="accentPick" value="${esc(acc)}" title="Any colour" aria-label="Accent colour" aria-haspopup="dialog"><button class="pill" data-act="setAccent" data-arg="" title="Back to this site's colour">${icon('rotate-ccw', 'sm')}Site default</button></span>`)}
       ${row('Density', 'Row height in tables and panels.', seg([['compact', 'Compact'], ['normal', 'Normal'], ['comfy', 'Comfortable']], S.density, 'setDensity'))}
@@ -2630,7 +2630,7 @@ function vSettings() {
       <div class="ph"><h5>${icon('maximize-2')}Interface scale</h5><span class="small dim">default ${Math.round(SCALE_DEFAULT * 100)} %</span></div>
       <div class="scale-hero">
         <div><div class="big-num" id="scale-val">${pct} %</div><div class="small dim">${esc(effNote)}</div></div>
-        <div class="scale-demo">Aa<span>Corium body text at the current size</span></div>
+        <div class="scale-demo">Aa<span>Theriac body text at the current size</span></div>
       </div>
       <div class="scale-ctl">
         <button class="pill" data-act="scaleStep" data-arg="-5" title="Smaller">−</button>
@@ -2706,7 +2706,7 @@ function aboutPanel(row) {
       <div class="about-banner"><div class="about-photo"></div>
         <img class="av lg about-av" src="/media/fallback.jpg" alt="" width="88" height="88" style="object-position:50% 20%">
         <div class="about-body">
-        <div class="cap">Corium is made by:</div><b>Sanedish</b>
+        <div class="cap">Theriac is made by:</div><b>Sanedish</b>
         <p>This interface is a solo passion project, and if you enjoy it, I would love for you to star it on GitHub! It would mean the world to me to get this project out to more people! &lt;3</p>
         <div class="acct-actions"><a class="btn btn-secondary" href="https://github.com/Sanedish/corium" target="_blank" rel="noopener noreferrer">${icon('star', 'sm')}<span>Star on GitHub</span></a></div></div></div>
     </section>
@@ -3448,12 +3448,12 @@ const ACT = {
   prefsImport() {
     const inp = document.createElement('input'); inp.type = 'file'; inp.accept = '.json,application/json';
     inp.onchange = async () => {
-      try { const o = JSON.parse(await inp.files[0].text()); Object.entries(o).forEach(([k, v]) => { if (Object.hasOwn(PREFS, k)) S[k] = v; }); cleanWidths(); persist(); applyScale(); applyAppearance(); render(true); note('Preferences imported'); } catch (e) { note('Not a Corium preferences file', { err: true }); }
+      try { const o = JSON.parse(await inp.files[0].text()); Object.entries(o).forEach(([k, v]) => { if (Object.hasOwn(PREFS, k)) S[k] = v; }); cleanWidths(); persist(); applyScale(); applyAppearance(); render(true); note('Preferences imported'); } catch (e) { note('Not a Theriac preferences file', { err: true }); }
     };
     inp.click();
   },
   async resetPrefs() {
-    const ok = await ask({ kicker: 'Reset preferences', title: 'Reset every Corium preference in this browser?', ok: 'Reset', text: 'Everything on the Settings page goes back to its default. Only this browser changes.' });
+    const ok = await ask({ kicker: 'Reset preferences', title: 'Reset every Theriac preference in this browser?', ok: 'Reset', text: 'Everything on the Settings page goes back to its default. Only this browser changes.' });
     if (!ok) return;
     try { Object.keys(localStorage).filter((k) => k.startsWith('strata:')).forEach((k) => localStorage.removeItem(k)); } catch { /* ignore */ }
     if (S.syncPrefs) { try { await post('/api/prefs', { prefs: {}, ts: Date.now() / 1000 }); } catch { /* ignore */ } }
@@ -3598,7 +3598,7 @@ const MENUS = {
     ] };
   },
   site() {
-    return { kicker: 'Corium · ' + (INST.id || 'instance'), title: INST.name || location.host, items: [
+    return { kicker: 'Theriac · ' + (INST.id || 'instance'), title: INST.name || location.host, items: [
       ...(INST.siblings || []).map((s) => item('Open ' + s.name, '↗', () => ACT.openSibling(s.url), { icon: 'external-link' })),
       item('Instance & system', '', () => go('system'), { sep: !!(INST.siblings || []).length, icon: 'cpu' }),
       item('Network & tunnel', '', () => go('network'), { icon: 'globe' }),
@@ -3623,7 +3623,7 @@ const MENUS = {
     return { kicker: 'Refresh rate', title: 'Currently ' + S.rate + ' ms', items: RATES.map((r, i) => item(r + ' ms' + (r === S.rate ? '  ·  current' : ''), i === 0 ? 'fastest' : i === RATES.length - 1 ? 'calmest' : '', () => { S.rate = r; persist(); render(); })) };
   },
 };
-function appMenu(kicker = 'Corium', title = INST.name || 'CDN Monitor') {
+function appMenu(kicker = 'Theriac', title = INST.name || 'CDN Monitor') {
   return { kicker, title, items: [
     item('Summary', 'g s', () => go('summary'), { icon: 'layout-dashboard' }), item('Requests', 'g r', () => go('requests'), { icon: 'activity' }), item('Files', 'g f', () => go('files'), { icon: 'folder-open' }),
     item(S.nobots ? 'Include bots in stats' : 'Exclude bots from stats', 'B', () => ACT.bots(), { sep: true, icon: 'bot' }),

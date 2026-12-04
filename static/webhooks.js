@@ -438,7 +438,7 @@ function whMd(s) {
 }
 
 function whDiscord(b) {
-  const name = b.username || 'Corium', now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  const name = b.username || 'Theriac', now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const embeds = (b.embeds || []).map((e) => {
     const col = e.color != null ? '#' + Number(e.color).toString(16).padStart(6, '0') : 'var(--wh-line)';
     const fields = (e.fields || []).map((f) => `<div class="wh-f ${f.inline ? 'in' : ''}"><div class="wh-fn">${whMd(f.name)}</div><div class="wh-fv">${whMd(f.value)}</div></div>`).join('');

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Corium Telemetry - the public statistics page (stats.<zone>) of one Corium instance.
+"""Theriac Telemetry - the public statistics page (stats.<zone>) of one Theriac instance.
 
     pythonw telemetry.py --home <instance home>     (config: <home>/telemetry/telemetry.json, see instance.py)
 
@@ -30,7 +30,7 @@ import instance  # noqa: E402  (the instance home: --home / STRATA_HOME)
 import watermark  # noqa: E402
 with open(instance.home("telemetry", "telemetry.json"), encoding="utf-8-sig") as _f:
     CONF = json.load(_f)
-SITE_NAME = re.sub(r"[^A-Za-z0-9.\- ]", "", str(CONF.get("site_name") or "Corium"))[:60]
+SITE_NAME = re.sub(r"[^A-Za-z0-9.\- ]", "", str(CONF.get("site_name") or "Theriac"))[:60]
 
 FEED = urllib.parse.urlsplit(CONF.get("feed_url", "http://127.0.0.1:8081"))
 if FEED.scheme != "http" or FEED.hostname not in ("127.0.0.1", "::1", "localhost"):

@@ -1,6 +1,6 @@
-"""Corium Pulse: opt-in usage statistics, aggregate numbers about how Corium is used.
+"""Theriac Pulse: opt-in usage statistics, aggregate numbers about how Theriac is used.
 
-Off unless the owner says yes (setup.py asks, Health › System › Corium Pulse can change it at any time). docs/USAGE-STATISTICS.md
+Off unless the owner says yes (setup.py asks, Health › System › Theriac Pulse can change it at any time). docs/USAGE-STATISTICS.md
 lists every field, why it is collected and what happens to it. In short:
 
   * once a day, one HTTPS POST of the JSON built by `build()` to `usage.endpoint`. Nothing else, nothing in between.
@@ -213,7 +213,7 @@ def _count(db, sql, args=()):
 
 
 def _storage(db):
-    """Files Corium serves: how many, how big, which kinds (fixed category words only, never a name)."""
+    """Files Theriac serves: how many, how big, which kinds (fixed category words only, never a name)."""
     cats = {c: {"files": 0, "bytes": 0} for c in list(core.CATEGORIES) + ["other"]}
     sizes = {label: 0 for _, label in SIZE_EDGES}
     files = total = 0
@@ -243,7 +243,7 @@ def _storage(db):
 
 
 def _traffic(db, since):
-    """Requests Corium saw in the last 24 hours, from the hourly rollups: totals, file categories, status classes."""
+    """Requests Theriac saw in the last 24 hours, from the hourly rollups: totals, file categories, status classes."""
     import rollup
     out = {"requests": None, "bytes": None, "visitors": None}
     try:
@@ -278,7 +278,7 @@ def _traffic(db, since):
 
 
 def _features(db):
-    """Which parts of Corium are switched on: yes/no and counts, never their settings."""
+    """Which parts of Theriac are switched on: yes/no and counts, never their settings."""
     c = CFG
     al = c.get("alerts") or {}
     mounts = {}
@@ -392,13 +392,13 @@ def _send(force):
     finally:
         db.close()
     if not res.get("ok"):
-        log("Corium Pulse: report not delivered (%s)" % res.get("error"))
+        log("Theriac Pulse: report not delivered (%s)" % res.get("error"))
     return res
 
 
 if __name__ == "__main__":
     import argparse
-    ap = argparse.ArgumentParser(description="Corium Pulse, opt-in usage statistics (see docs/USAGE-STATISTICS.md)")
+    ap = argparse.ArgumentParser(description="Theriac Pulse, opt-in usage statistics (see docs/USAGE-STATISTICS.md)")
     ap.add_argument("--home", help="instance home")
     ap.add_argument("--show", action="store_true", help="print the report as it would be sent; send nothing")
     a = ap.parse_args()

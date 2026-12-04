@@ -1,4 +1,4 @@
-"""Corium link-preview cards for everything that isn't audio (audiocard.py draws those, and lends its fonts here).
+"""Theriac link-preview cards for everything that isn't audio (audiocard.py draws those, and lends its fonts here).
 
 Each kind has its own look, so a link says what it is before anyone reads it:
 
@@ -138,7 +138,7 @@ def rule_filter(base, hide, allow):
 
 
 def gate_filter(url, mount, base, ext_rx):
-    """servable(name) for the pictures of the folder at URL path base: a picture whose extension Corium Media's scan
+    """servable(name) for the pictures of the folder at URL path base: a picture whose extension Theriac Media's scan
     gate covers (ext_rx) is drawn only if the gate answers 200 for it - held (403), pending (503), an error or no
     answer all mean no. url: media's /_scan; None when the gate is off."""
     import urllib.error
@@ -417,7 +417,7 @@ def new(bg):
 
 
 def logo(side):
-    """The site's logo as a rounded square: <home>/brand.png (Settings › Appearance › Branding), else Corium's."""
+    """The site's logo as a rounded square: <home>/brand.png (Settings › Appearance › Branding), else Theriac's."""
     from PIL import Image, ImageOps
     import instance
     for p in (instance.home("brand.png"), os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static", "brand-icon.png")):

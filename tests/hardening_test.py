@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -149,6 +150,16 @@ class HardeningUnitTests(unittest.TestCase):
         self.assertTrue(h_ok.csrf_ok())
         self.assertTrue(h_ok.form_origin_ok())
 
+    def test_rebrand_keeps_instance_identity_and_custom_branding(self):
+        inst = self.strata.CFG["instance"]
+        with patch.dict(inst, {"brand": "", "prefix": "hard_strata", "update_repo": "Sanedish/corium"}):
+            self.assertEqual(self.strata.instance_info()["brand"], "Theriac")
+            self.assertEqual(self.core.prefixed("session"), "hard_strata_session")
+            self.assertEqual(inst["update_repo"], "Sanedish/corium")
+            self.assertEqual(os.path.basename(self.core.DB_PATH), "strata.db")
+            inst["brand"] = "Example Content"
+            self.assertEqual(self.strata.instance_info()["brand"], "Example Content")
+
     def test_newer_release_requires_https(self):
         repo = self.strata.CFG["instance"].get("update_repo") or "Sanedish/corium"
         self.strata.CFG["instance"]["update_repo"] = repo
@@ -191,7 +202,7 @@ class HardeningUnitTests(unittest.TestCase):
                     self.assertEqual(info["release_name"], self.core.RELEASE_NAME)
                     self.assertEqual(info["release_theme"], self.core.RELEASE_THEME)
                     badge = self.strata.page_vars()["<!--VERSION-->"]
-                    self.assertIn(f"Corium {self.core.VERSION} · {self.core.RELEASE_NAME}", badge)
+                    self.assertIn(f"Theriac {self.core.VERSION} · {self.core.RELEASE_NAME}", badge)
                     if tag == next_tag:
                         self.assertEqual(info["update"], {"tag": tag, "url": url})
                         self.assertIn(f"{tag} available", badge)

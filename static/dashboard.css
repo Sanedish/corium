@@ -1,4 +1,4 @@
-/* Corium dashboard styles, loaded after styles.css (which the sign-in pages share).
+/* Theriac dashboard styles, loaded after styles.css (which the sign-in pages share).
    1. Layout and components (until this release the <style> block in index.html)
    2. Refinement layer: quieter chrome, clearer surfaces, responsive Network controls
    3. Helpers in place of the one-off style="" attributes the views used to carry */

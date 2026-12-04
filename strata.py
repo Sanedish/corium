@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Corium - CDN analytics, storage manager, serving control and precompression for Caddy + cloudflared.
+"""Theriac - CDN analytics, storage manager, serving control and precompression for Caddy + cloudflared.
 
 One code folder serves several sites; each runs as its own process with its own instance home (instance.py):
 
@@ -8,9 +8,9 @@ One code folder serves several sites; each runs as its own process with its own 
 
 Processes / ports per instance (everything here is loopback or LAN - never published), with the default ports:
     listen            127.0.0.1:8090  admin UI + API (login + optional TOTP)   <- Caddy exposes it to the LAN on :8091
-    feed_listen       127.0.0.1:8081  redacted feed for Corium Telemetry (loopback + bearer token, see feed.py)
-    transform_listen  127.0.0.1:8083  Corium Transform (transform/transform.py): resize / versions / signed links
-    telemetry.json    127.0.0.1:8082  Corium Telemetry (telemetry/telemetry.py): the public stats page
+    feed_listen       127.0.0.1:8081  redacted feed for Theriac Telemetry (loopback + bearer token, see feed.py)
+    transform_listen  127.0.0.1:8083  Theriac Transform (transform/transform.py): resize / versions / signed links
+    telemetry.json    127.0.0.1:8082  Theriac Telemetry (telemetry/telemetry.py): the public stats page
 
 Config: <home>/strata.json (see core.DEFAULTS). First run: `python setup.py`, or open /setup from this machine.
 """
@@ -72,7 +72,7 @@ except ModuleNotFoundError as e:
     local = None
 if local is not None and getattr(local, "__file__", None) is None:
     # a local/ folder without __init__.py imports as an empty namespace package (demo.py --dev leaves local/demo
-    # behind): that is no extension, and treating it as one stops Corium at start-up
+    # behind): that is no extension, and treating it as one stops Theriac at start-up
     local = None
 
 STATIC = os.path.join(core.ROOT, "static")
@@ -346,8 +346,8 @@ def instance_info():
         cdn = rules.preferred_host(rules.cdn_hosts(core.mounts())) if core.mounts() else ""
     except Exception:
         cdn = ""
-    return {"id": inst.get("id") or "", "name": inst.get("name") or CFG["cloudflare"].get("zone_name") or "Corium",
-            "brand": inst.get("brand") or "Corium", "login_text": inst.get("login_text") or "",
+    return {"id": inst.get("id") or "", "name": inst.get("name") or CFG["cloudflare"].get("zone_name") or "Theriac",
+            "brand": inst.get("brand") or "Theriac", "login_text": inst.get("login_text") or "",
             "accent": inst.get("accent") or "", "siblings": inst.get("siblings") or [],
             "zone": CFG["cloudflare"].get("zone_name") or "", "hosts": hosts,
             "cdn_host": cdn or next((h for h in hosts if h.startswith("cdn.")), hosts[0] if hosts else ""),
@@ -390,7 +390,7 @@ def local_assets():
 
 
 def brand_logo(cls, width, size):
-    """The logo beside the name: the site's own (Settings › Branding, <home>/brand.png), else Corium's bar mark
+    """The logo beside the name: the site's own (Settings › Branding, <home>/brand.png), else Theriac's bar mark
     (static/brand.svg) inline, so it takes the text colour and needs no background."""
     if os.path.isfile(core.home_path("brand.png")):
         v = assets.asset_versions(STATIC, core.HOME).get("brand.png", "1")
@@ -401,7 +401,7 @@ def brand_logo(cls, width, size):
 
 
 def favicon_links(vers):
-    """The browser icon: the site's own favicon.ico (Settings › Branding) alone, else Corium's bar mark on a transparent
+    """The browser icon: the site's own favicon.ico (Settings › Branding) alone, else Theriac's bar mark on a transparent
     background - favicon.svg (dark bars on light browser chrome, light ones on dark) with favicon.ico as the fallback."""
     ico = '<link rel="icon" href="/favicon.ico?v=%s" sizes="any">' % vers.get("favicon.ico", "1")
     if os.path.isfile(core.home_path("favicon.ico")):
@@ -430,7 +430,7 @@ def page_vars():
             "<!--LOCAL-->": local_assets(),
             "<!--LOGIN_APPEARANCE-->": login_appearance(),
             "<!--LOGIN_TEXT-->": '<p class="foot">%s</p>' % html.escape(info["login_text"]) if info["login_text"] else "",
-            "<!--VERSION-->": "Corium %s%s" % (version_label, ' · <a href="%s" target="_blank" rel="noopener">%s available</a>' % (
+            "<!--VERSION-->": "Theriac %s%s" % (version_label, ' · <a href="%s" target="_blank" rel="noopener">%s available</a>' % (
                 html.escape(info["update"]["url"]), html.escape(info["update"]["tag"])) if info["update"] else "")}
 
 
@@ -567,7 +567,7 @@ def metadata_settings():
     return {
         "settings": cur,
         "overrides": overrides,
-        "brand": (CFG.get("instance") or {}).get("brand") or "Corium",
+        "brand": (CFG.get("instance") or {}).get("brand") or "Theriac",
         "hosts": list((CFG.get("public") or {}).get("hosts") or []),
         "placeholders": list(file_metadata.PLACEHOLDERS),
         "standard_fields": list(file_metadata.STANDARD_FIELDS),
@@ -864,7 +864,7 @@ def num(b, key, lo, hi, cast=int, default=None):
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "Corium"
+    server_version = "Theriac"
     sys_version = ""
 
     def setup(self):
@@ -1441,7 +1441,7 @@ class Handler(BaseHTTPRequestHandler):
                    "signups_disabled": "Sign-ups are turned off on this site.",
                    "enrolled": "Account set up. Sign in with your new password.",
                    "owner": "Owner created. Sign in to continue.",
-                   "setup_local": "No owner yet. Open /setup in a browser on the machine Corium runs on, "
+                   "setup_local": "No owner yet. Open /setup in a browser on the machine Theriac runs on, "
                                   "or run python setup.py there.",
                    "acct_expired": "Your access has ended. Ask an administrator to extend it.",
                    "acct_network": "This account can't sign in from this network."}.get(q.get("e"))
@@ -1541,7 +1541,7 @@ class Handler(BaseHTTPRequestHandler):
             raise files.FileError(403, "folder traffic needs the 'Traffic statistics' capability")
         if path == "/api/avatar":
             return self.send_avatar(user, q)
-        if path.startswith("/api/media/"):  # Corium Media admin API (media_bridge, DESIGN 13.2)
+        if path.startswith("/api/media/"):  # Theriac Media admin API (media_bridge, DESIGN 13.2)
             r = media_bridge.api_get(user, path, q)
             return self.json(r) if r is not None else self.json({"error": "not found"}, 404)
         if path == "/api/live":
@@ -1767,7 +1767,7 @@ class Handler(BaseHTTPRequestHandler):
                               {"name": "Caddy", "kind": "system-managed", "path": CFG.get("caddy_exe") or "not configured"},
                               {"name": "cloudflared", "kind": "system-managed", "path": CFG.get("cloudflared_exe") or "not configured"},
                               {"name": "Anubis", "kind": "optional; managed separately", "version": anubis.VERSION if hasattr(anubis, "VERSION") else None},
-                              {"name": "CodeMirror", "kind": "bundled with Corium", "version": "5.65.21"},
+                              {"name": "CodeMirror", "kind": "bundled with Theriac", "version": "5.65.21"},
                               {"name": "GrapesJS", "kind": "optional editor; local pinned-file checks" if editor_installed
                                else "optional editor; not installed or failed file verification",
                                "version": design_studio.VERSION if editor_installed else None}]}
@@ -1790,13 +1790,13 @@ class Handler(BaseHTTPRequestHandler):
                 tele = json.load(f)
         except (OSError, ValueError):
             pass
-        procs = [{"name": "Corium admin", "addr": CFG["listen"], "up": True},
+        procs = [{"name": "Theriac admin", "addr": CFG["listen"], "up": True},
                  {"name": "Telemetry feed", "addr": CFG["feed_listen"], "up": up(CFG["feed_listen"])},
                  {"name": "Public stats page", "addr": tele.get("listen", ""), "up": up(tele.get("listen", ""))},
-                 {"name": "Corium Transform", "addr": CFG["transform_listen"], "up": up(CFG["transform_listen"])},
+                 {"name": "Theriac Transform", "addr": CFG["transform_listen"], "up": up(CFG["transform_listen"])},
                  {"name": "Service gate", "addr": CFG["gate_listen"], "up": up(CFG["gate_listen"])}]
         if CFG["media"].get("enabled"):
-            procs.append({"name": "Corium Media", "addr": CFG["media"]["listen"], "up": up(CFG["media"]["listen"])})
+            procs.append({"name": "Theriac Media", "addr": CFG["media"]["listen"], "up": up(CFG["media"]["listen"])})
         db = core.connect()
         try:
             try:
@@ -2034,16 +2034,16 @@ class Handler(BaseHTTPRequestHandler):
         rel = str(rel or "").replace("\\", "/").strip("/")
         parts = rel.split("/") if rel else []
         if not parts or any(p in ("", ".", "..") or p.startswith(".") for p in parts):
-            raise files.FileError(400, "choose a source file inside the Corium code folder")
+            raise files.FileError(400, "choose a source file inside the Theriac code folder")
         if any(p.lower() in IDE_SKIP for p in parts) or os.path.splitext(parts[-1])[1].lower() not in IDE_EXTS:
             raise files.FileError(403, "this file is outside the web IDE scope")
         root = os.path.realpath(core.ROOT)
         full = os.path.realpath(os.path.join(root, *parts))
         try:
             if os.path.commonpath([root, full]) != root:
-                raise files.FileError(403, "path outside the Corium code folder")
+                raise files.FileError(403, "path outside the Theriac code folder")
         except ValueError:
-            raise files.FileError(403, "path outside the Corium code folder")
+            raise files.FileError(403, "path outside the Theriac code folder")
         return full, "/".join(parts)
 
     def ide_tree(self):
@@ -2180,7 +2180,7 @@ class Handler(BaseHTTPRequestHandler):
                 db.close()
             gallery = any(rules.rule_matches(dict(r, patterns=rules.gallery_patterns(r["patterns"])), url_path.rstrip("/"))
                           for r in galleries)
-        if native or (is_dir and not gallery):  # crawlers never get a Corium card here
+        if native or (is_dir and not gallery):  # crawlers never get a Theriac card here
             if q.get("meta"):
                 return self.json({"native": native, "folder_without_gallery": is_dir and not gallery, "url_path": url_path})
             raise files.FileError(404, "no link preview here")
@@ -2430,7 +2430,7 @@ class Handler(BaseHTTPRequestHandler):
             App.compressor.reindex(mid, (p or "/").rsplit("/", 1)[0] or "/")
 
     def post_routes(self, user, ip, path, b):
-        if path.startswith("/api/media/"):  # Corium Media admin API (validates and audits itself)
+        if path.startswith("/api/media/"):  # Theriac Media admin API (validates and audits itself)
             return media_bridge.api_post(user, ip, path, b)
         A = lambda action, target, note="": core.audit(ip, user, action, target, note=note)
         if local and path in local.POST:
@@ -2782,9 +2782,9 @@ class Handler(BaseHTTPRequestHandler):
             if action == "enable":
                 blocked = usage.env_blocked()
                 if blocked:
-                    raise files.FileError(409, "%s is set on this machine, so Corium Pulse stays off" % blocked)
+                    raise files.FileError(409, "%s is set on this machine, so Theriac Pulse stays off" % blocked)
                 if not usage.endpoint():
-                    raise files.FileError(409, "Configure an HTTPS Corium Pulse collector endpoint (usage.endpoint) before opting in")
+                    raise files.FileError(409, "Configure an HTTPS Theriac Pulse collector endpoint (usage.endpoint) before opting in")
                 usage.enable()
                 threading.Thread(target=usage.send, name="usage-report", daemon=True).start()
             elif action in ("disable", "delete"):
@@ -3761,7 +3761,7 @@ class Housekeeping(threading.Thread):
             try:
                 usage.send()
             except Exception as e:
-                log("Corium Pulse report failed: %s" % e)
+                log("Theriac Pulse report failed: %s" % e)
             try:
                 rules.warm_previews()  # link-preview cards of popular files, drawn ahead of time (skipped when busy)
             except Exception:
@@ -3814,7 +3814,7 @@ def main():
     for t in (rollup.Worker(), core.Tailer(App.live), App.metrics, App.probes, core.Pruner(), App.compressor, rules.Scheduler(),
               cloudflare.EdgeSync(), cloudflare.Purger(), App.alerts, Housekeeping()):
         t.start()
-    media_bridge.start()  # Corium Media: supervisor, discovery, purges, alerts; no-op while media.enabled is off
+    media_bridge.start()  # Theriac Media: supervisor, discovery, purges, alerts; no-op while media.enabled is off
     feed.serve(App.live, App.metrics, App.probes)
     hooks.start(App.live, App.metrics, App.probes)  # the Discord live boards (hooks.py)
     with open(rules.CFG["caddyfile"], encoding="utf-8-sig") as f:

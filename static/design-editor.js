@@ -161,7 +161,7 @@
     editor.on('component:selected', selectionChanged); editor.on('component:deselected', selectionChanged); selectionChanged();
     ['position', 'form-custom', 'form-bg', 'form-text', 'form-accent', 'form-border', 'form-radius'].forEach(id => $(id).addEventListener('input', () => { dirty = true; }));
     schedulePreview();
-    request('/api/instance').then(info => { $('canvas-brand').textContent = info.brand || 'CORIUM'; }).catch(() => {});
+    request('/api/instance').then(info => { $('canvas-brand').textContent = info.brand || 'THERIAC'; }).catch(() => {});
     $('setup').hidden = true; $('workspace').hidden = false; $('top-actions').hidden = false; $('license').hidden = false;
     requestAnimationFrame(() => editor.refresh());
     $('publish').hidden = kind !== 'login'; $('reset').hidden = kind !== 'login'; $('position-label').hidden = kind !== 'login';

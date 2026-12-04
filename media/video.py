@@ -1,4 +1,4 @@
-"""Corium Media video - ffprobe / ffmpeg variants: WebM (AV1 via SVT-AV1, VP9 fallback, Opus audio) or, with
+"""Theriac Media video - ffprobe / ffmpeg variants: WebM (AV1 via SVT-AV1, VP9 fallback, Opus audio) or, with
 video.format = "mp4", MP4 (H.264 via libx264 or a GPU - NVENC, Quick Sync, AMF, VAAPI, see gpu.py - AAC audio)
 for broad playback support.
 

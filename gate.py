@@ -1,4 +1,4 @@
-"""Corium gate: the login in front of proxied services (proxy drives with access = "login").
+"""Theriac gate: the login in front of proxied services (proxy drives with access = "login").
 
 rules.render_service() puts this inside the drive's own `handle` block, before its reverse_proxy:
     <prefix>/__strata_gate/*  -> this server (login form, logout)
@@ -147,7 +147,7 @@ button{width:100%%;margin-top:18px;padding:11px;border:0;border-radius:9px;backg
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "Corium"
+    server_version = "Theriac"
     sys_version = ""
     protocol_version = "HTTP/1.1"
     timeout = 20

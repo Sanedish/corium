@@ -1,5 +1,5 @@
 'use strict';
-/* Corium storage: file manager for every drive, chunked + resumable uploader, file analyser. Loaded after app.js.
+/* Theriac storage: file manager for every drive, chunked + resumable uploader, file analyser. Loaded after app.js.
    Everything shown from the server passes through esc(); file names are user data. */
 
 ['files', 'upload', 'analyze'].forEach((v) => STATIC_VIEWS.add(v));
@@ -275,7 +275,7 @@ function cdnNote(c) {
 function purgeWarning(c) {
   if (!c || !c.pending || c.ok !== false) return '';
   return `<div class="tbar"><span class="small hot">⚠ ${fmt.n(c.pending)} Cloudflare purge${c.pending === 1 ? '' : 's'} waiting since ${esc(fmt.dt(c.oldest))}: ${esc(c.error || 'purge failed')}.
-    Until they go through, deleted files can still be served from Cloudflare’s cache. Queued purges are sent automatically once the token works (restart Corium after editing strata.json).</span>
+    Until they go through, deleted files can still be served from Cloudflare’s cache. Queued purges are sent automatically once the token works (restart Theriac after editing strata.json).</span>
     <div class="grow"></div><button class="pill" data-act="cfPurgeRetry">Retry now</button></div>`;
 }
 function trashBody() {
@@ -890,7 +890,7 @@ function fileKeys(e) {
     const pending = {};
     S.clipPastePending = pending;
     setTimeout(() => { if (S.clipPastePending === pending) { S.clipPastePending = null; ACT.fpaste(); } }, 0);
-    return false; // let the paste event give OS files/images priority over Corium's clipboard
+    return false; // let the paste event give OS files/images priority over Theriac's clipboard
   }
   return false;
 }
@@ -956,7 +956,7 @@ function linkPreviewPanel(path, isDir) {
   if (L.loading) return loading('Building link preview card', { source: 'sharing meta & rules', detail: 'Resolving OpenGraph title, description and image overrides' });
   if (L.error) return `<div class="empty hot">${esc(L.error)}</div>`;
   const M = L.meta, dr = L.draft;
-  if (M.native) return '<div class="small dim lp-note">Discord, Slack and the others show pictures, videos and web pages themselves, so Corium adds no card.</div>';
+  if (M.native) return '<div class="small dim lp-note">Discord, Slack and the others show pictures, videos and web pages themselves, so Theriac adds no card.</div>';
   if (M.folder_without_gallery) return '<div class="small dim lp-note">Folders get a link preview only inside a Gallery rule. Everywhere else the folder URL is a 404.</div>';
   const off = dr.off === true || (dr.off == null && M.settings.off === true && !M.rule);
   const title = dr.title || M.title, desc = dr.description || M.description;
@@ -1881,7 +1881,7 @@ function analyzeKpis(A) {
     ${anKpi('Largest file', t ? fmt.bytes(t.largest) : '—', largest?.split('/').pop() || '', { tab: 'largest', title: largest })}
     ${anKpi('Duplicates', dup ? fmt.bytes(dup.wasted) : '—', dup ? fmt.n(dup.groups) + ' groups · ' + fmt.n(dup.files) + ' files' : '', { tab: 'dupes', severity: severity(dup?.wasted), title: dup && `${fmt.n(dup.hashed)} of ${fmt.n(dup.candidates)} candidates hashed` })}
     ${anKpi('Cold at origin', t ? fmt.pct(share(A.cold.b, t.bytes)) : '—', t ? fmt.bytes(A.cold.b) + ' · 90 days' : '', { tab: 'cold' })}
-    ${anKpi('Corium overhead', t ? fmt.bytes(overhead) : '—', t ? fmt.bytes(ov.trash?.bytes || 0) + ' trash' : '', { tab: 'cleanup', severity: severity(overhead) })}
+    ${anKpi('Theriac overhead', t ? fmt.bytes(overhead) : '—', t ? fmt.bytes(ov.trash?.bytes || 0) + ' trash' : '', { tab: 'cleanup', severity: severity(overhead) })}
     ${anKpi('Surpassing Cache Limit', limit ? fmt.n(limit.c) : '—', '> 512 MB · uncached', { quiet: limit?.c === 0, severity: limit?.c > 0 ? 'warning' : '' })}
   </div>`;
 }
@@ -1971,7 +1971,7 @@ function anTabBody() {
     const overhead = A.overhead || {};
     const usage = [['trash', 'Trash'], ['versions', 'File versions'], ...Object.keys(overhead)
       .filter((k) => k !== 'trash' && k !== 'versions').map((k) => [k, k])];
-    return `<section class="panel"><div class="ph"><h5>${icon('hard-drive')}Corium overhead</h5></div>
+    return `<section class="panel"><div class="ph"><h5>${icon('hard-drive')}Theriac overhead</h5></div>
       ${usage.map(([k, label]) => `<div class="logline"><span>${esc(label)} <span class="dim">· ${fmt.n(overhead[k]?.files || 0)} files</span></span><b>${esc(fmt.bytes(overhead[k]?.bytes || 0))}</b></div>`).join('')}
     </section>` + Object.entries(A.cleanup).map(([name, c]) => `<div class="dupe"><div class="ph"><h5>${esc(name)} · ${fmt.n(c.c)}</h5><span class="small dim">${esc(fmt.bytes(c.b))} · ${esc(c.why)}</span>
       ${c.items.length && !c.items[0].dir ? `<button class="pill danger" data-act="anTrashMany" data-arg="${esc(name)}">Move listed to trash</button>` : ''}</div>

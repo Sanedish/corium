@@ -2,7 +2,7 @@
 
 Every client-supplied path goes through resolve(mount, rel). On each drive's root:
     .strata-trash/<batch>/...                 deleted items + manifest (dot-folder: never served)
-    .strata-versions/<h2>/<sha1(rel)>/v<n>    previous versions (served only via ?ver=n by Corium Transform)
+    .strata-versions/<h2>/<sha1(rel)>/v<n>    previous versions (served only via ?ver=n by Theriac Transform)
     <dir>/.strata-up-<id>.part                uploads in flight (chunked, resumable)
     <file>.br                                  Brotli variants written by compress.py (hidden in listings)
 
@@ -85,7 +85,7 @@ def parts_of(rel):
 def resolve(m, rel, allow_internal=False):
     parts = parts_of(rel)
     if parts and parts[0].lower() in (TRASH, VERS) and not allow_internal:
-        raise FileError(403, "that folder is managed by Corium")
+        raise FileError(403, "that folder is managed by Theriac")
     root = root_of(m)
     full = os.path.normpath(os.path.join(root, *parts)) if parts else root
     try:  # ValueError: different drives on Windows
@@ -102,7 +102,7 @@ def resolve(m, rel, allow_internal=False):
         raise FileError(403, "symlink escape detected")
     real_parts = os.path.relpath(real, real_root).split(os.sep)
     if not allow_internal and real_parts[0].lower() in (TRASH, VERS):
-        raise FileError(403, "that folder is managed by Corium")
+        raise FileError(403, "that folder is managed by Theriac")
     return full, parts
 
 
@@ -134,7 +134,7 @@ _seen_lock = threading.Lock()
 
 def url_forms(up):
     """Encodings a path is commonly requested with. Cloudflare keys its cache on the raw URL, so '/a (1).png' requested
-    as /a%20(1).png (typed or pasted) and as /a%20%281%29.png (Corium's own links) are two separate cache entries."""
+    as /a%20(1).png (typed or pasted) and as /a%20%281%29.png (Theriac's own links) are two separate cache entries."""
     return list(dict.fromkeys([urllib.parse.quote(up), urllib.parse.quote(up, safe=URL_SAFE_BROWSER)]))
 
 
@@ -1533,7 +1533,7 @@ def drives():
 
 
 def served():
-    """Corium's own file drives with their disk usage. Unlike drives(), never asks Windows about every drive letter,
+    """Theriac's own file drives with their disk usage. Unlike drives(), never asks Windows about every drive letter,
     which can block for many seconds on a sleeping network or removable drive."""
     out = []
     for m in core.file_mounts(enabled_only=False):

@@ -1,4 +1,4 @@
-"""Corium Media Worker - background scans, deferred image encodes and WebM transcodes (DESIGN.md section 7).
+"""Theriac Media Worker - background scans, deferred image encodes and WebM transcodes (DESIGN.md section 7).
 
 Started by media_bridge.Supervisor (pythonw, BELOW_NORMAL priority); `--once` drains the claimable jobs and exits
 (tests, manual backfills). Why it looks like this:
@@ -1270,7 +1270,7 @@ class Worker:
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(prog="worker.py", description="Corium Media background worker (DESIGN.md 7)")
+    ap = argparse.ArgumentParser(prog="worker.py", description="Theriac Media background worker (DESIGN.md 7)")
     ap.add_argument("--config", help="media.json to use (default: %s)" % config.CONF_PATH)
     ap.add_argument("--once", action="store_true", help="drain the claimable jobs, then exit")
     ap.add_argument("--lanes", default="scan,encode,video",

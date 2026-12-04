@@ -1,6 +1,6 @@
-"""Corium Transform lyrics lookup - server-side public lyrics service lookup (LRCLIB).
+"""Theriac Transform lyrics lookup - server-side public lyrics service lookup (LRCLIB).
 
-Reached via `?lyrics=1` on audio files when `audio_player.auto_lyrics` is enabled in Corium's
+Reached via `?lyrics=1` on audio files when `audio_player.auto_lyrics` is enabled in Theriac's
 Settings > Audio Player (off by default). Local lyrics (embedded ID3/Vorbis/MP4 tags and
 sidecar .lrc / .txt files) are handled directly by player/player.html without external requests.
 """
@@ -20,7 +20,7 @@ CACHE_HIT_TTL = 7 * 86400
 CACHE_MISS_TTL = 6 * 3600
 MAX_RESP_BYTES = 512 * 1024
 TIMEOUT_S = 6
-USER_AGENT = "Corium/1.0 (+https://github.com/Sanedish/corium)"
+USER_AGENT = "Theriac/1.0 (+https://github.com/Sanedish/corium)"
 _LOCK = threading.Semaphore(2)
 
 

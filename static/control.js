@@ -1,6 +1,6 @@
 'use strict';
-/* Corium control: serving (drives, access rules, site, config history), blacklist, links, alerts, security settings.
-   Loaded after app.js and storage.js. Every change goes through Corium's API, which validates the resulting Caddy
+/* Theriac control: serving (drives, access rules, site, config history), blacklist, links, alerts, security settings.
+   Loaded after app.js and storage.js. Every change goes through Theriac's API, which validates the resulting Caddy
    config before applying it - an invalid change is refused and nothing is touched. */
 
 ['serving', 'blacklist', 'challenger', 'links', 'alerts'].forEach((v) => STATIC_VIEWS.add(v));
@@ -224,10 +224,10 @@ function siteTab(V) {
     <div class="ph"><h5>${icon('circle-alert')}Error pages</h5><a class="pill" href="/design-editor.html?kind=error">Page builder</a></div>
     <div class="set-row"><div><div class="h800">Drive</div><div class="small dim">Where your error pages are stored. More paths after a space are fallbacks.</div></div>
       <div class="set-ctl"><select id="s_emount" class="input">${mountOpts(s.error_mount)}</select></div></div>
-    <div class="set-row"><div><div class="h800">Assets folder</div><div class="small dim">Served on every host. Pages are plain files; Corium passes them the reason in a response header.</div></div>
+    <div class="set-row"><div><div class="h800">Assets folder</div><div class="small dim">Served on every host. Pages are plain files; Theriac passes them the reason in a response header.</div></div>
       <div class="set-ctl"><input id="s_eassets" class="input" value="${esc(s.error_assets || '')}" placeholder="/_errors" style="width:180px"></div></div>
     ${[['s_epage', '404 Not found', 'Missing and hidden files.', s.error_page, '404'], ['s_epage403', '403 Forbidden', 'Blocked requests and files in the trash.', s.error_page_403, '403'],
-      ['s_epage500', '500 Server error', 'A drive or Corium failed. Empty: plain text.', s.error_page_500, '500'],
+      ['s_epage500', '500 Server error', 'A drive or Theriac failed. Empty: plain text.', s.error_page_500, '500'],
       ['s_epage502', '502 Service down', 'A proxied service isn’t answering. Empty: plain text.', s.error_page_502, '502'],
       ['s_epage503', '503 Unavailable', 'A service is overloaded. Empty: the 502 page.', s.error_page_503, '503'],
       ['s_epage504', '504 Timeout', 'A service answers too slowly. Empty: the 502 page.', s.error_page_504, '504'],
@@ -291,7 +291,7 @@ function driveEditor(m) {
       <label class="wide">Hostnames (space or comma separated)<input id="d_hosts" class="input" value="${esc(m.hosts.join(', '))}"></label>
       <div class="wide d-proxy form" style="padding:0;${m.kind === 'proxy' ? '' : 'display:none'}">
         <label class="dlg-check wide"><input type="checkbox" id="d_strip" ${m.strip === 0 ? '' : 'checked'}> Strip the URL prefix before forwarding. Turn off only for apps set up with that base path (they get /azura/…).</label>
-        <label>Access<select id="g_mode" class="input"><option value="login" ${g.mode !== 'public' ? 'selected' : ''}>Login required (Corium gate)</option><option value="public" ${g.mode === 'public' ? 'selected' : ''}>Public – anyone on the internet</option></select></label>
+        <label>Access<select id="g_mode" class="input"><option value="login" ${g.mode !== 'public' ? 'selected' : ''}>Login required (Theriac gate)</option><option value="public" ${g.mode === 'public' ? 'selected' : ''}>Public – anyone on the internet</option></select></label>
         <label>Session length (hours)<input id="g_hours" class="input" type="number" min="1" max="168" value="${esc(g.hours || 12)}"></label>
         <div id="g_login" class="wide" style="${g.mode === 'public' ? 'display:none' : ''}">
           <div class="small dim mb-6">Who may sign in. With 2FA, a QR code shows once after saving.</div>
@@ -409,7 +409,7 @@ Object.assign(ACT, {
         users: [...document.querySelectorAll('#g_users .g_row')].map((r) => ({ user: r.querySelector('.g_user').value.trim(), password: r.querySelector('.g_pass').value, totp: r.querySelector('.g_totp').checked })).filter((u) => u.user) };
       if (body.gate.mode === 'public') {
         const ok = await ask({ kicker: 'Public service', title: 'Anyone on the internet can open ' + (body.path || 'this service'), danger: true, ok: 'Make it public',
-          text: 'Without the Corium login, anyone with the URL sees what it shows. Only do this for services meant to be public.' });
+          text: 'Without the Theriac login, anyone with the URL sees what it shows. Only do this for services meant to be public.' });
         if (!ok) return;
       }
     }
@@ -577,7 +577,7 @@ Object.assign(ACT, {
   },
   async blQuick(arg) {
     const [kind, value, secs] = arg.split('|');
-    try { await mutate('/api/serving/bl', { kind, value, expires: secs ? Date.now() / 1000 + +secs : null, note: 'Blocked through Corium-UI' }, 'Blocked ' + value); } catch { /* shown */ }
+    try { await mutate('/api/serving/bl', { kind, value, expires: secs ? Date.now() / 1000 + +secs : null, note: 'Blocked through Theriac-UI' }, 'Blocked ' + value); } catch { /* shown */ }
   },
   blToggle(id) {
     const b = D.serv?.blacklist.find((x) => x.id === +id);
@@ -953,7 +953,7 @@ function notifyRows(row) {
   return `${row('To', 'Comma separated.', `<input id="n_to" class="input" value="${esc((cfg.to || []).join(', '))}" style="width:260px">`)}
     ${row('E-mail alerts from', 'Lower levels stay on the Alerts tab.', `<select id="n_sev" class="input">${['info', 'warning', 'critical'].map((s) => `<option ${cfg.min_severity === s ? 'selected' : ''}>${s}</option>`).join('')}</select>${emDemo('alert', 'Demo')}`)}
     ${row('Summary e-mail', 'A report of the past day or week.', `<select id="n_dig" class="input">${['Off', 'daily', 'weekly'].map((s) => `<option ${cfg.digest === s ? 'selected' : ''}>${s}</option>`).join('')}</select> at <input id="n_hour" class="input" value="${esc(cfg.digest_hour ?? 8)}" style="width:44px">:00${emDemo('digest', 'Demo')}`)}
-    ${owner ? row('Sender', 'An address your mail provider lets you send from. It also sends sign-in codes, so only the owner can change it.', `<input id="n_from" class="input" value="${esc(cfg.from || '')}" placeholder="Corium &lt;alerts@example.com&gt;" style="width:260px">`) : ''}
+    ${owner ? row('Sender', 'An address your mail provider lets you send from. It also sends sign-in codes, so only the owner can change it.', `<input id="n_from" class="input" value="${esc(cfg.from || '')}" placeholder="Theriac &lt;alerts@example.com&gt;" style="width:260px">`) : ''}
     ${owner ? row('E-mail provider', 'Any mail provider’s SMTP server or your own, or the Resend API.',
       `<div class="seg-row" id="n_prov">${[['smtp', 'Custom SMTP'], ['resend', 'Resend']].map(([k, l]) => `<button class="${nProvider === k ? 'on' : ''}" data-act="nProv" data-arg="${k}">${l}</button>`).join('')}</div>`) : ''}
     ${owner ? only('smtp', row('SMTP server', 'Host, port and encryption, from your provider’s settings.',
@@ -992,7 +992,7 @@ function autobanRows(row, toggle) {
 // Security › Challenger › Settings (owner): the values behind the set-up on the page. After a change, Restart Anubis there.
 function botRows(row, toggle) {
   const b = D.bots;
-  return `${row('Address', 'Where Anubis listens on this PC. Another instance of Corium needs its own.', numIn('bt_bind', b.bind, 150))}
+  return `${row('Address', 'Where Anubis listens on this PC. Another instance of Theriac needs its own.', numIn('bt_bind', b.bind, 150))}
     ${row('Program', 'anubis.exe (anubis on Linux). Filled in by Install; set it by hand to use an Anubis you installed yourself.', numIn('bt_exe', b.exe, 300))}
     ${row('Difficulty', 'Leading zeros the puzzle needs: 4 is Anubis’ default; each step is about 16 times more work for the visitor.', numIn('bt_diff', b.difficulty, 48))}
     ${row('Anubis’ own lists', 'Also deny known AI scrapers and let real search engines through.', toggle(b.defaults, 'botDefaults'))}
@@ -1047,11 +1047,11 @@ function vChallenger() {
   // Anubis not answering, a path you installed yourself). The rule row links to Serving › Rules.
   const advanced = `<section class="panel challenger-advanced">
     <div class="ph"><h5>${icon('settings')}Setup &amp; diagnostics</h5><span class="small dim">Service details and manual controls</span></div>
-    ${step(1, 'Program', b.exe ? b.exe : b.asset ? `Anubis ${b.tested} from github.com, about 25 MB. Corium checks the file against the SHA-256 GitHub publishes for it and unpacks only the program and its licence into this instance’s .private folder.`
+    ${step(1, 'Program', b.exe ? b.exe : b.asset ? `Anubis ${b.tested} from github.com, about 25 MB. Theriac checks the file against the SHA-256 GitHub publishes for it and unpacks only the program and its licence into this instance’s .private folder.`
       : 'There is no Anubis download for this system. Install it yourself and set its path under Settings.',
     b.exe ? `<span class="h800 ${b.version ? '' : 'hot'}">${esc(b.version || 'file missing')}</span>`
       : `<button class="pill on" data-act="botInstall" ${dis || (b.asset ? '' : 'disabled')}>Install Anubis ${esc(b.tested)}</button>`)}
-    ${step(2, 'Key and policy', 'A signing key for the pass cookies (never shown or logged) and the rules Anubis follows. Corium writes both, and rewrites the policy when you change settings.',
+    ${step(2, 'Key and policy', 'A signing key for the pass cookies (never shown or logged) and the rules Anubis follows. Theriac writes both, and rewrites the policy when you change settings.',
       `<span class="h800 ${b.key_exists && b.policy_exists ? '' : 'dim'}">${b.key_exists && b.policy_exists ? 'ready' : 'made by activation'}</span>`)}
     ${step(3, 'Start-up task', b.dry_run ? 'Demo instance: nothing is registered or started here.' : b.task_installed ? `Registered as “${b.task}”. Anubis starts with this PC and again after a failure.`
       : `Registers “${b.task}” so Anubis starts with this PC, and starts it now.`,
@@ -1109,12 +1109,12 @@ function cloudflarePanel(row, toggle) {
 // Settings › Branding: one name, sign-in line, logo and stylesheet for everyone on this site (administrators only)
 function brandingRows() {
   const b = D.branding;
-  return `<div class="form branding-form"><label class="wide">Dashboard name<input id="br_name" class="input" value="${esc(b.brand)}" maxlength="40" placeholder="Corium"></label>
+  return `<div class="form branding-form"><label class="wide">Dashboard name<input id="br_name" class="input" value="${esc(b.brand)}" maxlength="40" placeholder="Theriac"></label>
     <label class="wide">Sign-in text, shown under the form<input id="br_login" class="input" value="${esc(b.login_text)}" maxlength="300"></label>
     <label class="wide">Logo: a square PNG up to 256 KB<input id="br_logo" class="input" type="file" accept="image/png"></label>
-    ${b.logo ? '<label class="dlg-check wide"><input type="checkbox" id="br_logo_reset"> Back to the Corium logo</label>' : ''}
+    ${b.logo ? '<label class="dlg-check wide"><input type="checkbox" id="br_logo_reset"> Back to the Theriac logo</label>' : ''}
     <label class="wide">Browser icon: ICO up to 256 KB<input id="br_favicon" class="input" type="file" accept=".ico,image/x-icon,image/vnd.microsoft.icon"></label>
-    ${b.favicon ? '<label class="dlg-check wide"><input type="checkbox" id="br_favicon_reset"> Back to the Corium browser icon</label>' : ''}
+    ${b.favicon ? '<label class="dlg-check wide"><input type="checkbox" id="br_favicon_reset"> Back to the Theriac browser icon</label>' : ''}
     <div class="wide"><h4>Sign-in page appearance</h4><p class="small dim">Use the site defaults or choose colors for the sign-in and verification pages.</p></div>
     <div class="branding-color-row wide"><label class="dlg-check"><input type="checkbox" id="br_bg_enabled" ${b.login_background ? 'checked' : ''}> Use a custom background color</label><input type="color" class="branding-color" id="br_bg" value="${esc(b.login_background || '#f4f3f1')}" aria-label="Sign-in background color"></div>
     <div class="branding-color-row wide"><label class="dlg-check"><input type="checkbox" id="br_accent_enabled" ${b.login_accent ? 'checked' : ''}> Use a custom accent color</label><input type="color" class="branding-color" id="br_accent" value="${esc(b.login_accent || '#ec3013')}" aria-label="Sign-in accent color"></div>
@@ -1126,7 +1126,7 @@ function brandingRows() {
       </select>
       <span class="small dim">Shares your theme, interface style, palette, accent, typeface, density, corners and built-in background with stats page visitors.</span>
     </label>
-    <div class="wide"><h4>Public page watermark</h4><p class="small dim">Show a subtle “powered by CORIUM” Erik watermark in the bottom-left corner of public pages (audio player, gallery, error pages, public stats and sign-in).</p></div>
+    <div class="wide"><h4>Public page watermark</h4><p class="small dim">Show a subtle “powered by THERIAC” Erik watermark in the bottom-left corner of public pages (audio player, gallery, error pages, public stats and sign-in).</p></div>
     <label class="dlg-check wide"><input type="checkbox" id="br_watermark" ${b.watermark !== false ? 'checked' : ''}> Public page watermark</label>
     <label class="wide">Custom CSS, loaded after the built-in styles and applied across the site<textarea id="br_css" class="input mono" rows="14" spellcheck="false" placeholder=":root { --color-accent: #0a7; }">${esc(b.css)}</textarea></label></div>`;
 }
@@ -1349,7 +1349,7 @@ function mdCustomRow(key = '', value = '') {
 }
 function mdStampPreviewHtml(fields, custom) {
   const host = (D.metadata?.hosts?.[0]) || location.host || 'cdn.example.com';
-  const brand = D.metadata?.brand || 'Corium';
+  const brand = D.metadata?.brand || 'Theriac';
   const rel = '/gallery/photo.jpg';
   const url = `https://${host}${rel}`;
   const year = String(new Date().getUTCFullYear());
@@ -1729,7 +1729,7 @@ Object.assign(ACT, {
   async botTask() {
     const b = D.bots;
     const ok = await ask({ kicker: 'Challenger', title: (b.task_installed ? 'Register Anubis again?' : 'Register Anubis to start with this PC?'), ok: 'Register and start',
-      text: 'Runs ' + b.exe + ' at boot, as the other Corium services do, and starts it now' + (b.task_installed ? ' (it restarts if it is running)' : '') + '.' });
+      text: 'Runs ' + b.exe + ' at boot, as the other Theriac services do, and starts it now' + (b.task_installed ? ' (it restarts if it is running)' : '') + '.' });
     if (ok) await ACT.botRun('Registering and starting Anubis…', async () => { await post('/api/bots/task', {}); note('Start-up task registered'); });
   },
   async botTaskRemove() {

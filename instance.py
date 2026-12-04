@@ -1,4 +1,4 @@
-"""Which Corium instance this process serves.
+"""Which Theriac instance this process serves.
 
 One code folder (this one) runs several sites. Everything a site owns lives in its *instance home*:
 
@@ -6,12 +6,12 @@ One code folder (this one) runs several sites. Everything a site owns lives in i
     <home>/data/.env                   every secret (API keys, tokens, hashes), locked to this account
     <home>/data/                       strata.db, media.db, thumbnails, transform cache, process logs
     <home>/generated/cdn.caddy         the rendered CDN site its Caddyfile imports
-    <home>/transform/transform.json    written by rules.py for Corium Transform
-    <home>/telemetry/telemetry.json    feed token + listen address of Corium Telemetry
-    <home>/media/media.json            written by media_rules.py for Corium Media
+    <home>/transform/transform.json    written by rules.py for Theriac Transform
+    <home>/telemetry/telemetry.json    feed token + listen address of Theriac Telemetry
+    <home>/media/media.json            written by media_rules.py for Theriac Media
 
 The home is chosen by `--home <dir>` on the command line or the STRATA_HOME environment variable (the first one
-wins), else this code folder itself. It is exported to STRATA_HOME so the processes Corium starts (media.py,
+wins), else this code folder itself. It is exported to STRATA_HOME so the processes Theriac starts (media.py,
 worker.py) serve the same instance.
 """
 import json
@@ -116,7 +116,7 @@ class ExclusiveHTTPServer(ThreadingHTTPServer):
 
 # ---------------------------------------------------------------- secrets: <home>/data/.env
 
-# Every secret of an instance lives in <home>/data/.env, never in strata.json or the JSON files Corium writes for its
+# Every secret of an instance lives in <home>/data/.env, never in strata.json or the JSON files Theriac writes for its
 # helper processes. Highest source first: the process environment (set on the machine) > data/.env > a leftover in
 # strata.json (moved into data/.env on the next start). Config path -> variable name; JSON ones hold lists.
 SECRETS = {

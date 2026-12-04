@@ -26,14 +26,14 @@ Events
 
 Templates are the JSON body the hook receives, in the e-mail templates' syntax ({{name}}, {{#name}}...{{/name}},
 {{^name}}...{{/name}}). Text values are JSON-escaped; for Discord also markdown-escaped and mention-proof (only the
-mentions in look.mention can ping). Lists and objects Corium builds (fields, figures) go in as JSON. Empty strings,
+mentions in look.mention can ping). Lists and objects Theriac builds (fields, figures) go in as JSON. Empty strings,
 objects and lists are dropped before sending, so optional parts (avatar, thumbnail, footer) can stay in a template.
 For ntfy the body's title / message / priority / tags / click become ntfy's headers.
 
 Public mode works on the variables, never on the template: an alert is rewritten to what the public stats page
 would show (a public host or the site going down / coming back, the error-rate alert) or dropped; details, addresses,
 user names, paths and the non-public figures (blacklist, alerts) never reach the template, so no template can leak
-them. Its figures come from feed.py, the same redacted aggregate as Corium Telemetry's public page.
+them. Its figures come from feed.py, the same redacted aggregate as Theriac Telemetry's public page.
 """
 import hashlib
 import json
@@ -296,7 +296,7 @@ def default_template(fmt, event, p=None):
 
 def fill(src, vals, unknown=None):
     """The e-mail templates' syntax with JSON escaping: strings become JSON string content, lists and objects (the
-    ones Corium builds) go in as JSON."""
+    ones Theriac builds) go in as JSON."""
     def section(m):
         if m.group(2) not in vals and unknown is not None:
             unknown.add(m.group(2))
@@ -351,7 +351,7 @@ def _url(v):
 
 def discord_limits(body, allowed):
     """Discord's limits and shape, so a template can't make the whole message bounce: lengths cut, unknown keys
-    dropped, mentions limited to the profile's (allowed_mentions always comes from Corium, never the template)."""
+    dropped, mentions limited to the profile's (allowed_mentions always comes from Theriac, never the template)."""
     out = {}
     if body.get("content"):
         out["content"] = _cut(body["content"], 2000)
@@ -684,7 +684,7 @@ SPANS = {"24h": 86400, "7d": 604800, "30d": 2592000}
 
 
 def _current():
-    """comp -> up right now (from the probes), for outages whose "back up" alert never came (Corium was stopped)."""
+    """comp -> up right now (from the probes), for outages whose "back up" alert never came (Theriac was stopped)."""
     cur = {}
     if SNAP:
         try:
@@ -984,7 +984,7 @@ def post(url, fmt, body, method="POST", target=None):
                 headers[h] = ascii_(body[k])[:250]
         if _url(body.get("click")):
             headers["Click"] = ascii_(body["click"])
-        data = str(body.get("message") or body.get("title") or "Corium").encode()
+        data = str(body.get("message") or body.get("title") or "Theriac").encode()
     else:
         headers, data = {"Content-Type": "application/json"}, json.dumps(body, ensure_ascii=False).encode("utf-8")
     raw = _http(target or url, method, data, headers, fmt)

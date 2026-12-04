@@ -1,6 +1,6 @@
-"""Corium Media configuration, file categories and path resolution (DESIGN.md sections 4.1, 5.1, 11).
+"""Theriac Media configuration, file categories and path resolution (DESIGN.md sections 4.1, 5.1, 11).
 
-media.py and worker.py never read strata.json (least privilege: no CF token, no password hash). Corium's
+media.py and worker.py never read strata.json (least privilege: no CF token, no password hash). Theriac's
 rules.write_media_config() copies CFG["media"] plus a few runtime keys into media/media.json; load() deep-merges
 that file over DEFAULTS, so a missing or partial file still yields a complete, safe config. MEDIA below is a
 literal copy of core.DEFAULTS["media"] (a unit test keeps the two in sync); RUNTIME holds the keys only
@@ -40,9 +40,9 @@ MEDIA = {
         "custom_fields": {},
     },
     # off until deployed: rules.render() only emits media routes (and the bridge only starts media.py /
-    # worker.py) when this is on, so a Corium restart mid-rollout cannot point Caddy at a dead :8084.
+    # worker.py) when this is on, so a Theriac restart mid-rollout cannot point Caddy at a dead :8084.
     "enabled": False,
-    "listen": "127.0.0.1:8084",       # media.py; Corium Transform keeps 8083 (?ver=, signed links)
+    "listen": "127.0.0.1:8084",       # media.py; Theriac Transform keeps 8083 (?ver=, signed links)
     "cache_root": "data/media-cache", # local disk, not published (relative: inside the instance home)
     "cache_max_gb": 150,
     "db": "data/media.db",
