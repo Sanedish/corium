@@ -17,8 +17,10 @@ two-factor sign-in, and a dashboard to operate all of it.
 > [!NOTE]
 > Corium was called **Strata** until v0.5.0. File names, `STRATA_*` variables, cookies and service names on disk still
 > use `Strata`, so existing installations upgrade in place. See [docs/RENAMING.md](docs/RENAMING.md).
-> Due to a major naming conflict related to a malware-delivery-toolkit that I don't wish to be associated with, Corium will undergo a
-> final name change to "Hadrian" in the next release.
+>
+> **Next release: Theriac.** The project is changing its public name to avoid confusion with unrelated software.
+> The rename is not an install migration. Keep your existing data, configuration, and service names.
+> See the [Theriac rollout notes](docs/RENAMING.md#corium--theriac).
 
 ## Overview
 
