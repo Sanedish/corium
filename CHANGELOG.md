@@ -7,6 +7,13 @@ contains fixes. Releases also carry a name from Greek mythology; tags and the da
 
 Published releases, with their downloads, are on [GitHub Releases](https://github.com/Sanedish/corium/releases).
 
+## [Unreleased]
+
+### Changed
+
+- The next release will use **Theriac** as the public project name. This branding change does not require renaming
+  existing configuration, data, environment variables, or services. See the [rollout notes](docs/RENAMING.md#corium--theriac).
+
 ## [0.6.0] · Kairos - 2026-12-03
 
 Kairos brings demand-driven video and audio delivery, per-request transcoding, metadata scrubbing and GPU-assisted
